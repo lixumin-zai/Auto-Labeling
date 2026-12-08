@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Activity,
+  AlertCircle,
   ArrowDownToLine,
   ArrowRight,
   ArrowUpRight,
@@ -45,12 +46,14 @@ import {
   Pencil,
   Plus,
   Redo2,
+  RotateCw,
   Scan,
   Search,
   Settings2,
   ShieldCheck,
   Sparkles,
   Spline,
+  Square,
   Tag,
   Trash2,
   Type,
@@ -59,6 +62,7 @@ import {
   Wand2,
   X,
   Zap,
+  ZoomIn,
 } from "lucide-react";
 import { AnnotationCanvas } from "./AnnotationCanvas";
 import type { CanvasHandle, SamPoint } from "./AnnotationCanvas";
@@ -95,9 +99,14 @@ import {
   predictMask,
   readImage,
   requestAPI,
-  runAutoLabelHarness,
+  streamAutoLabelHarness,
 } from "./services";
-import type { HarnessRunResult, Settings } from "./services";
+import type {
+  HarnessRunResult,
+  HarnessStreamEvent,
+  PlannedQueryBrief,
+  Settings,
+} from "./services";
 
 type ModalName =
   | "help"
@@ -183,6 +192,78 @@ const toolDisplayLabels: Record<string, string> = {
   none: "无目标",
 };
 
+const agentToolMeta: Record<string, { label: string; tone: string }> = {
+  save_description: { label: "保存图述", tone: "teal" },
+  plan_queries: { label: "规划 Query", tone: "teal" },
+  crop_zoom: { label: "局部放大", tone: "amber" },
+  run_python: { label: "几何代码", tone: "indigo" },
+  run_sam2: { label: "SAM2 分割", tone: "violet" },
+  upsert_annotation: { label: "写入标注", tone: "neutral" },
+  render_and_verify: { label: "画图自检", tone: "emerald" },
+  finish: { label: "完成确认", tone: "emerald" },
+};
+
+type LiveToolEntry = {
+  callId: string;
+  name: string;
+  argsSummary: string;
+  status: "running" | "ok" | "error";
+  resultSummary?: string;
+  durationMs?: number;
+  hasVisualFeedback?: boolean;
+  visualPreview?: string;
+  isRepair?: boolean;
+};
+
+type LiveTurnEntry = {
+  turn: number;
+  status: "thinking" | "running_tools" | "done";
+  assistantNote: string;
+  durationMs?: number;
+  turnCost?: number;
+  cachedTokens?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  tools: LiveToolEntry[];
+};
+
+type LiveAgentStats = {
+  model: string;
+  currentTurn: number;
+  maxTurns: number;
+  cumulativeCost: number;
+  maxCostCny: number;
+  currency: string;
+  uncachedInputTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  plannedCount: number;
+  annotatedCount: number;
+  repairCount: number;
+  activeStatusText: string;
+  activeToolName: string | null;
+  descriptionText: string;
+  domain: string;
+  plannedQueries: PlannedQueryBrief[];
+  annotatedQueryIds: Record<string, "done" | "repaired">;
+  budgetReached: boolean;
+  errorMessage: string | null;
+  aborted: boolean;
+};
+
+function formatElapsed(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatDurationMs(ms?: number): string {
+  if (ms === undefined) return "";
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
 function formatCurrency(amount: number, currency = "CNY"): string {
   const symbol = currency === "USD" ? "$" : "¥";
   if (amount === 0) return `${symbol}0.0000`;
@@ -267,18 +348,30 @@ export default function App() {
   const [harnessSam2, setHarnessSam2] = useState(true);
   const [harnessCodeExec, setHarnessCodeExec] = useState(true);
   const [harnessVlmPolygon, setHarnessVlmPolygon] = useState(true);
-  const [harnessVlmVerify, setHarnessVlmVerify] = useState(false);
+  const [harnessCropZoom, setHarnessCropZoom] = useState(true);
+  const [harnessVisualInspect, setHarnessVisualInspect] = useState(true);
+  const [harnessMaxTurns, setHarnessMaxTurns] = useState(12);
+  const [harnessMaxCost, setHarnessMaxCost] = useState(1.0);
   const [harnessResult, setHarnessResult] = useState<HarnessRunResult | null>(
     null,
   );
   const [harnessDescDraft, setHarnessDescDraft] = useState("");
   const [descOpen, setDescOpen] = useState(false);
   const [runningRefdet, setRunningRefdet] = useState(false);
+  const [liveTurns, setLiveTurns] = useState<LiveTurnEntry[]>([]);
+  const [liveStats, setLiveStats] = useState<LiveAgentStats | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [previewLightbox, setPreviewLightbox] = useState<{
+    src: string;
+    title: string;
+  } | null>(null);
 
   const canvasRef = useRef<CanvasHandle>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  const abortRef = useRef<AbortController | null>(null);
+  const streamLogRef = useRef<HTMLDivElement>(null);
 
   const notify = useCallback(
     (text: string, error = false) => setToast({ text, error }),
@@ -434,6 +527,32 @@ export default function App() {
       setSelectedId(null);
   }, [image, selectedId]);
 
+  useEffect(() => {
+    if (!runningRefdet) return;
+    const timer = setInterval(() => setElapsedSec((s) => s + 1), 1000);
+    return () => clearInterval(timer);
+  }, [runningRefdet]);
+
+  useEffect(() => {
+    if (!runningRefdet) return;
+    const el = streamLogRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    if (nearBottom) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [liveTurns, runningRefdet]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  function resetLiveHarness() {
+    setHarnessResult(null);
+    setLiveTurns([]);
+    setLiveStats(null);
+    setElapsedSec(0);
+    setPreviewLightbox(null);
+  }
+
   function switchImage(id: string) {
     if (predicting || runningRefdet) {
       notify("正在执行推理，请稍候再切换图像。");
@@ -450,6 +569,7 @@ export default function App() {
     setSamPoints([]);
     setSamBox(null);
     setImageMenu(false);
+    resetLiveHarness();
   }
 
   function useTool(next: Tool) {
@@ -734,33 +854,353 @@ export default function App() {
     }
   }
 
+  function handleHarnessEvent(evt: HarnessStreamEvent) {
+    switch (evt.type) {
+      case "start":
+        setLiveStats((prev) => ({
+          model: evt.model || prev?.model || "",
+          currentTurn: 0,
+          maxTurns: evt.max_turns,
+          cumulativeCost: 0,
+          maxCostCny: evt.max_cost_cny,
+          currency: evt.pricing.currency || "CNY",
+          uncachedInputTokens: 0,
+          cachedTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          plannedCount: 0,
+          annotatedCount: 0,
+          repairCount: 0,
+          activeStatusText: "图像已载入，启动第 1 轮推理…",
+          activeToolName: null,
+          descriptionText: "",
+          domain: "",
+          plannedQueries: [],
+          annotatedQueryIds: {},
+          budgetReached: false,
+          errorMessage: null,
+          aborted: false,
+        }));
+        break;
+
+      case "turn_start":
+        setLiveStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentTurn: evt.turn,
+                maxTurns: evt.max_turns,
+                cumulativeCost: evt.cumulative_cost,
+                activeToolName: null,
+                activeStatusText: `Turn ${String(evt.turn).padStart(2, "0")} / ${evt.max_turns} · 模型思考与决策中…`,
+              }
+            : prev,
+        );
+        setLiveTurns((prev) => [
+          ...prev,
+          {
+            turn: evt.turn,
+            status: "thinking",
+            assistantNote: "",
+            tools: [],
+          },
+        ]);
+        break;
+
+      case "assistant_response":
+        setLiveStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                cumulativeCost: evt.cumulative_cost,
+                uncachedInputTokens:
+                  prev.uncachedInputTokens + evt.uncached_input_tokens,
+                cachedTokens: prev.cachedTokens + evt.cached_tokens,
+                completionTokens: prev.completionTokens + evt.completion_tokens,
+                totalTokens: prev.totalTokens + evt.total_tokens,
+                activeStatusText:
+                  evt.tool_count > 0
+                    ? `Turn ${String(evt.turn).padStart(2, "0")} · 准备执行 ${evt.tool_count} 个工具调用…`
+                    : `Turn ${String(evt.turn).padStart(2, "0")} · 模型已回复`,
+              }
+            : prev,
+        );
+        setLiveTurns((prev) =>
+          prev.map((t) =>
+            t.turn === evt.turn
+              ? {
+                  ...t,
+                  status: evt.tool_count > 0 ? "running_tools" : "done",
+                  assistantNote: evt.assistant_note,
+                  turnCost: evt.turn_cost,
+                  cachedTokens: evt.cached_tokens,
+                  promptTokens: evt.prompt_tokens,
+                  completionTokens: evt.completion_tokens,
+                }
+              : t,
+          ),
+        );
+        break;
+
+      case "tool_start": {
+        const meta = agentToolMeta[evt.name];
+        setLiveStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                activeToolName: evt.name,
+                activeStatusText: `Turn ${String(evt.turn).padStart(2, "0")} · 正在执行 ${meta?.label ?? evt.name} (${evt.name})…`,
+              }
+            : prev,
+        );
+        setLiveTurns((prev) =>
+          prev.map((t) =>
+            t.turn === evt.turn
+              ? {
+                  ...t,
+                  status: "running_tools",
+                  tools: [
+                    ...t.tools,
+                    {
+                      callId: evt.call_id,
+                      name: evt.name,
+                      argsSummary: evt.args_summary,
+                      status: "running",
+                    },
+                  ],
+                }
+              : t,
+          ),
+        );
+        break;
+      }
+
+      case "tool_end":
+        setLiveStats((prev) => {
+          if (!prev) return prev;
+          const nextAnnotatedIds = { ...prev.annotatedQueryIds };
+          if (evt.query_id && evt.ok) {
+            nextAnnotatedIds[evt.query_id] = evt.is_repair
+              ? "repaired"
+              : "done";
+          }
+          return {
+            ...prev,
+            plannedCount: evt.planned_count,
+            annotatedCount: evt.annotated_count,
+            repairCount: evt.repair_count,
+            activeToolName: null,
+            descriptionText: evt.description_text ?? prev.descriptionText,
+            domain: evt.domain ?? prev.domain,
+            plannedQueries: evt.planned_queries ?? prev.plannedQueries,
+            annotatedQueryIds: nextAnnotatedIds,
+          };
+        });
+        setLiveTurns((prev) =>
+          prev.map((t) =>
+            t.turn === evt.turn
+              ? {
+                  ...t,
+                  tools: t.tools.map((c) =>
+                    c.callId === evt.call_id
+                      ? {
+                          ...c,
+                          status: evt.ok ? "ok" : "error",
+                          resultSummary: evt.result_summary,
+                          durationMs: evt.duration_ms,
+                          hasVisualFeedback: evt.has_visual_feedback,
+                          visualPreview: evt.visual_preview,
+                          isRepair: evt.is_repair,
+                        }
+                      : c,
+                  ),
+                }
+              : t,
+          ),
+        );
+        break;
+
+      case "turn_end":
+        setLiveStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                plannedCount: evt.planned_count,
+                annotatedCount: evt.annotated_count,
+                repairCount: evt.repair_count,
+                activeToolName: null,
+              }
+            : prev,
+        );
+        setLiveTurns((prev) =>
+          prev.map((t) =>
+            t.turn === evt.turn
+              ? {
+                  ...t,
+                  status: "done",
+                  durationMs: evt.trace.duration_ms,
+                  turnCost: evt.trace.turn_cost,
+                  cachedTokens: evt.trace.cached_tokens,
+                  promptTokens: evt.trace.prompt_tokens,
+                  completionTokens: evt.trace.completion_tokens,
+                }
+              : t,
+          ),
+        );
+        break;
+
+      case "budget_reached":
+        setLiveStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                budgetReached: true,
+                cumulativeCost: evt.cumulative_cost,
+                activeStatusText: "已达单图预算上限，正在汇总当前已完成标注…",
+              }
+            : prev,
+        );
+        break;
+
+      case "result":
+        setLiveStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                activeToolName: null,
+                activeStatusText: "Agent 执行完成",
+              }
+            : prev,
+        );
+        break;
+
+      case "error":
+        setLiveStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                activeToolName: null,
+                errorMessage: evt.message,
+                activeStatusText: "执行出错",
+              }
+            : prev,
+        );
+        break;
+    }
+  }
+
   async function executeRefDet() {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setRunningRefdet(true);
     setHarnessResult(null);
+    setLiveTurns([]);
+    setElapsedSec(0);
+    setPreviewLightbox(null);
+    setLiveStats({
+      model: settings.refdetModel || "",
+      currentTurn: 0,
+      maxTurns: harnessMaxTurns,
+      cumulativeCost: 0,
+      maxCostCny: harnessMaxCost,
+      currency: "CNY",
+      uncachedInputTokens: 0,
+      cachedTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      plannedCount: 0,
+      annotatedCount: 0,
+      repairCount: 0,
+      activeStatusText: "正在编码图像并连接 Agent 服务…",
+      activeToolName: null,
+      descriptionText: "",
+      domain: "",
+      plannedQueries: [],
+      annotatedQueryIds: {},
+      budgetReached: false,
+      errorMessage: null,
+      aborted: false,
+    });
+
     try {
-      const result = await runAutoLabelHarness(settings, image, {
-        queryTypes: refdetTypes,
-        extraInstruction: refdetPrompt,
-        enableSam2: harnessSam2,
-        enableCodeExec: harnessCodeExec,
-        enableVlmPolygon: harnessVlmPolygon,
-        enableVlmVerify: harnessVlmVerify,
-      });
+      const result = await streamAutoLabelHarness(
+        settings,
+        image,
+        {
+          queryTypes: refdetTypes,
+          extraInstruction: refdetPrompt,
+          maxTurns: harnessMaxTurns,
+          maxCostCny: harnessMaxCost,
+          enableSam2: harnessSam2,
+          enableCodeExec: harnessCodeExec,
+          enableVlmPolygon: harnessVlmPolygon,
+          enableCropZoom: harnessCropZoom,
+          enableVisualInspect: harnessVisualInspect,
+        },
+        handleHarnessEvent,
+        controller.signal,
+      );
       setHarnessResult(result);
       setHarnessDescDraft(result.description_text || "");
       notify(
-        `流水线完成：通过 ${result.verification.valid_queries}/${result.verification.total_queries} 条，费用 ${formatCurrency(result.cost.total_cost, result.cost.currency)}。`,
+        `Agent 共运行 ${result.agent_turns.length} 轮（修正 ${result.repair_count} 次），通过 ${result.verification.valid_queries}/${result.verification.total_queries} 条，费用 ${formatCurrency(result.cost.total_cost, result.cost.currency)}。`,
       );
     } catch (error) {
-      notify(
-        error instanceof Error
-          ? error.message
-          : "自动标注流水线执行失败，请在服务设置中检查配置。",
-        true,
-      );
+      const isAbort =
+        controller.signal.aborted ||
+        (error instanceof DOMException && error.name === "AbortError");
+      if (isAbort) {
+        setLiveStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                aborted: true,
+                activeToolName: null,
+                activeStatusText: "已手动停止本次运行",
+              }
+            : prev,
+        );
+        setLiveTurns((prev) =>
+          prev.map((t) => ({
+            ...t,
+            status: "done",
+            tools: t.tools.map((c) =>
+              c.status === "running"
+                ? { ...c, status: "error", resultSummary: "已手动中止" }
+                : c,
+            ),
+          })),
+        );
+        notify("已停止 Agent 自动标注。");
+      } else {
+        const message =
+          error instanceof Error
+            ? error.message
+            : "自动标注流水线执行失败，请在服务设置中检查配置。";
+        setLiveStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                errorMessage: message,
+                activeToolName: null,
+                activeStatusText: "执行异常中断",
+              }
+            : prev,
+        );
+        notify(message, true);
+      }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setRunningRefdet(false);
     }
+  }
+
+  function stopRefDet() {
+    abortRef.current?.abort();
   }
 
   function applyHarnessResult() {
@@ -779,7 +1219,7 @@ export default function App() {
     setActiveQueryFilter("all");
     const elCount = harnessResult.elements.length;
     const exCount = harnessResult.expressions.length;
-    setHarnessResult(null);
+    resetLiveHarness();
     setModal(null);
     notify(
       `已写入 ${elCount} 个图元、${exCount} 条 Query 及图片描述（本次费用 ${formatCurrency(harnessResult.cost.total_cost, harnessResult.cost.currency)}）。`,
@@ -933,6 +1373,190 @@ export default function App() {
       getElementGeometry(b).kind === activeExprSpec.geometry ? 0 : 1;
     return aMatch - bMatch;
   });
+
+  function getPipelineStageStatus(idx: number): string {
+    if (harnessResult) {
+      return harnessResult.stages[idx]?.status ?? "";
+    }
+    if (!liveStats) return "";
+    const active = liveStats.activeToolName;
+    if (idx === 0) return liveStats.model ? "completed" : "active";
+    if (idx === 1) {
+      if (liveStats.descriptionText) return "completed";
+      return active === "save_description" ? "active" : "";
+    }
+    if (idx === 2) {
+      if (liveStats.plannedCount > 0) return "completed";
+      return active === "plan_queries" ? "active" : "";
+    }
+    if (idx === 3) {
+      if (active === "upsert_annotation" || active === "crop_zoom")
+        return "active";
+      if (
+        liveStats.plannedCount > 0 &&
+        liveStats.annotatedCount >= liveStats.plannedCount
+      )
+        return "completed";
+      return liveStats.annotatedCount > 0 ? "active" : "";
+    }
+    if (idx === 4) {
+      if (active === "run_sam2" || active === "run_python") return "active";
+      const hasSeg = liveTurns.some((t) =>
+        t.tools.some(
+          (c) =>
+            (c.name === "run_sam2" ||
+              c.name === "run_python" ||
+              c.name === "upsert_annotation") &&
+            c.status === "ok",
+        ),
+      );
+      return hasSeg ? "completed" : "";
+    }
+    if (idx === 5) {
+      if (active === "render_and_verify" || active === "finish")
+        return "active";
+      const verified = liveTurns.some((t) =>
+        t.tools.some((c) => c.name === "render_and_verify" && c.status === "ok"),
+      );
+      return verified ? "completed" : "";
+    }
+    return "";
+  }
+
+  function renderLiveTurnCards(
+    turns: LiveTurnEntry[],
+    currency: string,
+    compact = false,
+  ) {
+    if (!turns.length) {
+      return (
+        <div className="live-turn-empty">
+          <LoaderCircle className="spin" size={16} />
+          <span>等待 Agent 发出首轮工具调用…</span>
+        </div>
+      );
+    }
+    return turns.map((turn) => (
+      <div
+        key={turn.turn}
+        className={`live-turn-card is-${turn.status} ${compact ? "is-compact" : ""}`}
+      >
+        <div className="live-turn-head">
+          <div className="live-turn-title">
+            <span className={`live-turn-badge is-${turn.status}`}>
+              Turn {String(turn.turn).padStart(2, "0")}
+            </span>
+            {turn.status === "thinking" && (
+              <span className="live-turn-state">
+                <LoaderCircle className="spin" size={12} />
+                模型思考决策中…
+              </span>
+            )}
+            {turn.status === "running_tools" && (
+              <span className="live-turn-state">
+                <LoaderCircle className="spin" size={12} />
+                执行工具调用中…
+              </span>
+            )}
+          </div>
+          <div className="live-turn-metrics">
+            {turn.durationMs !== undefined && (
+              <span>{formatDurationMs(turn.durationMs)}</span>
+            )}
+            {turn.turnCost !== undefined && (
+              <span>{formatCurrency(turn.turnCost, currency)}</span>
+            )}
+            {turn.cachedTokens !== undefined && turn.cachedTokens > 0 && (
+              <span className="live-cache-hit">
+                命中 {formatTokens(turn.cachedTokens)}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {turn.assistantNote && (
+          <p className="live-assistant-note">{turn.assistantNote}</p>
+        )}
+
+        {turn.tools.length > 0 && (
+          <div className="live-tool-list">
+            {turn.tools.map((tc) => {
+              const meta = agentToolMeta[tc.name] ?? {
+                label: tc.name,
+                tone: "neutral",
+              };
+              return (
+                <div
+                  key={tc.callId}
+                  className={`live-tool-row is-${tc.status}`}
+                >
+                  <span className="live-tool-icon" aria-hidden="true">
+                    {tc.status === "running" ? (
+                      <LoaderCircle className="spin" size={13} />
+                    ) : tc.status === "ok" ? (
+                      <Check size={13} />
+                    ) : (
+                      <AlertCircle size={13} />
+                    )}
+                  </span>
+                  <div className="live-tool-body">
+                    <div className="live-tool-top">
+                      <span className={`live-tool-tag tone-${meta.tone}`}>
+                        {meta.label}
+                      </span>
+                      <code className="live-tool-fn">{tc.name}</code>
+                      {tc.argsSummary && (
+                        <span className="live-tool-args">{tc.argsSummary}</span>
+                      )}
+                      {tc.isRepair && (
+                        <span className="live-repair-badge">
+                          <RotateCw size={10} />
+                          自检修正
+                        </span>
+                      )}
+                      {tc.durationMs !== undefined && (
+                        <span className="live-tool-ms">
+                          {formatDurationMs(tc.durationMs)}
+                        </span>
+                      )}
+                    </div>
+                    {tc.resultSummary && (
+                      <div
+                        className={`live-tool-result ${tc.status === "error" ? "is-error" : ""}`}
+                      >
+                        {tc.resultSummary}
+                      </div>
+                    )}
+                    {tc.visualPreview && (
+                      <button
+                        type="button"
+                        className="live-tool-thumb"
+                        onClick={() =>
+                          setPreviewLightbox({
+                            src: tc.visualPreview!,
+                            title: `Turn ${String(turn.turn).padStart(2, "0")} · ${meta.label} (${tc.argsSummary || tc.name})`,
+                          })
+                        }
+                      >
+                        <img
+                          src={tc.visualPreview}
+                          alt={`${meta.label} 视觉反馈`}
+                        />
+                        <span className="live-thumb-overlay">
+                          <ZoomIn size={12} />
+                          点击放大模型所见画面
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    ));
+  }
 
   return (
     <div
@@ -1347,10 +1971,10 @@ export default function App() {
                 type="button"
                 className="refdet-button"
                 onClick={() => {
-                  setHarnessResult(null);
+                  if (!runningRefdet) resetLiveHarness();
                   setModal("refdet");
                 }}
-                title="运行 6 阶段自动标注 Harness（描述 → Query → BBox → SAM2 → 校验）"
+                title="运行闭环 Agent 自动标注（实时可视化多轮工具调用、裁图放大、SAM2/几何代码与看图自检）"
               >
                 <Wand2 size={14} />
                 <span>自动标注</span>
@@ -2241,7 +2865,7 @@ export default function App() {
                       : "添加指代 Query",
                     overview: "项目数据概览",
                     project: "项目设置",
-                    refdet: "自动标注流水线（Auto-Label Harness）",
+                    refdet: "闭环 Agent 自动标注（Pi-Style Loop）",
                   }[modal]
                 }
               </h2>
@@ -2468,19 +3092,22 @@ export default function App() {
                     "5 多工具执行",
                     "6 自动校验",
                   ].map((label, idx) => {
-                    const st = harnessResult?.stages[idx];
+                    const status = getPipelineStageStatus(idx);
                     return (
                       <span
                         key={label}
-                        className={`pipeline-step ${st ? `status-${st.status}` : ""}`}
+                        className={`pipeline-step ${status ? `status-${status}` : ""}`}
                       >
+                        {status === "active" && (
+                          <LoaderCircle className="spin" size={10} />
+                        )}
                         {label}
                       </span>
                     );
                   })}
                 </div>
 
-                {!harnessResult ? (
+                {!harnessResult && !runningRefdet && !liveStats ? (
                   <>
                     <label className="form-label">
                       启用的 Query 形式
@@ -2515,20 +3142,73 @@ export default function App() {
                       })}
                     </div>
 
+                    <div className="harness-guardrails">
+                      <label>
+                        <span>最大迭代轮数</span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={30}
+                          value={harnessMaxTurns}
+                          onChange={(e) =>
+                            setHarnessMaxTurns(
+                              Math.max(
+                                2,
+                                Math.min(30, Number(e.target.value) || 12),
+                              ),
+                            )
+                          }
+                        />
+                      </label>
+                      <label>
+                        <span>单图预算上限 (¥)</span>
+                        <input
+                          type="number"
+                          min={0.05}
+                          max={50}
+                          step={0.1}
+                          value={harnessMaxCost}
+                          onChange={(e) =>
+                            setHarnessMaxCost(
+                              Math.max(
+                                0.05,
+                                Math.min(50, Number(e.target.value) || 1),
+                              ),
+                            )
+                          }
+                        />
+                      </label>
+                    </div>
+
                     <div className="harness-toggles">
                       <p className="harness-router-note">
-                        模型将根据每个目标的几何与语义特征，自主选择最合适的工具（SAM 只作为可选工具之一，不再全量强行调用）。
+                        采用多轮工具调用闭环：模型自主规划、裁图放大细看、按需调用 SAM2 或写 Python 几何代码、渲染回图自查并自主返工修复。
                       </p>
                       <label className="checkbox-row">
                         <input
                           type="checkbox"
-                          checked={harnessSam2}
-                          onChange={(e) => setHarnessSam2(e.target.checked)}
+                          checked={harnessVisualInspect}
+                          onChange={(e) =>
+                            setHarnessVisualInspect(e.target.checked)
+                          }
                         />
                         <span>
-                          允许调用 SAM2 分割工具
+                          看图自检渲染（render_and_verify）
                           <small>
-                            适合复杂自然物体；未配置或单目标失败时自动降级到 VLM 轮廓描边 / BBox。
+                            将标注叠加画回原图反馈给模型肉眼检查偏框/部件边界，发现问题自动修正。
+                          </small>
+                        </span>
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={harnessCropZoom}
+                          onChange={(e) => setHarnessCropZoom(e.target.checked)}
+                        />
+                        <span>
+                          允许局部裁切放大（crop_zoom）
+                          <small>
+                            针对小文字、灯芯、交点等细节自动裁切放大再精标。
                           </small>
                         </span>
                       </label>
@@ -2539,9 +3219,22 @@ export default function App() {
                           onChange={(e) => setHarnessCodeExec(e.target.checked)}
                         />
                         <span>
-                          允许 Python 几何代码沙箱（code_exec）
+                          允许 Python 几何代码沙箱（run_python）
                           <small>
-                            适合圆形/椭圆、圆角矩形、弧线、几何交点等精确数学图形合成。
+                            圆形/椭圆、弧线、交点由模型写代码合成，报错自动回传自修。
+                          </small>
+                        </span>
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={harnessSam2}
+                          onChange={(e) => setHarnessSam2(e.target.checked)}
+                        />
+                        <span>
+                          允许按需调用 SAM2 工具（run_sam2）
+                          <small>
+                            支持框提示与正负点提示，仅对复杂自然物体按需调用。
                           </small>
                         </span>
                       </label>
@@ -2556,22 +3249,7 @@ export default function App() {
                         <span>
                           允许模型直接多边形描边（vlm_polygon）
                           <small>
-                            由豆包等视觉模型直接输出紧贴语义边缘的多顶点轮廓。
-                          </small>
-                        </span>
-                      </label>
-                      <label className="checkbox-row">
-                        <input
-                          type="checkbox"
-                          checked={harnessVlmVerify}
-                          onChange={(e) =>
-                            setHarnessVlmVerify(e.target.checked)
-                          }
-                        />
-                        <span>
-                          启用 VLM 语义二次复核
-                          <small>
-                            在规则校验基础上再由多模态模型复核部件边界与拒识样本（增加 1 次模型调用）。
+                            直接输出紧贴语义边缘的多顶点轮廓。
                           </small>
                         </span>
                       </label>
@@ -2588,7 +3266,183 @@ export default function App() {
                       placeholder="例如：重点关注实验器材局部部件、几何交点、文本标号与拒识样本"
                     />
                   </>
-                ) : (
+                ) : !harnessResult && liveStats ? (
+                  <div className="live-console" aria-live="polite">
+                    <div className="live-hud">
+                      <div className="live-hud-top">
+                        <div className="live-hud-status">
+                          <span
+                            className={`live-pulse-dot ${runningRefdet ? "is-running" : liveStats.errorMessage ? "is-error" : "is-paused"}`}
+                            aria-hidden="true"
+                          />
+                          <strong className="live-hud-label">
+                            {liveStats.activeStatusText}
+                          </strong>
+                        </div>
+                        <div className="live-hud-badges">
+                          {liveStats.model && (
+                            <span className="live-model-pill">
+                              {liveStats.model}
+                            </span>
+                          )}
+                          <span className="live-clock">
+                            {formatElapsed(elapsedSec)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="live-budget-row">
+                        <span className="live-budget-label">
+                          实时成本{" "}
+                          <b>
+                            {formatCurrency(
+                              liveStats.cumulativeCost,
+                              liveStats.currency,
+                            )}
+                          </b>{" "}
+                          /{" "}
+                          {formatCurrency(
+                            liveStats.maxCostCny,
+                            liveStats.currency,
+                          )}
+                        </span>
+                        <span className="live-turn-counter">
+                          轮次{" "}
+                          <b>
+                            {String(liveStats.currentTurn).padStart(2, "0")}
+                          </b>{" "}
+                          / {String(liveStats.maxTurns).padStart(2, "0")}
+                        </span>
+                      </div>
+                      <div className="live-budget-track">
+                        <i
+                          className={
+                            liveStats.cumulativeCost / liveStats.maxCostCny >=
+                            0.95
+                              ? "is-danger"
+                              : liveStats.cumulativeCost /
+                                    liveStats.maxCostCny >=
+                                  0.75
+                                ? "is-warn"
+                                : ""
+                          }
+                          style={{
+                            width: `${Math.min(100, (liveStats.cumulativeCost / Math.max(0.01, liveStats.maxCostCny)) * 100)}%`,
+                          }}
+                        />
+                      </div>
+
+                      <div className="live-telemetry-grid">
+                        <div>
+                          <span>未命中输入</span>
+                          <b>{formatTokens(liveStats.uncachedInputTokens)}</b>
+                        </div>
+                        <div>
+                          <span>缓存命中</span>
+                          <b>
+                            {formatTokens(liveStats.cachedTokens)}
+                            {liveStats.cachedTokens +
+                              liveStats.uncachedInputTokens >
+                              0 && (
+                              <small>
+                                {" "}
+                                (
+                                {Math.round(
+                                  (liveStats.cachedTokens /
+                                    (liveStats.cachedTokens +
+                                      liveStats.uncachedInputTokens)) *
+                                    100,
+                                )}
+                                %)
+                              </small>
+                            )}
+                          </b>
+                        </div>
+                        <div>
+                          <span>输出 Token</span>
+                          <b>{formatTokens(liveStats.completionTokens)}</b>
+                        </div>
+                        <div>
+                          <span>标注进度</span>
+                          <b>
+                            {liveStats.annotatedCount}/{liveStats.plannedCount}
+                            {liveStats.repairCount > 0 && (
+                              <small> · 修 {liveStats.repairCount}</small>
+                            )}
+                          </b>
+                        </div>
+                      </div>
+                    </div>
+
+                    {liveStats.errorMessage && (
+                      <div className="live-alert is-error" role="alert">
+                        <AlertCircle size={14} />
+                        <span>{liveStats.errorMessage}</span>
+                      </div>
+                    )}
+
+                    {liveStats.aborted && !liveStats.errorMessage && (
+                      <div className="live-alert is-warn">
+                        <Square size={12} />
+                        <span>
+                          已中止执行。你可以查看上方已产生的执行日志，或返回调整参数后重新运行。
+                        </span>
+                      </div>
+                    )}
+
+                    {liveStats.plannedQueries.length > 0 && (
+                      <div className="live-query-strip">
+                        <div className="live-strip-head">
+                          <span>
+                            已规划 Query（{liveStats.annotatedCount}/
+                            {liveStats.plannedQueries.length}）
+                          </span>
+                        </div>
+                        <div className="live-query-chips">
+                          {liveStats.plannedQueries.map((q) => {
+                            const qState =
+                              liveStats.annotatedQueryIds[q.query_id];
+                            return (
+                              <span
+                                key={q.query_id}
+                                className={`live-query-chip ${qState ? `is-${qState}` : ""}`}
+                                title={`${q.category}: ${q.query}`}
+                              >
+                                {qState === "repaired" ? (
+                                  <RotateCw size={10} />
+                                ) : qState === "done" ? (
+                                  <Check size={10} />
+                                ) : (
+                                  <Circle size={7} />
+                                )}
+                                <code>{q.query_id}</code>
+                                <span>{q.query}</span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {liveStats.descriptionText && (
+                      <div className="live-desc-banner">
+                        <div className="live-desc-head">
+                          <strong>已生成图片描述</strong>
+                          {liveStats.domain && (
+                            <span className="status-pill status-done">
+                              {liveStats.domain}
+                            </span>
+                          )}
+                        </div>
+                        <p>{liveStats.descriptionText}</p>
+                      </div>
+                    )}
+
+                    <div className="live-turn-feed" ref={streamLogRef}>
+                      {renderLiveTurnCards(liveTurns, liveStats.currency)}
+                    </div>
+                  </div>
+                ) : harnessResult ? (
                   <div className="harness-report">
                     <div className="cost-summary-card">
                       <div className="cost-summary-top">
@@ -2704,6 +3558,78 @@ export default function App() {
                       />
                     </div>
 
+                    {(liveTurns.length > 0 ||
+                      (harnessResult.agent_turns &&
+                        harnessResult.agent_turns.length > 0)) && (
+                      <details className="agent-trace-box" open>
+                        <summary className="agent-trace-head">
+                          <strong>
+                            Agent 执行过程回放（
+                            {harnessResult.agent_turns.length} 轮 · 修正{" "}
+                            {harnessResult.repair_count} 次）
+                          </strong>
+                          <span className="status-pill status-done">
+                            {harnessResult.stop_reason}
+                          </span>
+                        </summary>
+                        <div className="live-turn-feed is-review">
+                          {liveTurns.length > 0
+                            ? renderLiveTurnCards(
+                                liveTurns,
+                                harnessResult.cost.currency,
+                                true,
+                              )
+                            : harnessResult.agent_turns.map((turn) => (
+                                <div
+                                  key={turn.turn}
+                                  className="agent-turn-item"
+                                >
+                                  <div className="agent-turn-meta">
+                                    <b>
+                                      Turn {String(turn.turn).padStart(2, "0")}
+                                    </b>
+                                    <span>
+                                      {(turn.duration_ms / 1000).toFixed(1)}s ·{" "}
+                                      {formatCurrency(
+                                        turn.turn_cost,
+                                        harnessResult.cost.currency,
+                                      )}
+                                      {turn.cached_tokens > 0
+                                        ? ` · 命中 ${formatTokens(turn.cached_tokens)}`
+                                        : ""}
+                                    </span>
+                                  </div>
+                                  <div className="agent-tool-chips">
+                                    {turn.tool_calls.map((tc, idx) => (
+                                      <span
+                                        key={`${turn.turn}-${idx}`}
+                                        className={`agent-tool-chip ${tc.ok ? "is-ok" : "is-err"}`}
+                                        title={tc.result_summary}
+                                      >
+                                        <code>{tc.name}</code>
+                                        <span>{tc.args_summary}</span>
+                                        {tc.has_visual_feedback && (
+                                          <em>看图</em>
+                                        )}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              ))}
+                        </div>
+                      </details>
+                    )}
+
+                    {harnessResult.preview_image && (
+                      <details className="overlay-preview-details">
+                        <summary>查看模型自检叠加渲染图</summary>
+                        <img
+                          src={harnessResult.preview_image}
+                          alt="模型自检叠加预览图"
+                        />
+                      </details>
+                    )}
+
                     <div className="harness-stage-list">
                       {harnessResult.stages.map((st) => (
                         <div key={st.stage} className="harness-stage-row">
@@ -2734,55 +3660,114 @@ export default function App() {
                       </div>
                     )}
                   </div>
+                ) : null}
+
+                {previewLightbox && (
+                  <div
+                    className="live-lightbox"
+                    onClick={() => setPreviewLightbox(null)}
+                  >
+                    <div
+                      className="live-lightbox-card"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="live-lightbox-head">
+                        <span>{previewLightbox.title}</span>
+                        <IconButton
+                          title="关闭预览"
+                          onClick={() => setPreviewLightbox(null)}
+                        >
+                          <X size={16} />
+                        </IconButton>
+                      </div>
+                      <img
+                        src={previewLightbox.src}
+                        alt={previewLightbox.title}
+                      />
+                    </div>
+                  </div>
                 )}
 
                 <div className="modal-footer">
-                  <button
-                    type="button"
-                    className="button button-plain"
-                    onClick={() => {
-                      if (harnessResult) {
-                        setHarnessResult(null);
-                      } else {
-                        setModal(null);
-                        showSettings();
-                      }
-                    }}
-                  >
-                    {harnessResult ? (
-                      "重新配置"
-                    ) : (
-                      <>
+                  {runningRefdet ? (
+                    <>
+                      <span className="live-footer-hint">
+                        流式实时推送中 · 可随时中止
+                      </span>
+                      <span className="spacer" />
+                      <button
+                        type="button"
+                        className="button button-danger"
+                        onClick={stopRefDet}
+                      >
+                        <Square size={12} />
+                        停止运行
+                      </button>
+                    </>
+                  ) : harnessResult ? (
+                    <>
+                      <button
+                        type="button"
+                        className="button button-plain"
+                        onClick={resetLiveHarness}
+                      >
+                        重新配置
+                      </button>
+                      <span className="spacer" />
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        onClick={applyHarnessResult}
+                      >
+                        <Check size={14} />
+                        应用标注（{harnessResult.elements.length} 图元 /{" "}
+                        {harnessResult.expressions.length} Query）
+                      </button>
+                    </>
+                  ) : liveStats ? (
+                    <>
+                      <button
+                        type="button"
+                        className="button button-plain"
+                        onClick={resetLiveHarness}
+                      >
+                        返回配置
+                      </button>
+                      <span className="spacer" />
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        disabled={!refdetTypes.length}
+                        onClick={() => void executeRefDet()}
+                      >
+                        <RotateCw size={14} />
+                        重新运行
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="button button-plain"
+                        onClick={() => {
+                          setModal(null);
+                          showSettings();
+                        }}
+                      >
                         <Settings2 size={14} />
                         配置模型 / SAM2
-                      </>
-                    )}
-                  </button>
-                  <span className="spacer" />
-                  {harnessResult ? (
-                    <button
-                      type="button"
-                      className="button button-primary"
-                      onClick={applyHarnessResult}
-                    >
-                      <Check size={14} />
-                      应用标注（{harnessResult.elements.length} 图元 /{" "}
-                      {harnessResult.expressions.length} Query）
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="button button-primary"
-                      disabled={runningRefdet || !refdetTypes.length}
-                      onClick={() => void executeRefDet()}
-                    >
-                      {runningRefdet ? (
-                        <LoaderCircle className="spin" size={14} />
-                      ) : (
+                      </button>
+                      <span className="spacer" />
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        disabled={!refdetTypes.length}
+                        onClick={() => void executeRefDet()}
+                      >
                         <Wand2 size={14} />
-                      )}
-                      {runningRefdet ? "流水线执行中…" : "运行 6 阶段自动标注"}
-                    </button>
+                        启动闭环 Agent 自动标注
+                      </button>
+                    </>
                   )}
                 </div>
               </>

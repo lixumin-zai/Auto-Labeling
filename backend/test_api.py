@@ -200,90 +200,128 @@ class APITests(unittest.TestCase):
         self.assertEqual(neg_expr['elementIds'], [])
 
     def test_six_stage_harness_with_sam2_and_verification(self):
-        caption_reply = {
-            "domain": "物理实验",
-            "summary": "桌面左侧放置一台点燃的酒精灯，右侧为圆形烧杯与标号U。",
-            "key_objects": ["酒精灯", "酒精灯的灯芯", "圆形烧杯"],
-            "text_labels": ["A", "U"],
-            "spatial_relations": ["酒精灯位于烧杯左侧"],
-        }
-        plan_reply = {
-            "queries": [
-                {"query_type": "point", "query": "点A", "hint": "标注点"},
-                {"query_type": "part", "query": "酒精灯的灯芯", "hint": "仅灯芯"},
-                {"query_type": "basic_category", "query": "圆形烧杯", "hint": "圆形容器"},
-                {"query_type": "text_ref", "query": "文本U", "hint": "文本包围盒"},
-                {"query_type": "no_target", "query": "显微镜", "hint": "不存在"},
-                {"query_type": "外观属性", "query": "白色的纱布", "hint": "废弃类应被过滤"},
-            ]
-        }
-        ground_reply_1 = {
-            "results": [
-                {
-                    "query_id": "q1",
-                    "targets": [{"label": "点A", "tool": "vlm_point", "point": {"x": 200, "y": 500}}],
-                },
-                {
-                    "query_id": "q2",
-                    "targets": [
-                        {
-                            "label": "灯芯",
-                            "tool": "sam2_box",
-                            "tool_reason": "不规则局部部件适合SAM2分割",
-                            "bbox": {"xmin": 150, "ymin": 200, "xmax": 260, "ymax": 350},
-                        }
-                    ],
-                },
-                {
-                    "query_id": "q3",
-                    "targets": [
-                        {
-                            "label": "圆形烧杯",
-                            "tool": "code_exec",
-                            "tool_reason": "标准椭圆轮廓用几何代码更精确",
-                            "bbox": {"xmin": 500, "ymin": 300, "xmax": 700, "ymax": 550},
-                            "code": "x1, y1, x2, y2 = bbox\nresult = {'polygon': ellipse_polygon((x1+x2)/2, (y1+y2)/2, (x2-x1)/2, (y2-y1)/2, 16)}",
-                        }
-                    ],
-                },
-                {
-                    "query_id": "q4",
-                    "targets": [
-                        {
-                            "label": "文本U",
-                            "tool": "bbox_direct",
-                            "tool_reason": "文本最小包围盒直接用矩形框",
-                            "bbox": {"xmin": 750, "ymin": 100, "xmax": 810, "ymax": 170},
-                        }
-                    ],
-                },
-            ]
-        }
-        verify_reply = {
-            "checks": [
-                {"query_id": "q1", "verdict": "pass", "reason": "点位准确"},
-                {"query_id": "q2", "verdict": "pass", "reason": "局部部件边界清晰"},
-                {"query_id": "q3", "verdict": "pass", "reason": "椭圆轮廓贴合"},
-                {"query_id": "q4", "verdict": "pass", "reason": "文本包围盒准确"},
-                {"query_id": "q5", "verdict": "pass", "reason": "图中确实无显微镜"},
-            ]
-        }
+        def make_tc(tc_id: str, name: str, args: dict):
+            return {
+                "id": tc_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            }
+
         sample_usage = {
             "prompt_tokens": 1000,
             "completion_tokens": 200,
             "total_tokens": 1200,
             "prompt_tokens_details": {"cached_tokens": 400},
         }
+
+        # Turn 1: save_description + plan_queries (including deprecated 外观属性 which must be rejected)
+        turn1 = {
+            "role": "assistant",
+            "content": "先保存图像描述并规划 5 条覆盖多形式的 Query",
+            "tool_calls": [
+                make_tc(
+                    "tc1",
+                    "save_description",
+                    {
+                        "domain": "物理实验",
+                        "summary": "桌面左侧放置一台点燃的酒精灯，右侧为圆形烧杯与标号U。",
+                        "key_objects": ["酒精灯", "酒精灯的灯芯", "圆形烧杯"],
+                        "text_labels": ["A", "U"],
+                        "spatial_relations": ["酒精灯位于烧杯左侧"],
+                    },
+                ),
+                make_tc(
+                    "tc2",
+                    "plan_queries",
+                    {
+                        "queries": [
+                            {"query_id": "q1", "query_type": "point", "query": "点A"},
+                            {"query_id": "q2", "query_type": "part", "query": "酒精灯的灯芯"},
+                            {"query_id": "q3", "query_type": "basic_category", "query": "圆形烧杯"},
+                            {"query_id": "q4", "query_type": "text_ref", "query": "文本U"},
+                            {"query_id": "q5", "query_type": "no_target", "query": "显微镜"},
+                            {"query_id": "q6", "query_type": "外观属性", "query": "白色的纱布"},
+                        ]
+                    },
+                ),
+            ],
+        }
+        # Turn 2: call SAM2 for part q2, deliberately trigger a python sandbox error for q3, commit q1/q4/q5
+        turn2 = {
+            "role": "assistant",
+            "content": "按目标特性选择不同工具执行标注",
+            "tool_calls": [
+                make_tc(
+                    "tc3",
+                    "run_sam2",
+                    {"label": "灯芯", "bbox": {"xmin": 150, "ymin": 200, "xmax": 260, "ymax": 350}},
+                ),
+                make_tc(
+                    "tc4",
+                    "run_python",
+                    {"label": "圆形烧杯", "code": "import os\nresult = {}"},
+                ),
+                make_tc(
+                    "tc5",
+                    "upsert_annotation",
+                    {"query_id": "q1", "targets": [{"label": "点A", "point": {"x": 200, "y": 500}}]},
+                ),
+                make_tc(
+                    "tc6",
+                    "upsert_annotation",
+                    {
+                        "query_id": "q4",
+                        "targets": [
+                            {"label": "文本U", "bbox": {"xmin": 750, "ymin": 100, "xmax": 810, "ymax": 170}}
+                        ],
+                    },
+                ),
+                make_tc("tc7", "upsert_annotation", {"query_id": "q5", "targets": []}),
+            ],
+        }
+        # Turn 3: Agent sees tc4 error, fixes python code without import, commits q2(sam_1) & q3(geom_2), calls render_and_verify
+        turn3 = {
+            "role": "assistant",
+            "content": "修复几何代码并提交 SAM2 与椭圆轮廓结果，然后运行校验",
+            "tool_calls": [
+                make_tc(
+                    "tc8",
+                    "run_python",
+                    {
+                        "label": "圆形烧杯",
+                        "bbox": {"xmin": 500, "ymin": 300, "xmax": 700, "ymax": 550},
+                        "code": "x1, y1, x2, y2 = bbox\nresult = {'polygon': ellipse_polygon((x1+x2)/2, (y1+y2)/2, (x2-x1)/2, (y2-y1)/2, 16)}",
+                    },
+                ),
+                make_tc(
+                    "tc9",
+                    "upsert_annotation",
+                    {"query_id": "q2", "targets": [{"label": "灯芯", "geometry_ref": "sam_1"}]},
+                ),
+            ],
+        }
+        # Turn 4: Commit geom_2 for q3, verify & finish
+        turn4 = {
+            "role": "assistant",
+            "content": "提交修复后的 q3 椭圆并完成校验",
+            "tool_calls": [
+                make_tc(
+                    "tc10",
+                    "upsert_annotation",
+                    {"query_id": "q3", "targets": [{"label": "圆形烧杯", "geometry_ref": "geom_2"}]},
+                ),
+                make_tc("tc11", "render_and_verify", {"visual_inspect": True}),
+                make_tc("tc12", "finish", {"summary": "全部 5 条 Query 已标注并通过校验"}),
+            ],
+        }
+
         vlm_responses = [
             httpx.Response(
                 200,
-                json={
-                    "choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}],
-                    "usage": sample_usage,
-                },
+                json={"choices": [{"message": msg}], "usage": sample_usage},
                 request=httpx.Request("POST", "http://vlm/v1/chat/completions"),
             )
-            for payload in (caption_reply, plan_reply, ground_reply_1, verify_reply)
+            for msg in (turn1, turn2, turn3, turn4)
         ]
         sam2_poly = [[[155.0, 165.0], [250.0, 165.0], [255.0, 275.0], [152.0, 278.0]]]
         sam2_resp = httpx.Response(
@@ -320,39 +358,32 @@ class APITests(unittest.TestCase):
                     "sam2_url": "http://sam2/predict",
                     "enable_sam2": True,
                     "enable_code_exec": True,
-                    "enable_vlm_verify": True,
+                    "max_turns": 8,
+                    "max_cost_cny": 1.0,
                 },
             )
 
         self.assertEqual(res.status_code, 200)
         body = res.json()
-        self.assertEqual(
-            [s["stage"] for s in body["stages"]],
-            [
-                "image_input",
-                "image_description",
-                "query_generation",
-                "query_grounding",
-                "tool_segmentation",
-                "verification",
-            ],
-        )
-        # Only the 1 sam2_box target called SAM2 (NOT text_ref bbox_direct or code_exec!)
+        self.assertEqual(body["mode"], "agent_loop")
+        self.assertEqual(body["stop_reason"], "finished")
+        self.assertEqual(len(body["agent_turns"]), 4)
+        # Turn 2 run_python error was returned to agent (ok=False) and repaired in Turn 3 (ok=True)
+        t2_py = next(c for c in body["agent_turns"][1]["tool_calls"] if c["name"] == "run_python")
+        t3_py = next(c for c in body["agent_turns"][2]["tool_calls"] if c["name"] == "run_python")
+        self.assertFalse(t2_py["ok"])
+        self.assertTrue(t3_py["ok"])
+        # Only the 1 sam2 target called SAM2 (not text_ref or code_exec!)
         self.assertEqual(sam2_calls, 1)
         self.assertIn("【图像描述】lab.png", body["description_text"])
         self.assertEqual(len(body["planned_queries"]), 5)
         self.assertTrue(body["verification"]["passed"])
-        # Verify per-tool execution stats
         self.assertEqual(body["tool_stats"]["sam2_box"], 1)
         self.assertEqual(body["tool_stats"]["code_exec"], 1)
         self.assertEqual(body["tool_stats"]["bbox_direct"], 1)
         self.assertEqual(body["tool_stats"]["vlm_point"], 1)
-        # Verify Doubao cost tracking across 4 VLM calls:
-        # per call: uncached=600*4.8/1e6=0.00288, hit=400*1.2/1e6=0.00048, out=200*24/1e6=0.0048 => 0.00816 * 4 = 0.03264
+        # Cost across 4 turns: 4 * 0.00816 = 0.03264
         self.assertEqual(body["cost"]["total_calls"], 4)
-        self.assertEqual(body["cost"]["uncached_input_tokens"], 2400)
-        self.assertEqual(body["cost"]["cached_tokens"], 1600)
-        self.assertEqual(body["cost"]["completion_tokens"], 800)
         self.assertAlmostEqual(body["cost"]["total_cost"], 0.03264, places=5)
 
     def test_cost_calculation_and_geometry_sandbox_security(self):
@@ -391,6 +422,122 @@ class APITests(unittest.TestCase):
         self.assertEqual(self.client.put("/api/project", json=payload).status_code, 200)
         stored = self.client.get("/api/project").json()
         self.assertEqual(stored["images"][0]["description"], payload["images"][0]["description"])
+
+    def test_harness_stream_emits_live_events_and_final_result(self):
+        def make_tc(tc_id: str, name: str, args: dict):
+            return {
+                "id": tc_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            }
+
+        usage = {
+            "prompt_tokens": 500,
+            "completion_tokens": 100,
+            "total_tokens": 600,
+            "prompt_tokens_details": {"cached_tokens": 200},
+        }
+        turn1 = {
+            "role": "assistant",
+            "content": "保存场景描述并规划 2 条 Query",
+            "tool_calls": [
+                make_tc(
+                    "s1",
+                    "save_description",
+                    {"domain": "几何图形", "summary": "画面包含一个点A和一块矩形区域。"},
+                ),
+                make_tc(
+                    "s2",
+                    "plan_queries",
+                    {
+                        "queries": [
+                            {"query_id": "q1", "query_type": "point", "query": "点A"},
+                            {"query_id": "q2", "query_type": "basic_category", "query": "蓝色矩形"},
+                        ]
+                    },
+                ),
+            ],
+        }
+        turn2 = {
+            "role": "assistant",
+            "content": "标注全部 Query 并自检结束",
+            "tool_calls": [
+                make_tc(
+                    "s3",
+                    "upsert_annotation",
+                    {"query_id": "q1", "targets": [{"label": "点A", "point": {"x": 200, "y": 300}}]},
+                ),
+                make_tc(
+                    "s4",
+                    "upsert_annotation",
+                    {
+                        "query_id": "q2",
+                        "targets": [
+                            {"label": "蓝色矩形", "bbox": {"xmin": 400, "ymin": 400, "xmax": 700, "ymax": 700}}
+                        ],
+                    },
+                ),
+                make_tc("s5", "render_and_verify", {"visual_inspect": False}),
+                make_tc("s6", "finish", {"summary": "完成标注"}),
+            ],
+        }
+
+        queue = [
+            httpx.Response(
+                200,
+                json={"choices": [{"message": msg}], "usage": usage},
+                request=httpx.Request("POST", "http://vlm/v1/chat/completions"),
+            )
+            for msg in (turn1, turn2)
+        ]
+        shared_client = AsyncMock()
+        shared_client.post.side_effect = lambda *args, **kwargs: queue.pop(0)
+
+        with patch("httpx.AsyncClient") as client_factory:
+            client_factory.return_value.__aenter__.return_value = shared_client
+            res = self.client.post(
+                "/api/harness/auto-label/stream",
+                json={
+                    "image": "data:image/png;base64,dGVzdA==",
+                    "image_width": 1000,
+                    "image_height": 800,
+                    "image_name": "stream.png",
+                    "base_url": "http://vlm/v1",
+                    "api_key": "sk-test",
+                    "model": "test-vlm",
+                    "enable_sam2": False,
+                    "enable_visual_inspect": False,
+                    "max_turns": 6,
+                    "max_cost_cny": 1.0,
+                },
+            )
+
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("application/x-ndjson", res.headers.get("content-type", ""))
+        events = [json.loads(line) for line in res.text.splitlines() if line.strip()]
+        types = [e["type"] for e in events]
+        self.assertEqual(types[0], "start")
+        self.assertEqual(types[-1], "result")
+        self.assertIn("turn_start", types)
+        self.assertIn("assistant_response", types)
+        self.assertIn("tool_start", types)
+        self.assertIn("tool_end", types)
+        self.assertIn("turn_end", types)
+
+        # Verify save_description & plan_queries live payloads
+        desc_evt = next(e for e in events if e["type"] == "tool_end" and e["name"] == "save_description")
+        self.assertIn("【图像描述】stream.png", desc_evt["description_text"])
+        plan_evt = next(e for e in events if e["type"] == "tool_end" and e["name"] == "plan_queries")
+        self.assertEqual(len(plan_evt["planned_queries"]), 2)
+        upsert_evt = next(e for e in events if e["type"] == "tool_end" and e["name"] == "upsert_annotation")
+        self.assertEqual(upsert_evt["query_id"], "q1")
+        self.assertFalse(upsert_evt["is_repair"])
+
+        final_result = events[-1]["result"]
+        self.assertEqual(final_result["stop_reason"], "finished")
+        self.assertEqual(len(final_result["elements"]), 2)
+        self.assertEqual(len(final_result["expressions"]), 2)
+        self.assertEqual(final_result["cost"]["total_calls"], 2)
 
 
 if __name__ == '__main__':

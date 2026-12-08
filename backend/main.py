@@ -5,6 +5,7 @@ No model weights or inference runtime are required by this service.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from typing import Literal
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
 from harness import (
@@ -201,12 +203,16 @@ class HarnessRequest(BaseModel):
     image_name: str = Field(default="image.jpg", max_length=200)
     query_types: list[QueryTypeKey] | None = None
     extra_instruction: str = Field(default="", max_length=1000)
-    max_queries: int = Field(default=14, ge=1, le=60)
+    max_queries: int = Field(default=10, ge=1, le=60)
+    max_turns: int = Field(default=12, ge=2, le=30)
+    max_cost_cny: float = Field(default=1.0, ge=0.01, le=50.0)
     enable_sam2: bool = True
     enable_code_exec: bool = True
     enable_vlm_polygon: bool = True
+    enable_crop_zoom: bool = True
+    enable_visual_inspect: bool = True
     fallback_to_bbox: bool = True
-    enable_vlm_verify: bool = False
+    enable_vlm_verify: bool = True
     drop_failed: bool = True
     base_url: str | None = None
     api_key: str | None = None
@@ -335,11 +341,7 @@ async def run_refdet(request: RefDetRequest):
         raise HTTPException(502, f"RefDet 返回格式无法解析：{exc}") from exc
 
 
-@app.post("/api/harness/auto-label", response_model=HarnessRunResult)
-async def run_auto_label_harness(request: HarnessRequest):
-    """Execute the full 6-stage auto-labeling harness:
-    图片输入 -> 图片描述 -> 给出所有Query -> 根据Query定位BBox/几何 -> SAM2分割精修 -> 校验
-    """
+def _build_harness_runtime(request: HarnessRequest) -> tuple[AutoLabelHarness, HarnessConfig]:
     base_url = (request.base_url or os.getenv("REFDET_BASE_URL", "")).strip()
     if not base_url:
         raise HTTPException(503, "尚未配置模型服务。请在服务设置或 .env 中配置 REFDET_BASE_URL。")
@@ -359,9 +361,13 @@ async def run_auto_label_harness(request: HarnessRequest):
         query_types=request.query_types,
         extra_instruction=request.extra_instruction,
         max_queries=request.max_queries,
+        max_turns=request.max_turns,
+        max_cost_cny=request.max_cost_cny,
         enable_sam2=request.enable_sam2,
         enable_code_exec=request.enable_code_exec,
         enable_vlm_polygon=request.enable_vlm_polygon,
+        enable_crop_zoom=request.enable_crop_zoom,
+        enable_visual_inspect=request.enable_visual_inspect,
         sam2_url=sam2_url or None,
         sam2_api_key=sam2_key or None,
         fallback_to_bbox=request.fallback_to_bbox,
@@ -369,6 +375,13 @@ async def run_auto_label_harness(request: HarnessRequest):
         drop_failed=request.drop_failed,
         color_offset=request.color_offset,
     )
+    return harness, cfg
+
+
+@app.post("/api/harness/auto-label", response_model=HarnessRunResult)
+async def run_auto_label_harness(request: HarnessRequest):
+    """Execute the closed-loop auto-labeling agent harness and return the final result."""
+    harness, cfg = _build_harness_runtime(request)
     try:
         return await harness.arun(
             request.image,
@@ -383,6 +396,57 @@ async def run_auto_label_harness(request: HarnessRequest):
         raise HTTPException(502, f"自动标注流水线调用上游服务失败：{exc}") from exc
     except (ValueError, TypeError) as exc:
         raise HTTPException(502, f"自动标注流水线解析失败：{exc}") from exc
+
+
+@app.post("/api/harness/auto-label/stream")
+async def stream_auto_label_harness(request: HarnessRequest):
+    """Stream real-time NDJSON agent loop events (turn/tool/visual preview/cost/result)."""
+    harness, cfg = _build_harness_runtime(request)
+    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    async def on_event(evt: dict) -> None:
+        await queue.put(evt)
+
+    async def worker() -> None:
+        try:
+            await harness.arun(
+                request.image,
+                width=request.image_width,
+                height=request.image_height,
+                image_name=request.image_name,
+                config=cfg,
+                on_event=on_event,
+            )
+        except httpx.TimeoutException:
+            await queue.put({"type": "error", "message": "自动标注 Agent 调用模型超时，请稍后重试。"})
+        except httpx.HTTPError as exc:
+            await queue.put({"type": "error", "message": f"自动标注 Agent 调用上游服务失败：{exc}"})
+        except Exception as exc:
+            await queue.put({"type": "error", "message": f"自动标注 Agent 执行失败：{exc}"})
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(worker())
+
+    async def ndjson_generator():
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        ndjson_generator(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 if __name__ == "__main__":

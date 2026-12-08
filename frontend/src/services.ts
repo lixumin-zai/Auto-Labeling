@@ -136,7 +136,30 @@ export type HarnessVerification = {
   }[];
 };
 
+export type AgentToolCallTrace = {
+  name: string;
+  args_summary: string;
+  ok: boolean;
+  result_summary: string;
+  duration_ms: number;
+  has_visual_feedback: boolean;
+};
+
+export type AgentTurnTrace = {
+  turn: number;
+  assistant_note: string;
+  tool_calls: AgentToolCallTrace[];
+  duration_ms: number;
+  turn_cost: number;
+  cumulative_cost: number;
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+};
+
 export type HarnessRunResult = {
+  mode: "agent_loop";
+  stop_reason: "finished" | "max_turns" | "budget_exceeded" | "no_tool_calls";
   description: {
     summary: string;
     domain: string;
@@ -146,6 +169,9 @@ export type HarnessRunResult = {
   };
   description_text: string;
   stages: HarnessStageTrace[];
+  agent_turns: AgentTurnTrace[];
+  repair_count: number;
+  preview_image?: string | null;
   verification: HarnessVerification;
   cost: CostSummary;
   tool_stats: Record<string, number>;
@@ -153,18 +179,142 @@ export type HarnessRunResult = {
   expressions: Expression[];
 };
 
+export type PlannedQueryBrief = {
+  query_id: string;
+  query_type: QueryTypeKey;
+  category: string;
+  query: string;
+};
+
+export type HarnessStreamEvent =
+  | {
+      type: "start";
+      image: { id: string; name: string; width: number; height: number };
+      max_turns: number;
+      max_cost_cny: number;
+      pricing: CostSummary["pricing"];
+      model: string;
+    }
+  | {
+      type: "turn_start";
+      turn: number;
+      max_turns: number;
+      cumulative_cost: number;
+    }
+  | {
+      type: "assistant_response";
+      turn: number;
+      assistant_note: string;
+      tool_count: number;
+      turn_cost: number;
+      cumulative_cost: number;
+      prompt_tokens: number;
+      uncached_input_tokens: number;
+      cached_tokens: number;
+      completion_tokens: number;
+      total_tokens: number;
+    }
+  | {
+      type: "tool_start";
+      turn: number;
+      call_index: number;
+      call_id: string;
+      name: string;
+      args_summary: string;
+    }
+  | {
+      type: "tool_end";
+      turn: number;
+      call_index: number;
+      call_id: string;
+      name: string;
+      args_summary: string;
+      ok: boolean;
+      result_summary: string;
+      duration_ms: number;
+      has_visual_feedback: boolean;
+      planned_count: number;
+      annotated_count: number;
+      repair_count: number;
+      description_text?: string;
+      domain?: string;
+      planned_queries?: PlannedQueryBrief[];
+      query_id?: string;
+      is_repair?: boolean;
+      visual_preview?: string;
+    }
+  | {
+      type: "turn_end";
+      turn: number;
+      trace: AgentTurnTrace;
+      planned_count: number;
+      annotated_count: number;
+      repair_count: number;
+    }
+  | {
+      type: "budget_reached";
+      turn: number;
+      cumulative_cost: number;
+      max_cost_cny: number;
+    }
+  | {
+      type: "result";
+      result: HarnessRunResult;
+    }
+  | {
+      type: "error";
+      message: string;
+    };
+
+export type HarnessRunOptions = {
+  queryTypes?: QueryTypeKey[];
+  extraInstruction?: string;
+  maxQueries?: number;
+  maxTurns?: number;
+  maxCostCny?: number;
+  enableSam2?: boolean;
+  enableCodeExec?: boolean;
+  enableVlmPolygon?: boolean;
+  enableCropZoom?: boolean;
+  enableVisualInspect?: boolean;
+};
+
+function buildHarnessPayload(
+  settings: Settings,
+  image: ImageRecord,
+  dataUrl: string,
+  options: HarnessRunOptions,
+) {
+  return {
+    image: dataUrl,
+    image_width: image.width,
+    image_height: image.height,
+    image_name: image.name,
+    query_types:
+      options.queryTypes && options.queryTypes.length
+        ? options.queryTypes
+        : undefined,
+    extra_instruction: options.extraInstruction ?? "",
+    max_queries: options.maxQueries ?? 10,
+    max_turns: options.maxTurns ?? 12,
+    max_cost_cny: options.maxCostCny ?? 1.0,
+    enable_sam2: options.enableSam2 ?? true,
+    enable_code_exec: options.enableCodeExec ?? true,
+    enable_vlm_polygon: options.enableVlmPolygon ?? true,
+    enable_crop_zoom: options.enableCropZoom ?? true,
+    enable_visual_inspect: options.enableVisualInspect ?? true,
+    base_url: settings.refdetUrl || undefined,
+    api_key: settings.refdetApiKey || undefined,
+    model: settings.refdetModel || undefined,
+    sam2_url: settings.samUrl || undefined,
+    color_offset: image.elements.length,
+  };
+}
+
 export async function runAutoLabelHarness(
   settings: Settings,
   image: ImageRecord,
-  options: {
-    queryTypes?: QueryTypeKey[];
-    extraInstruction?: string;
-    maxQueries?: number;
-    enableSam2?: boolean;
-    enableCodeExec?: boolean;
-    enableVlmPolygon?: boolean;
-    enableVlmVerify?: boolean;
-  },
+  options: HarnessRunOptions,
 ): Promise<HarnessRunResult> {
   const dataUrl = await imageAsDataURL(image.src);
   const body = await requestAPI(
@@ -172,27 +322,7 @@ export async function runAutoLabelHarness(
     "/harness/auto-label",
     {
       method: "POST",
-      body: JSON.stringify({
-        image: dataUrl,
-        image_width: image.width,
-        image_height: image.height,
-        image_name: image.name,
-        query_types:
-          options.queryTypes && options.queryTypes.length
-            ? options.queryTypes
-            : undefined,
-        extra_instruction: options.extraInstruction ?? "",
-        max_queries: options.maxQueries ?? 14,
-        enable_sam2: options.enableSam2 ?? true,
-        enable_code_exec: options.enableCodeExec ?? true,
-        enable_vlm_polygon: options.enableVlmPolygon ?? true,
-        enable_vlm_verify: options.enableVlmVerify ?? false,
-        base_url: settings.refdetUrl || undefined,
-        api_key: settings.refdetApiKey || undefined,
-        model: settings.refdetModel || undefined,
-        sam2_url: settings.samUrl || undefined,
-        color_offset: image.elements.length,
-      }),
+      body: JSON.stringify(buildHarnessPayload(settings, image, dataUrl, options)),
     },
     360000,
   );
@@ -200,6 +330,82 @@ export async function runAutoLabelHarness(
     throw new Error("自动标注 Harness 返回格式无效。");
   }
   return body as HarnessRunResult;
+}
+
+export async function streamAutoLabelHarness(
+  settings: Settings,
+  image: ImageRecord,
+  options: HarnessRunOptions,
+  onEvent: (event: HarnessStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<HarnessRunResult> {
+  const dataUrl = await imageAsDataURL(image.src);
+  const response = await fetch(
+    `${settings.apiUrl.replace(/\/$/, "")}/harness/auto-label/stream`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildHarnessPayload(settings, image, dataUrl, options)),
+      signal,
+    },
+  );
+  if (!response.ok) {
+    let message = `服务请求失败 (${response.status})`;
+    try {
+      const body = await response.json();
+      if (typeof body.detail === "string") message = body.detail;
+    } catch {
+      /* fallback to HTTP status */
+    }
+    throw new Error(message);
+  }
+  if (!response.body) {
+    throw new Error("当前浏览器不支持流式响应，请升级浏览器。");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let finalResult: HarnessRunResult | null = null;
+
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const evt = JSON.parse(trimmed) as HarnessStreamEvent;
+    onEvent(evt);
+    if (evt.type === "error") {
+      throw new Error(evt.message || "自动标注 Agent 执行失败");
+    }
+    if (evt.type === "result") {
+      finalResult = evt.result;
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl = buffer.indexOf("\n");
+      while (nl !== -1) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        processLine(line);
+        nl = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!finalResult) {
+    throw new Error("自动标注流已结束，但未收到最终标注结果。");
+  }
+  return finalResult;
 }
 
 export function downloadTextFile(filename: string, content: string) {

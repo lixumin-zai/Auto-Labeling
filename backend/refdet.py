@@ -810,6 +810,47 @@ class RefDetAgent:
         msg = f"HTTP {response.status_code}" + (f": {detail}" if detail else "")
         raise httpx.HTTPStatusError(msg, request=response.request, response=response)
 
+    async def achat_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        temperature: float = 0.2,
+        stage: str = "agent_turn",
+        pricing: PricingConfig | None = None,
+        tool_choice: str | dict[str, Any] = "auto",
+    ) -> tuple[dict[str, Any], TokenUsage]:
+        """Single turn of OpenAI-compatible function/tool calling with token & cost accounting."""
+        resolved_pricing = pricing or load_pricing_from_env()
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": temperature,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": tool_choice,
+        }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
+
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(
+                self._endpoint(), json=payload, headers=self._headers()
+            )
+            self._raise_for_status(response)
+            body = response.json()
+
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("Upstream response missing 'choices'")
+        message = choices[0].get("message") or {}
+        usage = compute_token_usage(
+            body.get("usage"),
+            resolved_pricing,
+            stage=stage,
+            model=str(body.get("model") or self.model),
+        )
+        return message, usage
+
     async def achat_json_with_usage(
         self,
         system_prompt: str,

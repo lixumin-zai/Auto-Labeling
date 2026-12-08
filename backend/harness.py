@@ -1,26 +1,25 @@
-"""Robust Agentic 6-Stage Auto-Labeling Harness for Referring Detection & Segmentation.
+"""Pi-Style Minimalist Closed-Loop Agent Harness for Referring Detection & Segmentation.
 
-Key design:
-- SAM2 is treated as ONE pluggable tool among several — NOT forced onto every target.
-- The multimodal model decides per-target how to obtain the best segmentation/geometry:
-  * `bbox_direct`  — tight rectangle (text boxes, frames, flowchart blocks)
-  * `vlm_polygon`  — multi-vertex semantic contour traced by VLM (Doubao/GPT/etc.)
-  * `code_exec`    — safe pure-Python geometry synthesis sandbox (ellipses, arcs, intersections, curves)
-  * `sam2_box` / `sam2_point` — SAM2 mask refinement when SAM2 is available and suited to the object
-  * `vlm_point` / `vlm_line` — direct point/line/path geometry
-  * `none`         — empty target for `无目标 / 拒识`
-- Tracks token usage (uncached input / cache-hit / output) and RMB cost configured in `.env`.
-- Generates and exports a persistent plain-text image description (`description_text`).
+Core philosophy (inspired by Pi's `pi-agent-core`):
+- Transparent, state-driven `while turn < max_turns and cost < max_cost_cny:` tool-use loop.
+- No rigid hardcoded per-target pipeline: the multimodal model autonomously chooses tools,
+  inspects cropped details (`crop_zoom`), writes & self-repairs Python geometry code (`run_python`),
+  invokes SAM2 when helpful (`run_sam2`), renders its own annotations back onto the image for
+  visual self-inspection (`render_and_verify`), repairs any defects, and finishes once verified.
+- Full Doubao / OpenAI token & RMB cost accounting (uncached input / cache-hit / output)
+  with hard budget guardrails and persistent plain-text image description export.
 
-CLI usage:
+CLI usage (single image or folder):
     backend/.venv/bin/python backend/harness.py frontend/public/images/living-room.jpg \
-        --output out/project.json --description-out out/desc.txt --trace out/trace.json
+        --output out/project.json --trace out/trace.json
+For high-throughput local batch processing with resume & concurrency, see `backend/batch_label.py`.
 """
 from __future__ import annotations
 
 import ast
 import asyncio
 import base64
+import io
 import json
 import math
 import mimetypes
@@ -28,6 +27,7 @@ import os
 import struct
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -54,9 +54,15 @@ from refdet import (
 
 load_dotenv_files()
 
+try:
+    from PIL import Image, ImageDraw
+except ImportError:  # pragma: no cover
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+
 
 # ---------------------------------------------------------------------------
-# Stage 1: Image Input & Pure-Stdlib Dimension Reader
+# Stage 1: Image Ingestion & Pure-Stdlib Dimension Reader
 # ---------------------------------------------------------------------------
 
 
@@ -132,6 +138,15 @@ class ImageInput(BaseModel):
     width: int = Field(gt=0)
     height: int = Field(gt=0)
 
+    def decode_bytes(self) -> bytes | None:
+        if "," not in self.data_url:
+            return None
+        try:
+            _, b64 = self.data_url.split(",", 1)
+            return base64.b64decode(b64)
+        except Exception:
+            return None
+
 
 async def ingest_image(
     source: str | Path,
@@ -141,7 +156,7 @@ async def ingest_image(
     name: str | None = None,
     timeout: float = 30.0,
 ) -> ImageInput:
-    """Stage 1: Normalize file path / data URL / HTTP URL into ImageInput with exact dimensions."""
+    """Normalize file path / data URL / HTTP URL into ImageInput with exact dimensions."""
     raw_bytes: bytes | None = None
     data_url: str
     resolved_name = name or "image.jpg"
@@ -193,7 +208,139 @@ async def ingest_image(
 
 
 # ---------------------------------------------------------------------------
-# Safe Pure-Python Geometry Code Sandbox (`code_exec` tool)
+# Visual Tools: Crop-and-Zoom & Overlay Preview Renderer (Pillow)
+# ---------------------------------------------------------------------------
+
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    c = hex_color.lstrip("#")
+    if len(c) != 6:
+        return (16, 185, 129)
+    return (int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+
+
+def _crop_zoom_image(
+    image: ImageInput,
+    norm_box: tuple[int, int, int, int],
+    *,
+    margin_ratio: float = 0.06,
+    max_side: int = 768,
+) -> tuple[str | None, dict[str, int]]:
+    """Crop normalized (ymin, xmin, ymax, xmax) region with slight context margin for visual zoom."""
+    y1, x1, y2, x2 = norm_box
+    bw = max(10, x2 - x1)
+    bh = max(10, y2 - y1)
+    pad_x = max(15, int(bw * margin_ratio))
+    pad_y = max(15, int(bh * margin_ratio))
+    cx1 = max(0, x1 - pad_x)
+    cy1 = max(0, y1 - pad_y)
+    cx2 = min(1000, x2 + pad_x)
+    cy2 = min(1000, y2 + pad_y)
+    bounds = {"xmin": cx1, "ymin": cy1, "xmax": cx2, "ymax": cy2}
+
+    if Image is None:
+        return None, bounds
+    raw = image.decode_bytes()
+    if not raw:
+        return None, bounds
+    try:
+        im = Image.open(io.BytesIO(raw)).convert("RGB")
+    except Exception:
+        return None, bounds
+
+    px1 = max(0, min(im.width - 1, int(round(cx1 / 1000.0 * im.width))))
+    py1 = max(0, min(im.height - 1, int(round(cy1 / 1000.0 * im.height))))
+    px2 = max(px1 + 2, min(im.width, int(round(cx2 / 1000.0 * im.width))))
+    py2 = max(py1 + 2, min(im.height, int(round(cy2 / 1000.0 * im.height))))
+    crop = im.crop((px1, py1, px2, py2))
+
+    scale = min(max_side / max(crop.width, 1), max_side / max(crop.height, 1), 2.5)
+    if scale != 1.0:
+        crop = crop.resize(
+            (max(32, int(crop.width * scale)), max(32, int(crop.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+
+    buf = io.BytesIO()
+    crop.save(buf, format="JPEG", quality=88)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}", bounds
+
+
+def _render_overlay_preview(
+    image: ImageInput,
+    queries: list[GroundedQuery],
+    *,
+    max_side: int = 1024,
+) -> str | None:
+    """Render all current annotations (polygons, points, lines, IDs) onto the image for visual inspection."""
+    if Image is None or ImageDraw is None:
+        return None
+    raw = image.decode_bytes()
+    if not raw:
+        return None
+    try:
+        base = Image.open(io.BytesIO(raw)).convert("RGBA")
+    except Exception:
+        return None
+
+    scale = min(1.0, max_side / max(base.width, base.height, 1))
+    rw = max(64, int(round(base.width * scale)))
+    rh = max(64, int(round(base.height * scale)))
+    if scale < 1.0:
+        base = base.resize((rw, rh), Image.Resampling.LANCZOS)
+
+    sx = rw / float(image.width)
+    sy = rh / float(image.height)
+    overlay = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay, "RGBA")
+
+    color_idx = 0
+    for g in queries:
+        rgb = _hex_to_rgb(STUDIO_COLORS[color_idx % len(STUDIO_COLORS)])
+        color_idx += 1
+        for t in g.targets:
+            anchor: tuple[float, float] | None = None
+            if t.geometry == "region" and t.polygons:
+                for poly in t.polygons:
+                    if len(poly) < 3:
+                        continue
+                    pts = [(p[0] * sx, p[1] * sy) for p in poly]
+                    draw.polygon(pts, fill=(rgb[0], rgb[1], rgb[2], 64))
+                    draw.line(pts + [pts[0]], fill=(rgb[0], rgb[1], rgb[2], 240), width=3)
+                    if anchor is None:
+                        anchor = (min(p[0] for p in pts), min(p[1] for p in pts))
+            elif t.geometry == "point" and t.point is not None:
+                px, py = t.point[0] * sx, t.point[1] * sy
+                r = 9
+                draw.ellipse((px - r, py - r, px + r, py + r), fill=(rgb[0], rgb[1], rgb[2], 95), outline=(rgb[0], rgb[1], rgb[2], 255), width=2)
+                draw.line((px - 13, py, px + 13, py), fill=(255, 255, 255, 230), width=2)
+                draw.line((px, py - 13, px, py + 13), fill=(255, 255, 255, 230), width=2)
+                anchor = (px + 10, max(4, py - 18))
+            elif t.geometry == "line" and t.points and len(t.points) >= 2:
+                pts = [(p[0] * sx, p[1] * sy) for p in t.points]
+                draw.line(pts, fill=(0, 0, 0, 170), width=6)
+                draw.line(pts, fill=(rgb[0], rgb[1], rgb[2], 255), width=3)
+                for end_pt in (pts[0], pts[-1]):
+                    draw.ellipse((end_pt[0] - 4, end_pt[1] - 4, end_pt[0] + 4, end_pt[1] + 4), fill=(255, 255, 255, 255), outline=(rgb[0], rgb[1], rgb[2], 255), width=2)
+                anchor = (pts[0][0], max(4, pts[0][1] - 18))
+
+            if anchor is not None:
+                tag = g.query_id
+                tx = max(2, min(rw - 46, int(anchor[0])))
+                ty = max(2, min(rh - 20, int(anchor[1]) - 18))
+                draw.rectangle((tx, ty, tx + max(28, len(tag) * 9 + 10), ty + 18), fill=(rgb[0], rgb[1], rgb[2], 235))
+                draw.text((tx + 5, ty + 3), tag, fill=(255, 255, 255, 255))
+
+    combined = Image.alpha_composite(base, overlay).convert("RGB")
+    buf = io.BytesIO()
+    combined.save(buf, format="JPEG", quality=84)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+# ---------------------------------------------------------------------------
+# Safe Pure-Python Geometry Code Sandbox (`run_python` tool)
 # ---------------------------------------------------------------------------
 
 
@@ -366,14 +513,7 @@ def execute_geometry_code(
     height: int,
     bbox: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
-    """Execute a small, AST-verified pure-Python geometry snippet in a restricted sandbox.
-
-    The snippet must assign `result` to a dict containing one of:
-      - `{"polygon": [(x, y), ...]}` or `{"polygons": [[(x, y), ...], ...]}`
-      - `{"points": [(x, y), ...], "line_kind"?: "segment"|"line"|"path"}`
-      - `{"point": (x, y)}`
-    Coordinates are in original image pixels.
-    """
+    """Execute an AST-verified pure-Python geometry snippet in a restricted sandbox."""
     tree = ast.parse(code, mode="exec")
     node_count = 0
     for node in ast.walk(tree):
@@ -465,7 +605,7 @@ def execute_geometry_code(
 
 
 # ---------------------------------------------------------------------------
-# Typed Models for Stages 2–6 + Agentic Tool Routing + Cost Accounting
+# Typed Data Models
 # ---------------------------------------------------------------------------
 
 SegmentationToolName = Literal[
@@ -516,9 +656,8 @@ class GroundedTarget(BaseModel):
     point: tuple[float, float] | None = None
     points: list[tuple[float, float]] | None = None
     line_kind: LineKind | None = None
-    bbox: tuple[float, float, float, float] | None = None  # pixel [x1, y1, x2, y2]
+    bbox: tuple[float, float, float, float] | None = None
     polygons: list[list[tuple[float, float]]] = Field(default_factory=list)
-    sam_points: list[dict[str, Any]] = Field(default_factory=list)
     chosen_tool: SegmentationToolName = "bbox_direct"
     executed_tool: SegmentationToolName = "bbox_direct"
     tool_reason: str = ""
@@ -555,6 +694,27 @@ class VerificationReport(BaseModel):
     issues: list[VerificationIssue] = Field(default_factory=list)
 
 
+class AgentToolCallTrace(BaseModel):
+    name: str
+    args_summary: str
+    ok: bool
+    result_summary: str
+    duration_ms: int
+    has_visual_feedback: bool = False
+
+
+class AgentTurnTrace(BaseModel):
+    turn: int
+    assistant_note: str = ""
+    tool_calls: list[AgentToolCallTrace] = Field(default_factory=list)
+    duration_ms: int = 0
+    turn_cost: float = 0.0
+    cumulative_cost: float = 0.0
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+
+
 StageName = Literal[
     "image_input",
     "image_description",
@@ -577,14 +737,18 @@ class StageTrace(BaseModel):
 class HarnessConfig(BaseModel):
     query_types: list[QueryTypeKey] | None = None
     extra_instruction: str = ""
-    max_queries: int = Field(default=14, ge=1, le=60)
+    max_queries: int = Field(default=10, ge=1, le=60)
+    max_turns: int = Field(default=12, ge=2, le=30)
+    max_cost_cny: float = Field(default=1.0, ge=0.01, le=50.0)
     enable_sam2: bool = True
     enable_code_exec: bool = True
     enable_vlm_polygon: bool = True
+    enable_crop_zoom: bool = True
+    enable_visual_inspect: bool = True
     sam2_url: str | None = None
     sam2_api_key: str | None = None
     fallback_to_bbox: bool = True
-    enable_vlm_verify: bool = False
+    enable_vlm_verify: bool = True
     drop_failed: bool = True
     min_box_area_px: float = 16.0
     color_offset: int = 0
@@ -593,6 +757,8 @@ class HarnessConfig(BaseModel):
 
 
 class HarnessRunResult(BaseModel):
+    mode: Literal["agent_loop"] = "agent_loop"
+    stop_reason: Literal["finished", "max_turns", "budget_exceeded", "no_tool_calls"] = "finished"
     image: dict[str, Any]
     description: ImageDescription
     description_text: str
@@ -601,7 +767,10 @@ class HarnessRunResult(BaseModel):
     verification: VerificationReport
     cost: CostSummary
     tool_stats: dict[str, int] = Field(default_factory=dict)
-    stages: list[StageTrace]
+    repair_count: int = 0
+    agent_turns: list[AgentTurnTrace] = Field(default_factory=list)
+    stages: list[StageTrace] = Field(default_factory=list)
+    preview_image: str | None = None
     elements: list[dict[str, Any]]
     expressions: list[dict[str, Any]]
 
@@ -694,151 +863,346 @@ class Sam2HttpAdapter:
 
 
 # ---------------------------------------------------------------------------
-# Prompts for Agentic Stages
+# Tool Definitions (OpenAI Function Calling Schema — Pi-Style Minimal Core)
 # ---------------------------------------------------------------------------
 
-CAPTION_SYSTEM_PROMPT = """你是一位精确的视觉场景与试题图表分析专家。请仔细观察图像，输出客观、结构化的图像描述，为后续指代 Query 生成与标注留档提供事实依据。
-仅输出合法 JSON，不要附带任何解释文字：
-{
-  "domain": "学科或场景类别（如：物理实验图 / 几何图形 / 室内场景 / 化学装置等）",
-  "summary": "用 2-4 句话客观概括图像主体内容、布局和关键细节，不臆造图中不存在的元素",
-  "key_objects": ["列出图中可见的关键物体及显著局部部件"],
-  "text_labels": ["列出图中实际出现的字母、数字或文字标号；若无文字则为空数组"],
-  "spatial_relations": ["列出关键的空间方位、排序和物理状态关系"]
-}"""
 
-
-def _build_query_plan_prompt(
-    active_keys: list[QueryTypeKey],
-    max_queries: int,
-) -> str:
-    specs = [QUERY_SPEC_BY_KEY[k] for k in active_keys if k in QUERY_SPEC_BY_KEY]
-    lines = [
-        f"{i}. `{spec.key}`（{spec.label}）：{spec.description} | 样例：{'、'.join(spec.examples)} | 预期：{spec.expected_output}"
-        for i, spec in enumerate(specs, start=1)
-    ]
-    return f"""你是 Referring Detection & Segmentation 数据集构建专家。请基于图像与已生成的图像描述，规划出一组覆盖多种形式的精炼 Query（总数不超过 {max_queries} 条）。
-
-# 允许的 Query 形式（严格限定在以下范围内）
-{chr(10).join(lines)}
-
-# 严格规则
-1. 禁止生成废弃类别：不得生成纯「外观属性」状语（如“白色的纱布”）或「功能与常识推理」（如“用来加热的仪器”“最重的小球”）。
-2. 每条 Query 必须准确归类到最贴切的 `query_type`，且必须基于图像事实（`no_target` 除外）。
-3. 若允许 `spatial`（空间与方位），Query 必须带明确参照物或画面方位。
-4. 若允许 `part`（部件级指代），Query 必须明确指向某完整物体的局部部件（如“xx的yy”）。
-5. 若允许 `no_target`（无目标 / 拒识），请构造 1-2 条图中实际不存在或属性组合错误的拒识 Query。
-6. 图中不适用某种形式（如无几何点/线或无文本标号）时可跳过该形式，不要生造。
-
-# 输出格式（仅输出合法 JSON）
-{{
-  "queries": [
-    {{"query_type": "basic_category", "query": "酒精灯", "hint": "覆盖图中全部酒精灯"}},
-    {{"query_type": "part", "query": "酒精灯的灯芯", "hint": "仅分割灯芯部件"}},
-    {{"query_type": "no_target", "query": "显微镜", "hint": "图中未出现"}}
-  ]
-}}"""
-
-
-def _build_grounding_router_prompt(
+def _build_agent_tools(
     *,
     sam2_available: bool,
-    code_exec_available: bool,
-    vlm_polygon_available: bool,
-) -> str:
-    tool_docs = [
-        "- `bbox_direct`: 直接使用紧致矩形框。最适合**文本标签（如 U、CHANEL）、矩形相框/画框、流程图方框、表格单元格、规整矩形物体**。",
+    enable_code_exec: bool,
+    enable_crop_zoom: bool,
+) -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "save_description",
+                "description": "保存当前图像的结构化描述文本（第 1 步必须调用）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "domain": {"type": "string", "description": "学科或场景类型"},
+                        "summary": {"type": "string", "description": "2-4 句客观画面描述"},
+                        "key_objects": {"type": "array", "items": {"type": "string"}},
+                        "text_labels": {"type": "array", "items": {"type": "string"}},
+                        "spatial_relations": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["domain", "summary"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "plan_queries",
+                "description": "登记本次要标注的 Query 清单（覆盖多种允许的 Query 形式，严禁使用废弃类别）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "queries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "query_id": {"type": "string", "description": "如 q1, q2"},
+                                    "query_type": {
+                                        "type": "string",
+                                        "enum": [s.key for s in QUERY_TYPE_SPECS],
+                                    },
+                                    "query": {"type": "string"},
+                                    "hint": {"type": "string"},
+                                },
+                                "required": ["query_id", "query_type", "query"],
+                            },
+                        }
+                    },
+                    "required": ["queries"],
+                },
+            },
+        },
     ]
-    if vlm_polygon_available:
-        tool_docs.append(
-            "- `vlm_polygon`: 由视觉大模型直接描出多边形轮廓（6–20 个顶点）。最适合**不规则物体、精细局部部件（如灯芯/抱枕/织物/植物）、或语义边界需要模型理解的目标**；若选此项可直接在目标中提供 `polygon` 顶点，或只给 `bbox` 由下一步精细描边。"
+
+    if enable_crop_zoom:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "crop_zoom",
+                    "description": "裁切并放大图像局部区域以看清小文字、局部部件或交点。使用 0-1000 归一化坐标。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "bbox": {
+                                "type": "object",
+                                "properties": {
+                                    "xmin": {"type": "integer"},
+                                    "ymin": {"type": "integer"},
+                                    "xmax": {"type": "integer"},
+                                    "ymax": {"type": "integer"},
+                                },
+                                "required": ["xmin", "ymin", "xmax", "ymax"],
+                            },
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["bbox"],
+                    },
+                },
+            }
         )
-    if code_exec_available:
-        tool_docs.append(
-            "- `code_exec`: 通过安全 Python 几何代码生成精确轮廓或交点。最适合**圆形/椭圆物体（如圆形茶几、烧杯口、圆O）、圆角矩形、正多边形、圆弧/抛物线路径、几何交点**。"
+
+    if enable_code_exec:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_python",
+                    "description": (
+                        "在安全几何沙箱中执行纯 Python 代码合成精确轮廓/弧线/交点，返回 geometry_ref 供 upsert_annotation 直接引用。"
+                        "可用变量: width, height, bbox(像素tuple), math 及函数 ellipse_polygon, rounded_rect_polygon, regular_polygon, arc_points, bezier_curve, line_intersection, bbox_poly。"
+                        "必须把结果赋给 result（{'polygon': [...]} 或 {'points': [...], 'line_kind': 'path'} 或 {'point': (x, y)}）。"
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "code": {"type": "string"},
+                            "bbox": {
+                                "type": "object",
+                                "description": "可选 0-1000 归一化参考框，将自动转为像素 tuple 注入变量 bbox",
+                                "properties": {
+                                    "xmin": {"type": "integer"},
+                                    "ymin": {"type": "integer"},
+                                    "xmax": {"type": "integer"},
+                                    "ymax": {"type": "integer"},
+                                },
+                            },
+                            "label": {"type": "string"},
+                        },
+                        "required": ["code"],
+                    },
+                },
+            }
         )
+
     if sam2_available:
-        tool_docs.append(
-            "- `sam2_box` / `sam2_point`: 调用 SAM2 分割工具基于 BBox 或正负点提示提取像素级 Mask。最适合**边界复杂的自然照片物体（沙发、椅子、人物、动物、不规则器皿）**。不要对纯文字或简单几何直线滥用 SAM2。"
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_sam2",
+                    "description": "调用 SAM2 分割工具提取像素级 Mask（仅对复杂自然物体按需调用），返回 geometry_ref 供 upsert_annotation 引用。坐标为 0-1000 归一化整数。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "bbox": {
+                                "type": "object",
+                                "properties": {
+                                    "xmin": {"type": "integer"},
+                                    "ymin": {"type": "integer"},
+                                    "xmax": {"type": "integer"},
+                                    "ymax": {"type": "integer"},
+                                },
+                            },
+                            "points": {
+                                "type": "array",
+                                "description": "正负点提示：label=1 正点，label=0 负点",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x": {"type": "integer"},
+                                        "y": {"type": "integer"},
+                                        "label": {"type": "integer", "enum": [0, 1]},
+                                    },
+                                    "required": ["x", "y", "label"],
+                                },
+                            },
+                            "label": {"type": "string"},
+                        },
+                    },
+                },
+            }
         )
-    tool_docs.extend(
+
+    tools.extend(
         [
-            "- `vlm_point`: 用于 `point` 类 Query，直接给出精确点坐标。",
-            "- `vlm_line`: 用于 `line` 类 Query，直接给出 `line_kind` 与有序点列。",
-            "- `none`: 用于 `no_target` 拒识类 Query，`targets` 必须为 `[]`。",
+            {
+                "type": "function",
+                "function": {
+                    "name": "upsert_annotation",
+                    "description": (
+                        "写入或修正某条 Query 的标注结果（重复调用同一 query_id 即覆盖修复）。"
+                        "所有坐标为 0-1000 归一化整数（x 水平左到右，y 垂直上到下）。"
+                        "可通过 geometry_ref 直接引用 run_sam2 或 run_python 生成的精确几何；或直接传 bbox / polygon / point / points。"
+                        "对于 no_target 拒识类，传 targets=[]。"
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query_id": {"type": "string"},
+                            "targets": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "tool": {
+                                            "type": "string",
+                                            "enum": [
+                                                "bbox_direct",
+                                                "vlm_polygon",
+                                                "code_exec",
+                                                "sam2_box",
+                                                "sam2_point",
+                                                "vlm_point",
+                                                "vlm_line",
+                                                "none",
+                                            ],
+                                        },
+                                        "tool_reason": {"type": "string"},
+                                        "geometry_ref": {
+                                            "type": "string",
+                                            "description": "引用 run_python 或 run_sam2 返回的 geometry_ref",
+                                        },
+                                        "bbox": {
+                                            "type": "object",
+                                            "properties": {
+                                                "xmin": {"type": "integer"},
+                                                "ymin": {"type": "integer"},
+                                                "xmax": {"type": "integer"},
+                                                "ymax": {"type": "integer"},
+                                            },
+                                        },
+                                        "polygon": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "x": {"type": "integer"},
+                                                    "y": {"type": "integer"},
+                                                },
+                                                "required": ["x", "y"],
+                                            },
+                                        },
+                                        "point": {
+                                            "type": "object",
+                                            "properties": {
+                                                "x": {"type": "integer"},
+                                                "y": {"type": "integer"},
+                                            },
+                                            "required": ["x", "y"],
+                                        },
+                                        "line_kind": {
+                                            "type": "string",
+                                            "enum": ["segment", "line", "path"],
+                                        },
+                                        "points": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "x": {"type": "integer"},
+                                                    "y": {"type": "integer"},
+                                                },
+                                                "required": ["x", "y"],
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                        "required": ["query_id", "targets"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "render_and_verify",
+                    "description": "运行规则校验，并把当前所有已画标注叠加渲染回原图供你肉眼自查。若发现框偏、部件框太大或漏检，请调用 upsert_annotation / crop_zoom / run_python / run_sam2 修正。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "visual_inspect": {
+                                "type": "boolean",
+                                "description": "是否渲染叠加图回传视觉自查（建议 true）",
+                                "default": True,
+                            }
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "finish",
+                    "description": "当你确认描述已保存、所有 Query 已标注且经过 render_and_verify 检查无误后，调用此工具结束任务。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "summary": {"type": "string", "description": "本次标注与自检总结"}
+                        },
+                        "required": ["summary"],
+                    },
+                },
+            },
         ]
     )
-
-    return f"""你是高精度多模态视觉定位与工具路由专家。给定图像与一组待定位的 Query，请同时完成：
-1. 给出准确的归一化定位坐标（`0`–`1000` 整数，使用显式字段名 `x`/`y` 与 `xmin`/`ymin`/`xmax`/`ymax`，`x` 水平左到右，`y` 垂直上到下）。
-2. **自主判断**每个目标最合适的分割/几何获取工具（`tool`）及简短理由（`tool_reason`），不要千篇一律全选同一个工具！
-
-# 可用工具清单
-{chr(10).join(tool_docs)}
-
-# 输出格式（仅输出合法 JSON，严格保留输入中的 query_id）
-{{
-  "results": [
-    {{
-      "query_id": "q1",
-      "targets": [
-        {{
-          "label": "目标名称",
-          "tool": "bbox_direct",
-          "tool_reason": "规整文本区域直接用最小包围盒最准确",
-          "bbox": {{"xmin": 150, "ymin": 200, "xmax": 480, "ymax": 620}}
-        }}
-      ]
-    }}
-  ]
-}}"""
+    return tools
 
 
-VLM_POLYGON_SYSTEM_PROMPT = """你是像素级轮廓描边专家。给定图像、目标名称以及其大致 BBox（归一化 0-1000，x 水平左到右，y 垂直上到下），请沿目标真实边缘按顺时针顺序输出 8 到 20 个紧贴轮廓的归一化顶点。
-若目标是局部部件（part），严禁把整件物体的其余部分包含进来。
-仅输出合法 JSON：
-{
-  "polygon": [{"x": 160, "y": 210}, {"x": 240, "y": 205}, ...]
-}"""
+def _build_agent_system_prompt(
+    active_keys: list[QueryTypeKey],
+    cfg: HarnessConfig,
+    *,
+    sam2_available: bool,
+) -> str:
+    specs = [QUERY_SPEC_BY_KEY[k] for k in active_keys if k in QUERY_SPEC_BY_KEY]
+    spec_lines = [
+        f"- `{s.key}`（{s.label}）：{s.description} | 样例：{'、'.join(s.examples)} | 预期：{s.expected_output}"
+        for s in specs
+    ]
+    tool_guidance = [
+        "- 规整矩形、文字标签、相框、流程图方框 → 用 `bbox_direct`（在 `upsert_annotation` 中给 `bbox`）",
+    ]
+    if cfg.enable_vlm_polygon:
+        tool_guidance.append(
+            "- 不规则物体、软质织物、局部部件 → 用 `vlm_polygon`（直接在 `upsert_annotation` 给出 8–20 个紧贴轮廓的 `polygon` 顶点）"
+        )
+    if cfg.enable_code_exec:
+        tool_guidance.append(
+            "- 圆形/椭圆/圆角矩形/弧线/几何交点 → 调 `run_python` 写几何代码获得 `geometry_ref`（若报错可直接根据错误修正代码重试）"
+        )
+    if sam2_available:
+        tool_guidance.append(
+            "- 边界复杂的自然物体 → 可按需调 `run_sam2`（支持 `bbox` 或正负点 `points`）获得 `geometry_ref`；切勿对文字/简单直线滥用 SAM2"
+        )
+    if cfg.enable_crop_zoom:
+        tool_guidance.append(
+            "- 小文字、精细局部部件（如灯芯、轮子、小标号）看不清时 → 先调 `crop_zoom` 裁切放大后再精标"
+        )
 
+    return f"""你是一个自主闭环视觉标注 Agent（Referring Detection & Segmentation）。你拥有一组原子工具，可以在多轮循环中自主规划、调用工具、看图自查并修正错误。
 
-CODE_EXEC_SYSTEM_PROMPT = """你是计算几何与图像标注代码专家。请编写一段极简纯 Python 几何代码，为给定目标生成精确的像素级轮廓/曲线/点坐标，并将结果赋值给变量 `result`。
+# 坐标系
+所有工具入参坐标均为 `0`–`1000` 归一化整数：`x` 水平从左到右，`y` 垂直从上到下。
 
-# 可用内置变量与函数（无需 import，禁止 import）
-- `width`: 图像宽度 (float), `height`: 图像高度 (float)
-- `bbox`: 目标像素包围盒 `(x1, y1, x2, y2)` 或 `None`
-- `math`: 标准 math 模块
-- `ellipse_polygon(cx, cy, rx, ry, steps=32, rotation_deg=0)` -> 多边形顶点列表
-- `rounded_rect_polygon(x1, y1, x2, y2, radius, steps_per_corner=6)` -> 圆角矩形顶点列表
-- `regular_polygon(cx, cy, radius, sides=6, rotation_deg=-90)` -> 正多边形顶点列表
-- `arc_points(cx, cy, rx, ry, start_deg, end_deg, steps=24)` -> 圆弧点列
-- `bezier_curve([(x0,y0), ...], steps=24)` -> 贝塞尔曲线点列
-- `line_intersection(p1, p2, p3, p4)` -> 两直线交点 `(x, y)`
-- `bbox_poly(x1, y1, x2, y2)` -> 矩形顶点列表
+# 允许的 Query 形式（总数 ≤ {cfg.max_queries} 条；严禁生成废弃的「外观属性」与「功能与常识推理」）
+{chr(10).join(spec_lines)}
 
-# 输出要求（仅输出合法 JSON）
-`code` 必须把最终结果赋给 `result`，格式为 `{"polygon": [...]}` 或 `{"points": [...], "line_kind": "path"}` 或 `{"point": (x, y)}`：
-{
-  "code": "x1, y1, x2, y2 = bbox\\ncx, cy = (x1 + x2) / 2, (y1 + y2) / 2\\nresult = {'polygon': ellipse_polygon(cx, cy, (x2 - x1) / 2, (y2 - y1) / 2, 28)}",
-  "explanation": "用椭圆方程精确拟合圆形物体轮廓"
-}"""
+# 工具选择原则（由你自主判断，不要千篇一律）
+{chr(10).join(tool_guidance)}
+- `point` / `line` 直接在 `upsert_annotation` 中给出 `point` 或 `line_kind + points`；
+- `no_target`（无目标 / 拒识）传 `targets: []`。
 
-
-VERIFY_SYSTEM_PROMPT = """你是数据标注质检专家（QA Verifier）。请对照图像审查以下自动标注结果（归一化坐标 0-1000，x 为水平从左到右，y 为垂直从上到下），重点检查：
-1. `no_target` 拒识样本是否真的在图中不存在（若实际存在则判定 fail）。
-2. `part` 部件级指代是否错框了整个主体（若是则判定 fail 或 warning）。
-3. `basic_category` / `spatial` / `ordinal` / `state` / `text_ref` / `point` / `line` 的定位是否准确覆盖对应目标。
-
-仅输出合法 JSON：
-{
-  "checks": [
-    {"query_id": "q1", "verdict": "pass|warning|fail", "reason": "简短原因"}
-  ]
-}"""
+# 高效工作流程
+1. 第 1 轮可并行调用 `save_description` 和 `plan_queries`（覆盖图中适用的多种形式，若允许 `no_target` 至少构造 1 条合理拒识样本）。
+2. 随后批量调用工具完成所有 Query 标注（同轮可并行发出多个工具调用节省轮次与成本）。
+3. 所有 Query 写完后，调用 `render_and_verify(visual_inspect=true)`：你会收到规则校验结果**以及把标注画回原图的预览图**。请仔细肉眼核查每个 `q1/q2/...` 标注是否偏位、漏框或部件框太大；发现问题就调用 `upsert_annotation`（或先 `crop_zoom`/`run_python`/`run_sam2`）修正。
+4. 确认无误后调用 `finish` 结束。最多 {cfg.max_turns} 轮，预算上限 ¥{cfg.max_cost_cny:.2f}。"""
 
 
 # ---------------------------------------------------------------------------
-# Auto-Labeling Harness Orchestrator
+# Pure Geometry & Verification Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -857,41 +1221,47 @@ def _bbox_to_polygon(box: tuple[float, float, float, float]) -> list[tuple[float
     return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
 
 
-def _normalize_tool_choice(
-    raw: str,
-    geometry: QueryGeometry,
-    *,
-    sam2_available: bool,
-    code_exec_available: bool,
-    vlm_polygon_available: bool,
-) -> SegmentationToolName:
-    cleaned = raw.strip().lower()
-    if geometry == "none":
-        return "none"
-    if geometry == "point":
-        if cleaned == "code_exec" and code_exec_available:
-            return "code_exec"
-        return "vlm_point"
-    if geometry == "line":
-        if cleaned == "code_exec" and code_exec_available:
-            return "code_exec"
-        return "vlm_line"
-    # Regional tools
-    if cleaned in ("sam2", "sam", "sam2_box"):
-        return "sam2_box" if sam2_available else ("vlm_polygon" if vlm_polygon_available else "bbox_direct")
-    if cleaned in ("sam2_point", "sam_point"):
-        return "sam2_point" if sam2_available else ("vlm_polygon" if vlm_polygon_available else "bbox_direct")
-    if cleaned in ("code_exec", "code", "python"):
-        return "code_exec" if code_exec_available else "bbox_direct"
-    if cleaned in ("vlm_polygon", "polygon", "doubao_polygon"):
-        return "vlm_polygon" if vlm_polygon_available else "bbox_direct"
-    if cleaned in ("bbox", "bbox_direct", "rect"):
-        return "bbox_direct"
-    return "sam2_box" if sam2_available else ("vlm_polygon" if vlm_polygon_available else "bbox_direct")
+class _AgentState:
+    def __init__(self, image: ImageInput, active_keys: list[QueryTypeKey]):
+        self.image = image
+        self.active_keys = set(active_keys)
+        self.description: ImageDescription | None = None
+        self.planned: dict[str, PlannedQuery] = {}
+        self.grounded: dict[str, list[GroundedTarget]] = {}
+        self.geometry_store: dict[str, dict[str, Any]] = {}
+        self.geom_counter = 0
+        self.repair_count = 0
+        self.visual_inspected = False
+        self.last_preview: str | None = None
+        self.finished = False
+        self.finish_summary = ""
+
+    def put_geometry(self, prefix: str, record: dict[str, Any]) -> str:
+        self.geom_counter += 1
+        ref = f"{prefix}_{self.geom_counter}"
+        self.geometry_store[ref] = record
+        return ref
+
+    def grounded_list(self) -> list[GroundedQuery]:
+        return [
+            GroundedQuery(
+                query_id=q.query_id,
+                query_type=q.query_type,
+                category=q.category,
+                query=q.query,
+                targets=self.grounded.get(q.query_id, []),
+            )
+            for q in self.planned.values()
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Closed-Loop Agent Harness Orchestrator
+# ---------------------------------------------------------------------------
 
 
 class AutoLabelHarness:
-    """Modular, robust, tool-routing 6-stage auto-labeling harness with cost accounting."""
+    """Pi-style closed-loop multi-turn Agent Harness with tool calling, visual inspection & budget guardrails."""
 
     def __init__(
         self,
@@ -932,45 +1302,43 @@ class AutoLabelHarness:
         height: int | None = None,
         image_name: str | None = None,
         config: HarnessConfig | None = None,
+        on_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> HarnessRunResult:
+        async def emit(event: dict[str, Any]) -> None:
+            if on_event is None:
+                return
+            maybe = on_event(event)
+            if maybe is not None:
+                await maybe
+
         cfg = config or HarnessConfig()
         pricing = cfg.pricing or load_pricing_from_env()
         usage_calls: list[TokenUsage] = []
-        stages: list[StageTrace] = []
+        agent_turns: list[AgentTurnTrace] = []
 
-        # ----- Stage 1: 图片输入 -----
-        t0 = time.perf_counter()
+        # Ingest image
+        t_ingest = time.perf_counter()
         image = await ingest_image(
             image_source, width=width, height=height, name=image_name
         )
-        stages.append(
-            StageTrace(
-                stage="image_input",
-                label="图片输入",
-                status="completed",
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-                summary=f"{image.name} ({image.width} × {image.height})",
-                detail={"width": image.width, "height": image.height},
-            )
+        ingest_ms = int((time.perf_counter() - t_ingest) * 1000)
+
+        await emit(
+            {
+                "type": "start",
+                "image": {
+                    "id": image.image_id,
+                    "name": image.name,
+                    "width": image.width,
+                    "height": image.height,
+                },
+                "max_turns": cfg.max_turns,
+                "max_cost_cny": cfg.max_cost_cny,
+                "pricing": pricing.model_dump(),
+                "model": self.vlm.model,
+            }
         )
 
-        # ----- Stage 2: 图片描述 -----
-        t0 = time.perf_counter()
-        description = await self._stage_describe(image, cfg, pricing, usage_calls)
-        description_text = description.to_plain_text(image.name)
-        stages.append(
-            StageTrace(
-                stage="image_description",
-                label="图片描述",
-                status="completed",
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-                summary=f"[{description.domain}] 识别 {len(description.key_objects)} 个对象、{len(description.text_labels)} 个标号",
-                detail={"domain": description.domain},
-            )
-        )
-
-        # ----- Stage 3: 给出所有 Query -----
-        t0 = time.perf_counter()
         active_keys: list[QueryTypeKey] = (
             [k for k in cfg.query_types if k in QUERY_SPEC_BY_KEY]
             if cfg.query_types
@@ -978,105 +1346,385 @@ class AutoLabelHarness:
         )
         if not active_keys:
             active_keys = [s.key for s in QUERY_TYPE_SPECS]
-        planned_queries = await self._stage_plan_queries(
-            image, description, active_keys, cfg, pricing, usage_calls
-        )
-        stages.append(
-            StageTrace(
-                stage="query_generation",
-                label="给出所有 Query",
-                status="completed",
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-                summary=f"规划 {len(planned_queries)} 条 Query（覆盖 {len({q.query_type for q in planned_queries})} 种形式）",
-                detail={
-                    "count": len(planned_queries),
-                    "types": sorted({q.category for q in planned_queries}),
-                },
-            )
-        )
 
-        # Resolve SAM2 adapter availability before Stage 4 so the model knows what tools exist
         sam2_adapter: SegmentationAdapter | None = self.sam2
         if cfg.enable_sam2 and cfg.sam2_url:
             sam2_adapter = Sam2HttpAdapter(cfg.sam2_url, cfg.sam2_api_key or "")
         if not cfg.enable_sam2:
             sam2_adapter = None
 
-        # ----- Stage 4: 定位 + 模型自主工具决策 -----
-        t0 = time.perf_counter()
-        grounded_queries = await self._stage_ground_and_route(
-            image,
-            planned_queries,
-            cfg,
-            pricing,
-            usage_calls,
+        state = _AgentState(image, active_keys)
+        tools = _build_agent_tools(
             sam2_available=sam2_adapter is not None,
+            enable_code_exec=cfg.enable_code_exec,
+            enable_crop_zoom=cfg.enable_crop_zoom,
         )
-        total_targets = sum(len(g.targets) for g in grounded_queries)
-        chosen_counts: dict[str, int] = {}
-        for g in grounded_queries:
-            for t in g.targets:
-                chosen_counts[t.chosen_tool] = chosen_counts.get(t.chosen_tool, 0) + 1
-        stages.append(
-            StageTrace(
-                stage="query_grounding",
-                label="定位与工具路由决策",
-                status="completed",
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-                summary=f"完成 {len(grounded_queries)} 条 Query 定位与策略规划（{total_targets} 个目标）",
-                detail={"targets": total_targets, "chosen_tools": chosen_counts},
-            )
+        system_prompt = _build_agent_system_prompt(
+            active_keys, cfg, sam2_available=sam2_adapter is not None
         )
 
-        # ----- Stage 5: 多工具执行引擎（SAM2 / 豆包描边 / Python几何代码 / BBox） -----
-        t0 = time.perf_counter()
-        tool_stats, fallback_count = await self._stage_execute_tools(
-            image, grounded_queries, sam2_adapter, cfg, pricing, usage_calls
+        init_user_text = (
+            f"请对图像 `{image.name}`（{image.width}×{image.height}）执行完整的闭环自动标注："
+            "先保存描述与规划 Query，再自主选择合适工具标注每条 Query，调用 render_and_verify 看图自检并修复瑕疵，最后调用 finish。"
         )
-        tool_summary_parts = [f"{k}:{v}" for k, v in sorted(tool_stats.items()) if v > 0]
-        tool_status: Literal["completed", "skipped", "degraded", "failed"] = (
-            "degraded" if fallback_count > 0 else "completed"
-        )
-        stages.append(
+        if cfg.extra_instruction.strip():
+            init_user_text += f"\n补充要求：{cfg.extra_instruction.strip()}"
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": init_user_text},
+                    {"type": "image_url", "image_url": {"url": image.data_url}},
+                ],
+            },
+        ]
+
+        stop_reason: Literal["finished", "max_turns", "budget_exceeded", "no_tool_calls"] = "max_turns"
+        nudged = False
+        stage_durations: dict[str, int] = {
+            "image_input": ingest_ms,
+            "image_description": 0,
+            "query_generation": 0,
+            "query_grounding": 0,
+            "tool_segmentation": 0,
+            "verification": 0,
+        }
+
+        # ----- Pi-Style Core While Loop -----
+        for turn_idx in range(1, cfg.max_turns + 1):
+            curr_cost = round(sum(u.total_cost for u in usage_calls), 6)
+            if curr_cost >= cfg.max_cost_cny:
+                stop_reason = "budget_exceeded"
+                await emit(
+                    {
+                        "type": "budget_reached",
+                        "turn": turn_idx,
+                        "cumulative_cost": curr_cost,
+                        "max_cost_cny": cfg.max_cost_cny,
+                    }
+                )
+                break
+
+            await emit(
+                {
+                    "type": "turn_start",
+                    "turn": turn_idx,
+                    "max_turns": cfg.max_turns,
+                    "cumulative_cost": curr_cost,
+                }
+            )
+
+            t_turn = time.perf_counter()
+            assistant_msg, usage = await self.vlm.achat_tools(
+                messages,
+                tools,
+                temperature=cfg.temperature,
+                stage=f"Agent 第 {turn_idx} 轮",
+                pricing=pricing,
+            )
+            usage_calls.append(usage)
+            cum_cost = round(sum(u.total_cost for u in usage_calls), 6)
+
+            raw_content = assistant_msg.get("content") or ""
+            if isinstance(raw_content, list):
+                assistant_note = " ".join(
+                    str(p.get("text", "")) for p in raw_content if isinstance(p, dict)
+                ).strip()
+            else:
+                assistant_note = str(raw_content).strip()
+            raw_tcs = assistant_msg.get("tool_calls") or []
+
+            await emit(
+                {
+                    "type": "assistant_response",
+                    "turn": turn_idx,
+                    "assistant_note": assistant_note[:240],
+                    "tool_count": len(raw_tcs),
+                    "turn_cost": usage.total_cost,
+                    "cumulative_cost": cum_cost,
+                    "prompt_tokens": usage.prompt_tokens,
+                    "uncached_input_tokens": usage.uncached_input_tokens,
+                    "cached_tokens": usage.cached_tokens,
+                    "completion_tokens": usage.completion_tokens,
+                    "total_tokens": usage.total_tokens,
+                }
+            )
+
+            # Preserve exact assistant message in conversation history
+            stored_assistant: dict[str, Any] = {
+                "role": "assistant",
+                "content": assistant_note,
+            }
+            if raw_tcs:
+                stored_assistant["tool_calls"] = raw_tcs
+            messages.append(stored_assistant)
+
+            if not raw_tcs:
+                turn_trace = AgentTurnTrace(
+                    turn=turn_idx,
+                    assistant_note=assistant_note[:240],
+                    tool_calls=[],
+                    duration_ms=int((time.perf_counter() - t_turn) * 1000),
+                    turn_cost=usage.total_cost,
+                    cumulative_cost=cum_cost,
+                    prompt_tokens=usage.prompt_tokens,
+                    cached_tokens=usage.cached_tokens,
+                    completion_tokens=usage.completion_tokens,
+                )
+                agent_turns.append(turn_trace)
+                await emit(
+                    {
+                        "type": "turn_end",
+                        "turn": turn_idx,
+                        "trace": turn_trace.model_dump(),
+                        "planned_count": len(state.planned),
+                        "annotated_count": len(state.grounded),
+                        "repair_count": state.repair_count,
+                    }
+                )
+                if not nudged and (not state.description or not state.planned or not state.finished):
+                    nudged = True
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "请继续通过工具调用完成剩余步骤（若已完成全部标注与检查，请直接调用 finish 工具结束）。",
+                        }
+                    )
+                    continue
+                stop_reason = "no_tool_calls"
+                break
+
+            turn_tool_traces: list[AgentToolCallTrace] = []
+            visual_attachments: list[tuple[str, str]] = []
+
+            for tc_idx, tc in enumerate(raw_tcs):
+                tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+                fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or "{}"
+                t_tool = time.perf_counter()
+                prev_repair_count = state.repair_count
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except Exception as exc:
+                    args = {}
+                    args_summary = "(参数解析异常)"
+                    await emit(
+                        {
+                            "type": "tool_start",
+                            "turn": turn_idx,
+                            "call_index": tc_idx,
+                            "call_id": tc_id,
+                            "name": fn_name,
+                            "args_summary": args_summary,
+                        }
+                    )
+                    tool_out: dict[str, Any] = {"ok": False, "error": f"工具参数 JSON 解析失败：{exc}"}
+                    visual_img: tuple[str, str] | None = None
+                else:
+                    args_summary = _summarize_args(fn_name, args)
+                    await emit(
+                        {
+                            "type": "tool_start",
+                            "turn": turn_idx,
+                            "call_index": tc_idx,
+                            "call_id": tc_id,
+                            "name": fn_name,
+                            "args_summary": args_summary,
+                        }
+                    )
+                    tool_out, visual_img = await self._dispatch_tool(
+                        fn_name, args, state, sam2_adapter, cfg
+                    )
+                tool_ms = int((time.perf_counter() - t_tool) * 1000)
+
+                if fn_name == "save_description":
+                    stage_durations["image_description"] += tool_ms
+                elif fn_name == "plan_queries":
+                    stage_durations["query_generation"] += tool_ms
+                elif fn_name in ("upsert_annotation", "crop_zoom"):
+                    stage_durations["query_grounding"] += tool_ms
+                elif fn_name in ("run_sam2", "run_python"):
+                    stage_durations["tool_segmentation"] += tool_ms
+                elif fn_name in ("render_and_verify", "finish"):
+                    stage_durations["verification"] += tool_ms
+
+                ok = bool(tool_out.get("ok", True))
+                result_summary = str(tool_out.get("summary") or tool_out.get("error") or ("ok" if ok else "failed"))[:180]
+                turn_tool_traces.append(
+                    AgentToolCallTrace(
+                        name=fn_name,
+                        args_summary=args_summary,
+                        ok=ok,
+                        result_summary=result_summary,
+                        duration_ms=tool_ms,
+                        has_visual_feedback=visual_img is not None,
+                    )
+                )
+                tool_end_event: dict[str, Any] = {
+                    "type": "tool_end",
+                    "turn": turn_idx,
+                    "call_index": tc_idx,
+                    "call_id": tc_id,
+                    "name": fn_name,
+                    "args_summary": args_summary,
+                    "ok": ok,
+                    "result_summary": result_summary,
+                    "duration_ms": tool_ms,
+                    "has_visual_feedback": visual_img is not None,
+                    "planned_count": len(state.planned),
+                    "annotated_count": len(state.grounded),
+                    "repair_count": state.repair_count,
+                }
+                if fn_name == "save_description" and state.description is not None:
+                    tool_end_event["description_text"] = state.description.to_plain_text(image.name)
+                    tool_end_event["domain"] = state.description.domain
+                if fn_name == "plan_queries" and state.planned:
+                    tool_end_event["planned_queries"] = [
+                        {
+                            "query_id": q.query_id,
+                            "query_type": q.query_type,
+                            "category": q.category,
+                            "query": q.query,
+                        }
+                        for q in state.planned.values()
+                    ]
+                if fn_name == "upsert_annotation" and ok:
+                    tool_end_event["query_id"] = str(args.get("query_id") or "").strip()
+                    tool_end_event["is_repair"] = state.repair_count > prev_repair_count
+                if visual_img is not None:
+                    tool_end_event["visual_preview"] = visual_img[1]
+                await emit(tool_end_event)
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": json.dumps(tool_out, ensure_ascii=False),
+                    }
+                )
+                if visual_img is not None and len(visual_attachments) < 3:
+                    visual_attachments.append(visual_img)
+
+            # Deliver cropped zoom or rendered overlay preview as multimodal user observation
+            if visual_attachments:
+                obs_content: list[dict[str, Any]] = []
+                for caption_txt, data_url in visual_attachments:
+                    obs_content.append({"type": "text", "text": caption_txt})
+                    obs_content.append({"type": "image_url", "image_url": {"url": data_url}})
+                messages.append({"role": "user", "content": obs_content})
+
+            turn_trace = AgentTurnTrace(
+                turn=turn_idx,
+                assistant_note=assistant_note[:240],
+                tool_calls=turn_tool_traces,
+                duration_ms=int((time.perf_counter() - t_turn) * 1000),
+                turn_cost=usage.total_cost,
+                cumulative_cost=cum_cost,
+                prompt_tokens=usage.prompt_tokens,
+                cached_tokens=usage.cached_tokens,
+                completion_tokens=usage.completion_tokens,
+            )
+            agent_turns.append(turn_trace)
+            await emit(
+                {
+                    "type": "turn_end",
+                    "turn": turn_idx,
+                    "trace": turn_trace.model_dump(),
+                    "planned_count": len(state.planned),
+                    "annotated_count": len(state.grounded),
+                    "repair_count": state.repair_count,
+                }
+            )
+
+            if state.finished:
+                stop_reason = "finished"
+                break
+
+        # Final deterministic verification & cleanup
+        final_grounded, report = self._verify_deterministic(state, cfg)
+        if state.last_preview is None and final_grounded and cfg.enable_visual_inspect:
+            state.last_preview = _render_overlay_preview(image, final_grounded)
+
+        description = state.description or ImageDescription(summary=f"图像 {image.name}")
+        description_text = description.to_plain_text(image.name)
+        cost_summary = aggregate_cost_summary(usage_calls, pricing)
+
+        tool_stats: dict[str, int] = {}
+        for g in final_grounded:
+            for t in g.targets:
+                tool_stats[t.executed_tool] = tool_stats.get(t.executed_tool, 0) + 1
+
+        elements, expressions = self._to_studio_payload(final_grounded, cfg.color_offset)
+
+        total_model_ms = sum(t.duration_ms for t in agent_turns)
+        stages = [
+            StageTrace(
+                stage="image_input",
+                label="图片输入",
+                status="completed",
+                duration_ms=stage_durations["image_input"],
+                summary=f"{image.name} ({image.width} × {image.height})",
+            ),
+            StageTrace(
+                stage="image_description",
+                label="图片描述",
+                status="completed" if state.description else "degraded",
+                duration_ms=stage_durations["image_description"],
+                summary=(
+                    f"[{description.domain}] 识别 {len(description.key_objects)} 个对象、{len(description.text_labels)} 个标号"
+                    if state.description
+                    else "Agent 未显式写入描述，使用默认摘要"
+                ),
+            ),
+            StageTrace(
+                stage="query_generation",
+                label="给出所有 Query",
+                status="completed" if state.planned else "degraded",
+                duration_ms=stage_durations["query_generation"],
+                summary=f"规划 {len(state.planned)} 条 Query（覆盖 {len({q.query_type for q in state.planned.values()})} 种形式）",
+            ),
+            StageTrace(
+                stage="query_grounding",
+                label="Agent 多轮定位与修正",
+                status="completed",
+                duration_ms=total_model_ms,
+                summary=f"共迭代 {len(agent_turns)} 轮（修正 {state.repair_count} 次，停止原因：{stop_reason}）",
+            ),
             StageTrace(
                 stage="tool_segmentation",
                 label="多工具分割执行",
-                status=tool_status,
-                duration_ms=int((time.perf_counter() - t0) * 1000),
+                status="completed",
+                duration_ms=stage_durations["tool_segmentation"],
                 summary=(
-                    " · ".join(tool_summary_parts)
-                    + (f"（{fallback_count} 处自动回退）" if fallback_count else "")
-                    if tool_summary_parts
-                    else "无待执行图元工具"
+                    " · ".join(f"{k}:{v}" for k, v in sorted(tool_stats.items()))
+                    if tool_stats
+                    else "无区域/几何目标"
                 ),
-                detail={"executed_tools": tool_stats, "fallbacks": fallback_count},
-            )
-        )
-
-        # ----- Stage 6: 自动校验 -----
-        t0 = time.perf_counter()
-        verified_queries, report = await self._stage_verify(
-            image, grounded_queries, cfg, pricing, usage_calls
-        )
-        stages.append(
+                detail={"executed_tools": tool_stats},
+            ),
             StageTrace(
                 stage="verification",
-                label="自动校验",
+                label="闭环自检与校验",
                 status="completed" if report.error_count == 0 else "degraded",
-                duration_ms=int((time.perf_counter() - t0) * 1000),
-                summary=f"通过 {report.valid_queries}/{report.total_queries} 条，警告 {report.warning_count}，剔除 {report.dropped_queries}",
+                duration_ms=stage_durations["verification"],
+                summary=f"通过 {report.valid_queries}/{report.total_queries} 条"
+                + (" · 已看图自查" if state.visual_inspected else "")
+                + (f" · 剔除 {report.dropped_queries}" if report.dropped_queries else ""),
                 detail={
                     "valid": report.valid_queries,
                     "warnings": report.warning_count,
                     "errors": report.error_count,
-                    "vlm_verified": report.vlm_verified,
+                    "visual_inspected": state.visual_inspected,
                 },
-            )
-        )
+            ),
+        ]
 
-        cost_summary = aggregate_cost_summary(usage_calls, pricing)
-        elements, expressions = self._to_studio_payload(verified_queries, cfg.color_offset)
-        return HarnessRunResult(
+        final_result = HarnessRunResult(
+            mode="agent_loop",
+            stop_reason=stop_reason,
             image={
                 "id": image.image_id,
                 "name": image.name,
@@ -1085,15 +1733,20 @@ class AutoLabelHarness:
             },
             description=description,
             description_text=description_text,
-            planned_queries=planned_queries,
-            grounded_queries=verified_queries,
+            planned_queries=list(state.planned.values()),
+            grounded_queries=final_grounded,
             verification=report,
             cost=cost_summary,
             tool_stats=tool_stats,
+            repair_count=state.repair_count,
+            agent_turns=agent_turns,
             stages=stages,
+            preview_image=state.last_preview,
             elements=elements,
             expressions=expressions,
         )
+        await emit({"type": "result", "result": final_result.model_dump()})
+        return final_result
 
     def run(
         self,
@@ -1114,493 +1767,468 @@ class AutoLabelHarness:
             )
         )
 
-    # ----- Internal Stage Implementations -----
+    # ----- Tool Dispatcher -----
 
-    async def _stage_describe(
+    async def _dispatch_tool(
         self,
-        image: ImageInput,
+        name: str,
+        args: dict[str, Any],
+        state: _AgentState,
+        sam2: SegmentationAdapter | None,
         cfg: HarnessConfig,
-        pricing: PricingConfig,
-        usage_calls: list[TokenUsage],
-    ) -> ImageDescription:
-        user_text = "请仔细观察这张图像并输出结构化描述 JSON。"
-        if cfg.extra_instruction.strip():
-            user_text += f"\n关注重点：{cfg.extra_instruction.strip()}"
-        data, _, usages = await self.vlm.achat_json_with_usage(
-            CAPTION_SYSTEM_PROMPT,
-            user_text,
-            image=image.data_url,
-            temperature=cfg.temperature,
-            stage="图片描述",
-            pricing=pricing,
-        )
-        usage_calls.extend(usages)
-        return ImageDescription(
-            summary=str(data.get("summary") or "").strip(),
-            domain=str(data.get("domain") or "通用图像").strip(),
-            key_objects=[str(x).strip() for x in data.get("key_objects", []) if str(x).strip()],
-            text_labels=[str(x).strip() for x in data.get("text_labels", []) if str(x).strip()],
-            spatial_relations=[
-                str(x).strip() for x in data.get("spatial_relations", []) if str(x).strip()
-            ],
-        )
+    ) -> tuple[dict[str, Any], tuple[str, str] | None]:
+        image = state.image
 
-    async def _stage_plan_queries(
-        self,
-        image: ImageInput,
-        description: ImageDescription,
-        active_keys: list[QueryTypeKey],
-        cfg: HarnessConfig,
-        pricing: PricingConfig,
-        usage_calls: list[TokenUsage],
-    ) -> list[PlannedQuery]:
-        system_prompt = _build_query_plan_prompt(active_keys, cfg.max_queries)
-        desc_json = description.model_dump_json(ensure_ascii=False)
-        user_text = (
-            f"已知该图像的结构化描述如下：\n{desc_json}\n\n"
-            f"请结合图像与上述描述，生成最多 {cfg.max_queries} 条覆盖多种形式的 Query JSON。"
-        )
-        if cfg.extra_instruction.strip():
-            user_text += f"\n补充要求：{cfg.extra_instruction.strip()}"
-        data, _, usages = await self.vlm.achat_json_with_usage(
-            system_prompt,
-            user_text,
-            image=image.data_url,
-            temperature=cfg.temperature,
-            stage="生成 Query",
-            pricing=pricing,
-        )
-        usage_calls.extend(usages)
-        raw_queries = data.get("queries") if isinstance(data.get("queries"), list) else data.get("items", [])
-        planned: list[PlannedQuery] = []
-        seen: set[tuple[str, str]] = set()
-        allowed_set = set(active_keys)
-        for idx, item in enumerate(raw_queries or [], start=1):
-            if not isinstance(item, dict):
-                continue
-            spec = normalize_query_type(str(item.get("query_type") or item.get("category") or ""))
-            if spec is None or spec.key not in allowed_set:
-                continue
-            text = str(item.get("query") or item.get("text") or "").strip()
-            if not text:
-                continue
-            dedup_key = (spec.key, text.lower())
-            if dedup_key in seen:
-                continue
-            seen.add(dedup_key)
-            planned.append(
-                PlannedQuery(
-                    query_id=f"q{idx}",
+        def norm_box_to_px(raw_box: Any) -> tuple[float, float, float, float] | None:
+            if isinstance(raw_box, dict) and all(k in raw_box for k in ("xmin", "ymin", "xmax", "ymax")):
+                x1 = max(0.0, min(1000.0, float(raw_box["xmin"]))) / 1000.0 * image.width
+                y1 = max(0.0, min(1000.0, float(raw_box["ymin"]))) / 1000.0 * image.height
+                x2 = max(0.0, min(1000.0, float(raw_box["xmax"]))) / 1000.0 * image.width
+                y2 = max(0.0, min(1000.0, float(raw_box["ymax"]))) / 1000.0 * image.height
+                lx, rx = min(x1, x2), max(x1, x2)
+                ty, by = min(y1, y2), max(y1, y2)
+                if rx > lx and by > ty:
+                    return (round(lx, 1), round(ty, 1), round(rx, 1), round(by, 1))
+            return None
+
+        if name == "save_description":
+            desc = ImageDescription(
+                domain=str(args.get("domain") or "通用图像").strip(),
+                summary=str(args.get("summary") or "").strip(),
+                key_objects=[str(x).strip() for x in args.get("key_objects", []) if str(x).strip()],
+                text_labels=[str(x).strip() for x in args.get("text_labels", []) if str(x).strip()],
+                spatial_relations=[str(x).strip() for x in args.get("spatial_relations", []) if str(x).strip()],
+            )
+            state.description = desc
+            return (
+                {
+                    "ok": True,
+                    "summary": f"已保存描述 [{desc.domain}]，{len(desc.key_objects)} 个对象、{len(desc.text_labels)} 个标号",
+                },
+                None,
+            )
+
+        if name == "plan_queries":
+            raw_list = args.get("queries")
+            if not isinstance(raw_list, list) or not raw_list:
+                return {"ok": False, "error": "queries 必须是非空数组"}, None
+            accepted: list[str] = []
+            rejected: list[str] = []
+            for idx, entry in enumerate(raw_list, start=1):
+                if not isinstance(entry, dict):
+                    continue
+                raw_type = str(entry.get("query_type") or entry.get("category") or "")
+                spec = normalize_query_type(raw_type)
+                text = str(entry.get("query") or "").strip()
+                if spec is None or spec.key not in state.active_keys:
+                    rejected.append(f"{raw_type}:{text}（不支持或已废弃类别）")
+                    continue
+                if not text:
+                    continue
+                qid = str(entry.get("query_id") or f"q{len(state.planned) + idx}").strip()
+                if len(state.planned) >= cfg.max_queries and qid not in state.planned:
+                    break
+                state.planned[qid] = PlannedQuery(
+                    query_id=qid,
                     query_type=spec.key,
                     category=spec.label,
                     query=text,
-                    hint=str(item.get("hint") or "").strip(),
+                    hint=str(entry.get("hint") or "").strip(),
                 )
-            )
-            if len(planned) >= cfg.max_queries:
-                break
-        return planned
-
-    async def _stage_ground_and_route(
-        self,
-        image: ImageInput,
-        planned: list[PlannedQuery],
-        cfg: HarnessConfig,
-        pricing: PricingConfig,
-        usage_calls: list[TokenUsage],
-        *,
-        sam2_available: bool,
-    ) -> list[GroundedQuery]:
-        if not planned:
-            return []
-
-        def to_px_xy(y_norm: int, x_norm: int) -> tuple[float, float]:
+                accepted.append(f"{qid}({spec.label})")
             return (
-                round((x_norm / 1000.0) * image.width, 1),
-                round((y_norm / 1000.0) * image.height, 1),
-            )
-
-        grounded_by_id: dict[str, list[GroundedTarget]] = {}
-        groundable: list[PlannedQuery] = []
-        for q in planned:
-            if QUERY_SPEC_BY_KEY[q.query_type].geometry == "none":
-                grounded_by_id[q.query_id] = []
-            else:
-                groundable.append(q)
-
-        system_prompt = _build_grounding_router_prompt(
-            sam2_available=sam2_available,
-            code_exec_available=cfg.enable_code_exec,
-            vlm_polygon_available=cfg.enable_vlm_polygon,
-        )
-        chunk_size = 4
-        sem = asyncio.Semaphore(3)
-        chunk_usages: list[TokenUsage] = []
-
-        async def ground_chunk(chunk_idx: int, chunk: list[PlannedQuery]) -> None:
-            req_list = [
                 {
-                    "query_id": q.query_id,
-                    "query_type": q.query_type,
-                    "category": q.category,
-                    "query": q.query,
-                    "hint": q.hint,
-                }
-                for q in chunk
-            ]
-            user_text = (
-                "请对以下每一条 Query 进行定位，并自主为每个目标选择最合适的获取工具 `tool`（如 bbox_direct / vlm_polygon / code_exec / sam2_box 等），严格按 query_id 返回 JSON：\n"
-                + json.dumps(req_list, ensure_ascii=False)
+                    "ok": True,
+                    "accepted": accepted,
+                    "rejected": rejected,
+                    "summary": f"已登记 {len(accepted)} 条 Query" + (f"，忽略 {len(rejected)} 条非法类" if rejected else ""),
+                },
+                None,
             )
-            async with sem:
-                data, _, usages = await self.vlm.achat_json_with_usage(
-                    system_prompt,
-                    user_text,
-                    image=image.data_url,
-                    temperature=0.1,
-                    stage=f"定位与工具路由 #{chunk_idx + 1}",
-                    pricing=pricing,
+
+        if name == "crop_zoom":
+            if not cfg.enable_crop_zoom:
+                return {"ok": False, "error": "crop_zoom 已禁用"}, None
+            b = args.get("bbox")
+            if not isinstance(b, dict) or not all(k in b for k in ("xmin", "ymin", "xmax", "ymax")):
+                return {"ok": False, "error": "bbox 需包含 xmin, ymin, xmax, ymax"}, None
+            y1 = max(0, min(1000, int(round(float(b["ymin"])))))
+            x1 = max(0, min(1000, int(round(float(b["xmin"])))))
+            y2 = max(0, min(1000, int(round(float(b["ymax"])))))
+            x2 = max(0, min(1000, int(round(float(b["xmax"])))))
+            crop_url, bounds = _crop_zoom_image(image, (min(y1, y2), min(x1, x2), max(y1, y2), max(x1, x2)))
+            if crop_url is None:
+                return {"ok": False, "error": "当前图像无法执行裁切放大"}, None
+            note = (
+                f"[crop_zoom 放大图] 对应原图归一化区域 xmin={bounds['xmin']}..{bounds['xmax']}, "
+                f"ymin={bounds['ymin']}..{bounds['ymax']}（原因：{args.get('reason', '局部细看')}）。"
+                "注意：后续调用 upsert_annotation 时仍需提交原图 0-1000 归一化坐标。"
+            )
+            return (
+                {
+                    "ok": True,
+                    "crop_bounds": bounds,
+                    "summary": f"已裁切放大 [{bounds['xmin']},{bounds['ymin']},{bounds['xmax']},{bounds['ymax']}]",
+                },
+                (note, crop_url),
+            )
+
+        if name == "run_python":
+            if not cfg.enable_code_exec:
+                return {"ok": False, "error": "run_python 已禁用"}, None
+            code = str(args.get("code") or "").strip()
+            if not code:
+                return {"ok": False, "error": "code 不能为空"}, None
+            px_box = norm_box_to_px(args.get("bbox"))
+            try:
+                geom = execute_geometry_code(
+                    code, width=image.width, height=image.height, bbox=px_box
                 )
-                chunk_usages.extend(usages)
+            except Exception as exc:
+                return (
+                    {
+                        "ok": False,
+                        "error": f"几何代码执行失败：{exc}。请修正代码后重试，或改用其他标注方式。",
+                    },
+                    None,
+                )
+            ref = state.put_geometry(
+                "geom",
+                {
+                    "tool": "code_exec",
+                    "code": code,
+                    "bbox": px_box,
+                    **geom,
+                },
+            )
+            summary_parts: list[str] = [f"geometry_ref={ref}"]
+            if "polygons" in geom:
+                verts = sum(len(p) for p in geom["polygons"])
+                summary_parts.append(f"{len(geom['polygons'])} polygon ({verts} 顶点)")
+            if "points" in geom:
+                summary_parts.append(f"line ({len(geom['points'])} 点)")
+            if "point" in geom:
+                summary_parts.append(f"point {geom['point']}")
+            return (
+                {
+                    "ok": True,
+                    "geometry_ref": ref,
+                    "summary": "代码执行成功：" + "，".join(summary_parts),
+                },
+                None,
+            )
 
-            raw_results = data.get("results") or data.get("items") or []
-            chunk_map = {q.query_id: q for q in chunk}
-            for entry in raw_results:
-                if not isinstance(entry, dict):
-                    continue
-                qid = str(entry.get("query_id") or "").strip()
-                qspec_item = chunk_map.get(qid)
-                if qspec_item is None:
-                    continue
-                spec = QUERY_SPEC_BY_KEY[qspec_item.query_type]
-                if spec.geometry == "none":
-                    grounded_by_id[qid] = []
-                    continue
+        if name == "run_sam2":
+            if sam2 is None:
+                return {"ok": False, "error": "SAM2 未配置，请改用 vlm_polygon / run_python / bbox_direct"}, None
+            px_box = norm_box_to_px(args.get("bbox"))
+            px_pts: list[dict[str, Any]] = []
+            if isinstance(args.get("points"), list):
+                for sp in args["points"]:
+                    if isinstance(sp, dict) and "x" in sp and "y" in sp:
+                        px_pts.append(
+                            {
+                                "x": round(max(0.0, min(1000.0, float(sp["x"]))) / 1000.0 * image.width, 1),
+                                "y": round(max(0.0, min(1000.0, float(sp["y"]))) / 1000.0 * image.height, 1),
+                                "label": 0 if sp.get("label") == 0 else 1,
+                            }
+                        )
+            if px_box is None and not px_pts:
+                return {"ok": False, "error": "请至少提供 bbox 或 points 提示"}, None
+            try:
+                polys, score = await sam2.segment(
+                    image, box=px_box, points=px_pts or None
+                )
+            except Exception as exc:
+                return (
+                    {
+                        "ok": False,
+                        "error": f"SAM2 调用失败：{exc}。可调整正负点提示重试，或改用 vlm_polygon / run_python / bbox_direct。",
+                    },
+                    None,
+                )
+            used_tool: SegmentationToolName = "sam2_point" if px_pts and px_box is None else "sam2_box"
+            ref = state.put_geometry(
+                "sam",
+                {
+                    "tool": used_tool,
+                    "bbox": px_box,
+                    "polygons": polys,
+                    "sam2_score": score,
+                },
+            )
+            verts = sum(len(p) for p in polys)
+            return (
+                {
+                    "ok": True,
+                    "geometry_ref": ref,
+                    "polygon_count": len(polys),
+                    "vertex_count": verts,
+                    "score": score,
+                    "summary": f"SAM2 成功 ({ref}, {verts} 顶点" + (f", score={score:.2f}" if score is not None else "") + ")",
+                },
+                None,
+            )
 
-                parsed_targets: list[GroundedTarget] = []
-                for raw_t in entry.get("targets") or []:
-                    if not isinstance(raw_t, dict):
+        if name == "upsert_annotation":
+            qid = str(args.get("query_id") or "").strip()
+            q = state.planned.get(qid)
+            if q is None:
+                return {
+                    "ok": False,
+                    "error": f"未知 query_id={qid}，请先在 plan_queries 中登记。",
+                }, None
+            spec = QUERY_SPEC_BY_KEY[q.query_type]
+            raw_targets = args.get("targets")
+            if not isinstance(raw_targets, list):
+                return {"ok": False, "error": "targets 必须是数组"}, None
+
+            if qid in state.grounded:
+                state.repair_count += 1
+
+            if spec.geometry == "none":
+                state.grounded[qid] = []
+                return {"ok": True, "summary": f"{qid}（拒识）已写入空目标 []"}, None
+
+            parsed: list[GroundedTarget] = []
+            errors: list[str] = []
+            for idx, rt in enumerate(raw_targets):
+                if not isinstance(rt, dict):
+                    continue
+                label = str(rt.get("label") or q.query).strip()
+                reason = str(rt.get("tool_reason") or "").strip()
+                gref = str(rt.get("geometry_ref") or "").strip()
+
+                if gref:
+                    stored = state.geometry_store.get(gref)
+                    if stored is None:
+                        errors.append(f"target[{idx}] 引用了不存在的 geometry_ref={gref}")
                         continue
-                    try:
-                        nt = RefDetTarget.model_validate(raw_t)
-                    except Exception:
-                        continue
-                    label = nt.label.strip() or qspec_item.query
-                    raw_tool = str(raw_t.get("tool") or "")
-                    tool_reason = str(raw_t.get("tool_reason") or "").strip()
-                    chosen = _normalize_tool_choice(
-                        raw_tool,
-                        spec.geometry,
-                        sam2_available=sam2_available,
-                        code_exec_available=cfg.enable_code_exec,
-                        vlm_polygon_available=cfg.enable_vlm_polygon,
-                    )
-                    inline_code = str(raw_t.get("code") or "").strip() or None
-
-                    if spec.geometry == "point" and nt.point is not None:
-                        px, py = to_px_xy(nt.point[0], nt.point[1])
-                        parsed_targets.append(
+                    tool_used: SegmentationToolName = stored.get("tool", "code_exec")
+                    if spec.geometry == "point" and "point" in stored:
+                        parsed.append(
                             GroundedTarget(
                                 label=label,
                                 geometry="point",
-                                point=(px, py),
-                                chosen_tool=chosen,
-                                executed_tool="vlm_point",
-                                tool_reason=tool_reason or "直接定位点坐标",
-                                code_snippet=inline_code,
-                                segmentation_source="vlm_point",
+                                point=stored["point"],
+                                chosen_tool=tool_used,
+                                executed_tool=tool_used,
+                                tool_reason=reason,
+                                code_snippet=stored.get("code"),
+                                segmentation_source=tool_used,
                             )
                         )
-                    elif spec.geometry == "line" and nt.points and len(nt.points) >= 2:
-                        px_pts = [to_px_xy(y, x) for y, x in nt.points]
-                        lk: LineKind = nt.line_kind or ("path" if len(px_pts) > 2 else "segment")
-                        parsed_targets.append(
+                    elif spec.geometry == "line" and "points" in stored:
+                        parsed.append(
                             GroundedTarget(
                                 label=label,
                                 geometry="line",
-                                points=px_pts,
-                                line_kind=lk,
-                                chosen_tool=chosen,
-                                executed_tool="vlm_line",
-                                tool_reason=tool_reason or "直接定位线路径",
-                                code_snippet=inline_code,
-                                segmentation_source="vlm_line",
+                                points=stored["points"],
+                                line_kind=stored.get("line_kind", "path"),
+                                chosen_tool=tool_used,
+                                executed_tool=tool_used,
+                                tool_reason=reason,
+                                code_snippet=stored.get("code"),
+                                segmentation_source=tool_used,
                             )
                         )
-                    elif spec.geometry == "region":
-                        inline_poly: list[list[tuple[float, float]]] = []
-                        box: tuple[float, float, float, float] | None = None
-                        if nt.polygon and len(nt.polygon) >= 3:
-                            poly_px = [to_px_xy(y, x) for y, x in nt.polygon]
-                            inline_poly = [poly_px]
-                            xs = [p[0] for p in poly_px]
-                            ys = [p[1] for p in poly_px]
-                            box = (min(xs), min(ys), max(xs), max(ys))
-                        if nt.bbox is not None:
-                            y1, x1, y2, x2 = nt.bbox
-                            px1, py1 = to_px_xy(y1, x1)
-                            px2, py2 = to_px_xy(y2, x2)
-                            if px2 > px1 and py2 > py1:
-                                box = (px1, py1, px2, py2)
-                        if box is None:
-                            continue
-                        sam_pts: list[dict[str, Any]] = []
-                        if isinstance(raw_t.get("sam_points"), list):
-                            for sp in raw_t["sam_points"]:
-                                if isinstance(sp, dict) and "x" in sp and "y" in sp:
-                                    spx, spy = to_px_xy(int(round(float(sp["y"]))), int(round(float(sp["x"]))))
-                                    sam_pts.append({"x": spx, "y": spy, "label": 0 if sp.get("label") == 0 else 1})
-                        parsed_targets.append(
+                    elif spec.geometry == "region" and "polygons" in stored:
+                        polys = stored["polygons"]
+                        all_x = [p[0] for poly in polys for p in poly]
+                        all_y = [p[1] for poly in polys for p in poly]
+                        box = (min(all_x), min(all_y), max(all_x), max(all_y))
+                        parsed.append(
                             GroundedTarget(
                                 label=label,
                                 geometry="region",
                                 bbox=box,
-                                polygons=inline_poly if inline_poly else [_bbox_to_polygon(box)],
-                                sam_points=sam_pts,
-                                chosen_tool=chosen,
-                                executed_tool="vlm_polygon" if inline_poly else "bbox_direct",
-                                tool_reason=tool_reason,
-                                code_snippet=inline_code,
-                                segmentation_source="vlm_polygon" if inline_poly else "bbox_direct",
+                                polygons=polys,
+                                chosen_tool=tool_used,
+                                executed_tool=tool_used,
+                                tool_reason=reason,
+                                code_snippet=stored.get("code"),
+                                segmentation_source=tool_used,
+                                sam2_score=stored.get("sam2_score"),
                             )
                         )
-                grounded_by_id[qid] = parsed_targets
+                    else:
+                        errors.append(f"target[{idx}] 的 {gref} 几何类型与 {q.category} 不匹配")
+                    continue
 
-        chunks = [
-            groundable[i : i + chunk_size]
-            for i in range(0, len(groundable), chunk_size)
-        ]
-        if chunks:
-            await asyncio.gather(*(ground_chunk(i, c) for i, c in enumerate(chunks)))
-        usage_calls.extend(chunk_usages)
+                # Direct normalized coordinates via RefDetTarget validator
+                try:
+                    nt = RefDetTarget.model_validate(rt)
+                except Exception as exc:
+                    errors.append(f"target[{idx}] 坐标格式无效：{exc}")
+                    continue
 
-        return [
-            GroundedQuery(
-                query_id=q.query_id,
-                query_type=q.query_type,
-                category=q.category,
-                query=q.query,
-                targets=grounded_by_id.get(q.query_id, []),
-            )
-            for q in planned
-        ]
-
-    async def _stage_execute_tools(
-        self,
-        image: ImageInput,
-        grounded: list[GroundedQuery],
-        sam2: SegmentationAdapter | None,
-        cfg: HarnessConfig,
-        pricing: PricingConfig,
-        usage_calls: list[TokenUsage],
-    ) -> tuple[dict[str, int], int]:
-        """Stage 5: Dispatch each target to the tool selected by the model, with graceful fallbacks."""
-        tool_stats: dict[str, int] = {}
-        fallback_count = 0
-        sem = asyncio.Semaphore(3)
-        stage_usages: list[TokenUsage] = []
-
-        async def run_vlm_polygon_tool(g: GroundedQuery, target: GroundedTarget) -> bool:
-            if target.bbox is None:
-                return False
-            # If inline polygon already has > 4 vertices, keep it directly without extra VLM call
-            if target.polygons and len(target.polygons[0]) >= 5:
-                target.executed_tool = "vlm_polygon"
-                target.segmentation_source = "vlm_polygon"
-                return True
-            x1, y1, x2, y2 = target.bbox
-            norm_box = {
-                "xmin": round(x1 / image.width * 1000),
-                "ymin": round(y1 / image.height * 1000),
-                "xmax": round(x2 / image.width * 1000),
-                "ymax": round(y2 / image.height * 1000),
-            }
-            user_text = (
-                f"目标 Query：{g.query}（类别：{g.category}，目标名：{target.label}）\n"
-                f"参考归一化 BBox：{json.dumps(norm_box)}\n"
-                "请沿目标真实边缘输出紧致多边形顶点 JSON。"
-            )
-            async with sem:
-                data, _, usages = await self.vlm.achat_json_with_usage(
-                    VLM_POLYGON_SYSTEM_PROMPT,
-                    user_text,
-                    image=image.data_url,
-                    temperature=0.1,
-                    stage=f"VLM 轮廓描边 ({target.label[:12]})",
-                    pricing=pricing,
-                )
-                stage_usages.extend(usages)
-            raw_poly = data.get("polygon")
-            if not isinstance(raw_poly, list) or len(raw_poly) < 3:
-                return False
-            pts: list[tuple[float, float]] = []
-            for p in raw_poly:
-                if isinstance(p, dict) and "x" in p and "y" in p:
-                    px = max(0.0, min(float(image.width), round(float(p["x"]) / 1000.0 * image.width, 1)))
-                    py = max(0.0, min(float(image.height), round(float(p["y"]) / 1000.0 * image.height, 1)))
-                    pts.append((px, py))
-                elif isinstance(p, (list, tuple)) and len(p) == 2:
-                    px = max(0.0, min(float(image.width), round(float(p[0]) / 1000.0 * image.width, 1)))
-                    py = max(0.0, min(float(image.height), round(float(p[1]) / 1000.0 * image.height, 1)))
-                    pts.append((px, py))
-            if len(pts) >= 3 and _polygon_area(pts) >= cfg.min_box_area_px:
-                target.polygons = [pts]
-                target.executed_tool = "vlm_polygon"
-                target.segmentation_source = "vlm_polygon"
-                return True
-            return False
-
-        async def run_code_exec_tool(g: GroundedQuery, target: GroundedTarget) -> bool:
-            code = target.code_snippet
-            if not code:
-                user_text = (
-                    f"目标 Query：{g.query}（类型：{g.category}，目标名：{target.label}）\n"
-                    f"图像尺寸：width={image.width}, height={image.height}\n"
-                    f"参考像素 BBox：{target.bbox}\n"
-                    "请输出纯 Python 几何代码 JSON，将结果赋值给 `result`。"
-                )
-                async with sem:
-                    data, _, usages = await self.vlm.achat_json_with_usage(
-                        CODE_EXEC_SYSTEM_PROMPT,
-                        user_text,
-                        image=image.data_url,
-                        temperature=0.1,
-                        stage=f"几何代码生成 ({target.label[:12]})",
-                        pricing=pricing,
+                def to_px_xy(y_n: int, x_n: int) -> tuple[float, float]:
+                    return (
+                        round(x_n / 1000.0 * image.width, 1),
+                        round(y_n / 1000.0 * image.height, 1),
                     )
-                    stage_usages.extend(usages)
-                code = str(data.get("code") or "").strip()
-            if not code:
-                return False
-            result = execute_geometry_code(
-                code, width=image.width, height=image.height, bbox=target.bbox
-            )
-            target.code_snippet = code
-            if target.geometry == "point" and "point" in result:
-                target.point = result["point"]
-                target.executed_tool = "code_exec"
-                target.segmentation_source = "code_exec"
-                return True
-            if target.geometry == "line" and "points" in result:
-                target.points = result["points"]
-                if "line_kind" in result:
-                    target.line_kind = result["line_kind"]
-                target.executed_tool = "code_exec"
-                target.segmentation_source = "code_exec"
-                return True
-            if target.geometry == "region" and "polygons" in result:
-                polys = result["polygons"]
-                if sum(_polygon_area(p) for p in polys) >= cfg.min_box_area_px:
-                    target.polygons = polys
-                    target.executed_tool = "code_exec"
-                    target.segmentation_source = "code_exec"
-                    return True
-            return False
 
-        async def process_target(g: GroundedQuery, target: GroundedTarget) -> None:
-            nonlocal fallback_count
-            tool = target.chosen_tool
-
-            if tool in ("vlm_point", "vlm_line", "none"):
-                target.executed_tool = tool
-                target.segmentation_source = tool
-                return
-
-            if tool == "bbox_direct":
-                if target.bbox is not None:
-                    target.polygons = [_bbox_to_polygon(target.bbox)]
-                target.executed_tool = "bbox_direct"
-                target.segmentation_source = "bbox_direct"
-                return
-
-            if tool in ("sam2_box", "sam2_point"):
-                if sam2 is not None and (target.bbox is not None or target.sam_points):
-                    try:
-                        pts_prompt = target.sam_points if tool == "sam2_point" else []
-                        if tool == "sam2_point" and not pts_prompt and target.bbox is not None:
-                            cx = (target.bbox[0] + target.bbox[2]) / 2.0
-                            cy = (target.bbox[1] + target.bbox[3]) / 2.0
-                            pts_prompt = [{"x": cx, "y": cy, "label": 1}]
-                        polys, score = await sam2.segment(
-                            image,
-                            box=target.bbox if tool == "sam2_box" else None,
-                            points=pts_prompt or None,
+                if spec.geometry == "point" and nt.point is not None:
+                    parsed.append(
+                        GroundedTarget(
+                            label=label,
+                            geometry="point",
+                            point=to_px_xy(nt.point[0], nt.point[1]),
+                            chosen_tool="vlm_point",
+                            executed_tool="vlm_point",
+                            tool_reason=reason or "直接点定位",
+                            segmentation_source="vlm_point",
                         )
-                        target.polygons = polys
-                        target.sam2_score = score
-                        target.executed_tool = tool
-                        target.segmentation_source = tool
-                        return
-                    except Exception:
-                        pass
-                # Graceful fallback: SAM2 -> vlm_polygon (if enabled) -> bbox_direct
-                target.fallback_used = True
-                fallback_count += 1
-                if cfg.enable_vlm_polygon and target.bbox is not None:
-                    try:
-                        if await run_vlm_polygon_tool(g, target):
-                            return
-                    except Exception:
-                        pass
-                if cfg.fallback_to_bbox and target.bbox is not None:
-                    target.polygons = [_bbox_to_polygon(target.bbox)]
-                    target.executed_tool = "bbox_direct"
-                    target.segmentation_source = "bbox_fallback"
-                return
+                    )
+                elif spec.geometry == "line" and nt.points and len(nt.points) >= 2:
+                    px_pts = [to_px_xy(y, x) for y, x in nt.points]
+                    lk: LineKind = nt.line_kind or ("path" if len(px_pts) > 2 else "segment")
+                    parsed.append(
+                        GroundedTarget(
+                            label=label,
+                            geometry="line",
+                            points=px_pts,
+                            line_kind=lk,
+                            chosen_tool="vlm_line",
+                            executed_tool="vlm_line",
+                            tool_reason=reason or "直接线定位",
+                            segmentation_source="vlm_line",
+                        )
+                    )
+                elif spec.geometry == "region":
+                    if nt.polygon and len(nt.polygon) >= 3:
+                        poly_px = [to_px_xy(y, x) for y, x in nt.polygon]
+                        if _polygon_area(poly_px) < cfg.min_box_area_px:
+                            errors.append(f"target[{idx}] 多边形面积过小")
+                            continue
+                        xs = [p[0] for p in poly_px]
+                        ys = [p[1] for p in poly_px]
+                        parsed.append(
+                            GroundedTarget(
+                                label=label,
+                                geometry="region",
+                                bbox=(min(xs), min(ys), max(xs), max(ys)),
+                                polygons=[poly_px],
+                                chosen_tool="vlm_polygon",
+                                executed_tool="vlm_polygon",
+                                tool_reason=reason or "VLM 直接多边形描边",
+                                segmentation_source="vlm_polygon",
+                            )
+                        )
+                    elif nt.bbox is not None:
+                        y1, x1, y2, x2 = nt.bbox
+                        px1, py1 = to_px_xy(y1, x1)
+                        px2, py2 = to_px_xy(y2, x2)
+                        if px2 <= px1 or py2 <= py1:
+                            errors.append(f"target[{idx}] bbox 宽高为 0")
+                            continue
+                        box = (px1, py1, px2, py2)
+                        parsed.append(
+                            GroundedTarget(
+                                label=label,
+                                geometry="region",
+                                bbox=box,
+                                polygons=[_bbox_to_polygon(box)],
+                                chosen_tool="bbox_direct",
+                                executed_tool="bbox_direct",
+                                tool_reason=reason or "紧致矩形框",
+                                segmentation_source="bbox_direct",
+                            )
+                        )
+                    else:
+                        errors.append(f"target[{idx}] 缺少 polygon / bbox / geometry_ref")
+                else:
+                    errors.append(f"target[{idx}] 缺少对应 {q.category} 所需的坐标字段")
 
-            if tool == "code_exec":
-                if cfg.enable_code_exec:
-                    try:
-                        if await run_code_exec_tool(g, target):
-                            return
-                    except Exception:
-                        pass
-                target.fallback_used = True
-                fallback_count += 1
-                if target.geometry == "region" and target.bbox is not None:
-                    target.polygons = [_bbox_to_polygon(target.bbox)]
-                    target.executed_tool = "bbox_direct"
-                    target.segmentation_source = "bbox_fallback"
-                elif target.geometry == "point":
-                    target.executed_tool = "vlm_point"
-                    target.segmentation_source = "vlm_point"
-                elif target.geometry == "line":
-                    target.executed_tool = "vlm_line"
-                    target.segmentation_source = "vlm_line"
-                return
+            if not parsed:
+                return {
+                    "ok": False,
+                    "error": f"{qid} 未能写入有效目标：" + "; ".join(errors or ["targets 为空"]),
+                }, None
 
-            if tool == "vlm_polygon":
-                if cfg.enable_vlm_polygon:
-                    try:
-                        if await run_vlm_polygon_tool(g, target):
-                            return
-                    except Exception:
-                        pass
-                target.fallback_used = True
-                fallback_count += 1
-                if target.bbox is not None:
-                    target.polygons = [_bbox_to_polygon(target.bbox)]
-                    target.executed_tool = "bbox_direct"
-                    target.segmentation_source = "bbox_fallback"
+            state.grounded[qid] = parsed
+            return (
+                {
+                    "ok": True,
+                    "warnings": errors,
+                    "summary": f"{qid}({q.category}) 已写入 {len(parsed)} 个目标（{','.join(t.executed_tool for t in parsed)}）",
+                },
+                None,
+            )
 
-        tasks = [process_target(g, t) for g in grounded for t in g.targets]
-        if tasks:
-            await asyncio.gather(*tasks)
-        usage_calls.extend(stage_usages)
+        if name == "render_and_verify":
+            _, report = self._verify_deterministic(state, cfg, apply_drop=False)
+            visual_inspect = bool(args.get("visual_inspect", True)) and cfg.enable_visual_inspect
+            preview_url = (
+                _render_overlay_preview(image, state.grounded_list())
+                if visual_inspect
+                else None
+            )
+            visual_attachment: tuple[str, str] | None = None
+            if preview_url is not None:
+                state.last_preview = preview_url
+                state.visual_inspected = True
+                legend = "；".join(
+                    f"{q.query_id}={q.query}({q.category})" for q in state.planned.values()
+                )
+                visual_attachment = (
+                    f"[叠加预览图] 图上已用带编号色块/轮廓/点线标出当前全部结果（{legend}）。"
+                    "请仔细肉眼核查：1）是否存在偏框、框太小/太大；2）part 部件级是否误框整件物体；3）no_target 是否真的不存在。"
+                    "如有问题请调用 upsert_annotation / crop_zoom / run_python / run_sam2 修正；确认全部准确后调用 finish。",
+                    preview_url,
+                )
 
-        for g in grounded:
-            for t in g.targets:
-                tool_stats[t.executed_tool] = tool_stats.get(t.executed_tool, 0) + 1
-        return tool_stats, fallback_count
+            return (
+                {
+                    "ok": report.error_count == 0,
+                    "passed": report.passed,
+                    "valid_queries": report.valid_queries,
+                    "total_queries": report.total_queries,
+                    "issues": [i.model_dump() for i in report.issues],
+                    "visual_preview_attached": preview_url is not None,
+                    "summary": f"规则校验通过 {report.valid_queries}/{report.total_queries}（错误 {report.error_count}，警告 {report.warning_count}）"
+                    + (" + 已渲染叠加预览图" if preview_url else ""),
+                },
+                visual_attachment,
+            )
 
-    async def _stage_verify(
+        if name == "finish":
+            missing_steps: list[str] = []
+            if state.description is None:
+                missing_steps.append("尚未调用 save_description 保存图片描述")
+            if not state.planned:
+                missing_steps.append("尚未调用 plan_queries 规划 Query")
+            _, report = self._verify_deterministic(state, cfg, apply_drop=False)
+            if report.error_count > 0:
+                missing_steps.append(
+                    f"仍有 {report.error_count} 条校验错误未修复："
+                    + "；".join(f"{i.query_id}:{i.message}" for i in report.issues if i.severity == "error")
+                )
+            if missing_steps:
+                return (
+                    {
+                        "ok": False,
+                        "error": "暂不能结束，请先修复：" + " | ".join(missing_steps),
+                    },
+                    None,
+                )
+            state.finished = True
+            state.finish_summary = str(args.get("summary") or "已完成全部标注与自检").strip()
+            return {"ok": True, "summary": state.finish_summary}, None
+
+        return {"ok": False, "error": f"未知工具：{name}"}, None
+
+    # ----- Deterministic Rule Verification -----
+
+    def _verify_deterministic(
         self,
-        image: ImageInput,
-        grounded: list[GroundedQuery],
+        state: _AgentState,
         cfg: HarnessConfig,
-        pricing: PricingConfig,
-        usage_calls: list[TokenUsage],
+        *,
+        apply_drop: bool = True,
     ) -> tuple[list[GroundedQuery], VerificationReport]:
+        image = state.image
+        grounded = state.grounded_list()
         issues: list[VerificationIssue] = []
         failed_ids: set[str] = set()
         img_area = float(image.width * image.height)
@@ -1629,7 +2257,7 @@ class AutoLabelHarness:
                         query=g.query,
                         severity="error",
                         code="EMPTY_TARGETS",
-                        message=f"「{g.category}」类 Query 未定位到有效目标",
+                        message=f"「{g.category}」类 Query 尚未完成标注或无有效目标",
                     )
                 )
                 continue
@@ -1701,7 +2329,7 @@ class AutoLabelHarness:
                                 query=g.query,
                                 severity="warning",
                                 code="PART_TOO_LARGE",
-                                message="部件级指代面积占全图超过 75%，请复核是否误框整件物体",
+                                message="部件级指代面积占全图超过 75%，请确认未误框整件物体",
                             )
                         )
                     valid_targets.append(t)
@@ -1710,128 +2338,22 @@ class AutoLabelHarness:
             if not g.targets:
                 failed_ids.add(g.query_id)
 
-        vlm_verified = False
-        if cfg.enable_vlm_verify and grounded:
-            candidates = [g for g in grounded if g.query_id not in failed_ids]
-            if candidates:
-                summary_rows = []
-                for g in candidates:
-                    norm_targets = []
-                    for t in g.targets:
-                        if t.point is not None:
-                            norm_targets.append(
-                                {
-                                    "tool": t.executed_tool,
-                                    "point": {
-                                        "x": round(t.point[0] / image.width * 1000),
-                                        "y": round(t.point[1] / image.height * 1000),
-                                    },
-                                }
-                            )
-                        elif t.points is not None:
-                            norm_targets.append(
-                                {
-                                    "tool": t.executed_tool,
-                                    "line_kind": t.line_kind,
-                                    "points": [
-                                        {
-                                            "x": round(px / image.width * 1000),
-                                            "y": round(py / image.height * 1000),
-                                        }
-                                        for px, py in t.points
-                                    ],
-                                }
-                            )
-                        elif t.bbox is not None:
-                            x1, y1, x2, y2 = t.bbox
-                            norm_targets.append(
-                                {
-                                    "tool": t.executed_tool,
-                                    "bbox": {
-                                        "xmin": round(x1 / image.width * 1000),
-                                        "ymin": round(y1 / image.height * 1000),
-                                        "xmax": round(x2 / image.width * 1000),
-                                        "ymax": round(y2 / image.height * 1000),
-                                    },
-                                }
-                            )
-                    summary_rows.append(
-                        {
-                            "query_id": g.query_id,
-                            "query_type": g.query_type,
-                            "category": g.category,
-                            "query": g.query,
-                            "targets": norm_targets,
-                        }
-                    )
-                try:
-                    vdata, _, usages = await self.vlm.achat_json_with_usage(
-                        VERIFY_SYSTEM_PROMPT,
-                        "请逐条核验以下标注结果：\n"
-                        + json.dumps(summary_rows, ensure_ascii=False),
-                        image=image.data_url,
-                        temperature=0.0,
-                        stage="VLM 语义校验",
-                        pricing=pricing,
-                    )
-                    usage_calls.extend(usages)
-                    vlm_verified = True
-                    by_id = {g.query_id: g for g in candidates}
-                    for chk in vdata.get("checks") or []:
-                        if not isinstance(chk, dict):
-                            continue
-                        qid = str(chk.get("query_id") or "")
-                        verdict = str(chk.get("verdict") or "pass").lower()
-                        reason = str(chk.get("reason") or "").strip()
-                        if qid not in by_id:
-                            continue
-                        if verdict == "fail":
-                            failed_ids.add(qid)
-                            issues.append(
-                                VerificationIssue(
-                                    query_id=qid,
-                                    query=by_id[qid].query,
-                                    severity="error",
-                                    code="VLM_CHECK_FAILED",
-                                    message=reason or "VLM 语义复核未通过",
-                                )
-                            )
-                        elif verdict == "warning":
-                            issues.append(
-                                VerificationIssue(
-                                    query_id=qid,
-                                    query=by_id[qid].query,
-                                    severity="warning",
-                                    code="VLM_CHECK_WARNING",
-                                    message=reason or "VLM 复核提示需人工确认",
-                                )
-                            )
-                except Exception as exc:
-                    issues.append(
-                        VerificationIssue(
-                            query_id="_vlm",
-                            query="VLM 复核",
-                            severity="warning",
-                            code="VLM_VERIFY_SKIPPED",
-                            message=f"VLM 语义复核执行失败，保留规则校验结果：{exc}",
-                        )
-                    )
-
         kept = (
             [g for g in grounded if g.query_id not in failed_ids]
-            if cfg.drop_failed
+            if (apply_drop and cfg.drop_failed)
             else grounded
         )
         error_count = sum(1 for i in issues if i.severity == "error")
         warning_count = sum(1 for i in issues if i.severity == "warning")
+        valid_count = len([g for g in grounded if g.query_id not in failed_ids])
         report = VerificationReport(
             passed=error_count == 0,
             total_queries=len(grounded),
-            valid_queries=len(kept),
+            valid_queries=valid_count,
             dropped_queries=len(grounded) - len(kept),
             warning_count=warning_count,
             error_count=error_count,
-            vlm_verified=vlm_verified,
+            vlm_verified=state.visual_inspected,
             issues=issues,
         )
         return kept, report
@@ -1914,8 +2436,31 @@ class AutoLabelHarness:
         return elements, expressions
 
 
+def _summarize_args(name: str, args: dict[str, Any]) -> str:
+    if name == "save_description":
+        return f"domain={args.get('domain', '')}"
+    if name == "plan_queries":
+        qs = args.get("queries")
+        return f"{len(qs) if isinstance(qs, list) else 0} 条 Query"
+    if name == "crop_zoom":
+        b = args.get("bbox") or {}
+        return f"bbox=[{b.get('xmin')},{b.get('ymin')},{b.get('xmax')},{b.get('ymax')}]"
+    if name == "run_python":
+        return f"{args.get('label', 'geometry')} ({len(str(args.get('code', '')))} chars)"
+    if name == "run_sam2":
+        return f"{args.get('label', 'sam2')} (box={'yes' if args.get('bbox') else 'no'}, pts={len(args.get('points') or [])})"
+    if name == "upsert_annotation":
+        ts = args.get("targets")
+        return f"{args.get('query_id', '')} ({len(ts) if isinstance(ts, list) else 0} 目标)"
+    if name == "render_and_verify":
+        return f"visual_inspect={args.get('visual_inspect', True)}"
+    if name == "finish":
+        return str(args.get("summary", ""))[:60]
+    return ""
+
+
 # ---------------------------------------------------------------------------
-# CLI Entrypoint
+# Single-File / Quick CLI Entrypoint
 # ---------------------------------------------------------------------------
 
 
@@ -1923,19 +2468,21 @@ async def _run_cli() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Grounding Studio Agentic 6-Stage Auto-Labeling Harness"
+        description="Grounding Studio Pi-Style Closed-Loop Auto-Labeling Agent Harness"
     )
     parser.add_argument("input", help="Image file path or directory of images")
     parser.add_argument("--output", "-o", default="", help="Output path for project.json")
     parser.add_argument("--description-out", default="", help="Output path for saved image description .txt")
-    parser.add_argument("--trace", default="", help="Output path for full pipeline trace JSON")
+    parser.add_argument("--trace", default="", help="Output path for full agent trace JSON")
+    parser.add_argument("--preview", default="", help="Optional path to save overlay preview JPEG")
     parser.add_argument("--project-name", default="自动标注项目")
-    parser.add_argument("--max-queries", type=int, default=14)
+    parser.add_argument("--max-queries", type=int, default=10)
+    parser.add_argument("--max-turns", type=int, default=12)
+    parser.add_argument("--max-cost", type=float, default=1.0, help="Max RMB cost per image")
     parser.add_argument("--sam2-url", default=None)
     parser.add_argument("--no-sam2", action="store_true")
     parser.add_argument("--no-code-exec", action="store_true")
-    parser.add_argument("--no-vlm-polygon", action="store_true")
-    parser.add_argument("--vlm-verify", action="store_true")
+    parser.add_argument("--no-visual-inspect", action="store_true")
     parser.add_argument("--instruction", default="")
     args = parser.parse_args()
 
@@ -1954,11 +2501,12 @@ async def _run_cli() -> None:
     harness = AutoLabelHarness.from_env(sam2_url=args.sam2_url)
     cfg = HarnessConfig(
         max_queries=args.max_queries,
+        max_turns=args.max_turns,
+        max_cost_cny=args.max_cost,
         enable_sam2=not args.no_sam2,
         enable_code_exec=not args.no_code_exec,
-        enable_vlm_polygon=not args.no_vlm_polygon,
+        enable_visual_inspect=not args.no_visual_inspect,
         sam2_url=args.sam2_url,
-        enable_vlm_verify=args.vlm_verify,
         extra_instruction=args.instruction,
     )
 
@@ -1968,21 +2516,31 @@ async def _run_cli() -> None:
     total_cost = 0.0
 
     for path in image_paths:
-        print(f"[Harness] Processing {path.name} ...", flush=True)
+        print(f"[AgentHarness] Processing {path.name} ...", flush=True)
         ingested = await ingest_image(path)
         res = await harness.arun(path, config=cfg)
-        traces.append(res.model_dump())
+        traces.append(res.model_dump(exclude={"preview_image"}))
         studio_images.append(res.to_studio_image_record(ingested.data_url))
         desc_blocks.append(res.description_text)
         total_cost += res.cost.total_cost
-        for st in res.stages:
-            print(f"  - {st.label} [{st.status}] ({st.duration_ms}ms): {st.summary}", flush=True)
+
+        for t in res.agent_turns:
+            calls_str = ", ".join(f"{c.name}({'ok' if c.ok else 'err'})" for c in t.tool_calls) or "(no tool)"
+            print(
+                f"  Turn {t.turn:02d} ({t.duration_ms}ms, ¥{t.turn_cost:.4f}, hit:{t.cached_tokens}): {calls_str}",
+                flush=True,
+            )
         print(
-            f"  => elements={len(res.elements)}, expressions={len(res.expressions)}, "
-            f"valid={res.verification.valid_queries}/{res.verification.total_queries}, "
+            f"  => stop={res.stop_reason}, valid={res.verification.valid_queries}/{res.verification.total_queries}, "
+            f"repairs={res.repair_count}, tools={res.tool_stats}, "
             f"cost=¥{res.cost.total_cost:.4f} (in:{res.cost.uncached_input_tokens} hit:{res.cost.cached_tokens} out:{res.cost.completion_tokens})",
             flush=True,
         )
+        if args.preview and res.preview_image and "," in res.preview_image and len(image_paths) == 1:
+            pp = Path(args.preview)
+            pp.parent.mkdir(parents=True, exist_ok=True)
+            pp.write_bytes(base64.b64decode(res.preview_image.split(",", 1)[1]))
+            print(f"[AgentHarness] Saved overlay preview to {pp}", flush=True)
 
     if args.trace:
         trace_path = Path(args.trace)
@@ -1991,7 +2549,7 @@ async def _run_cli() -> None:
             json.dumps(traces if len(traces) > 1 else traces[0], ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        print(f"[Harness] Saved trace to {trace_path}", flush=True)
+        print(f"[AgentHarness] Saved trace to {trace_path}", flush=True)
 
     desc_out = args.description_out or (
         str(Path(args.output).with_suffix(".description.txt")) if args.output else ""
@@ -2000,21 +2558,14 @@ async def _run_cli() -> None:
         dp = Path(desc_out)
         dp.parent.mkdir(parents=True, exist_ok=True)
         dp.write_text("\n\n---\n\n".join(desc_blocks) + "\n", encoding="utf-8")
-        print(f"[Harness] Saved image description text to {dp}", flush=True)
+        print(f"[AgentHarness] Saved image description text to {dp}", flush=True)
 
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        project = {
-            "version": 1,
-            "name": args.project_name,
-            "images": studio_images,
-        }
-        out_path.write_text(
-            json.dumps(project, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        print(f"[Harness] Saved Grounding Studio project to {out_path} (total cost: ¥{total_cost:.4f})", flush=True)
+        project = {"version": 1, "name": args.project_name, "images": studio_images}
+        out_path.write_text(json.dumps(project, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[AgentHarness] Saved project to {out_path} (total cost: ¥{total_cost:.4f})", flush=True)
 
 
 if __name__ == "__main__":
