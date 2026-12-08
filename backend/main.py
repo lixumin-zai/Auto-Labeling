@@ -20,7 +20,23 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
-from refdet import QUERY_TYPE_SPECS, QueryTypeKey, RefDetAgent, RefDetQueryItem
+from harness import (
+    AutoLabelHarness,
+    HarnessConfig,
+    HarnessRunResult,
+    Sam2HttpAdapter,
+)
+from refdet import (
+    QUERY_TYPE_SPECS,
+    CostSummary,
+    QueryTypeKey,
+    RefDetAgent,
+    RefDetQueryItem,
+    load_dotenv_files,
+    load_pricing_from_env,
+)
+
+load_dotenv_files()
 
 app = FastAPI(title="Grounding Studio", version="1.0.0")
 app.add_middleware(
@@ -78,6 +94,8 @@ class ImageRecord(BaseModel):
     width: int = Field(gt=0)
     height: int = Field(gt=0)
     status: Literal["pending", "annotating", "done"]
+    description: str = ""
+    cost: CostSummary | None = None
     elements: list[Element]
     expressions: list[Expression]
 
@@ -173,6 +191,34 @@ class RefDetAPIResponse(BaseModel):
     items: list[RefDetQueryItem]
     elements: list[Element]
     expressions: list[Expression]
+    cost: CostSummary | None = None
+
+
+class HarnessRequest(BaseModel):
+    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image_width: int = Field(gt=0)
+    image_height: int = Field(gt=0)
+    image_name: str = Field(default="image.jpg", max_length=200)
+    query_types: list[QueryTypeKey] | None = None
+    extra_instruction: str = Field(default="", max_length=1000)
+    max_queries: int = Field(default=14, ge=1, le=60)
+    enable_sam2: bool = True
+    enable_code_exec: bool = True
+    enable_vlm_polygon: bool = True
+    fallback_to_bbox: bool = True
+    enable_vlm_verify: bool = False
+    drop_failed: bool = True
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    sam2_url: str | None = None
+    color_offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def validate_dimensions(self):
+        if self.image_width * self.image_height > 48_000_000:
+            raise ValueError("Image exceeds 48 megapixels")
+        return self
 
 
 @contextmanager
@@ -196,6 +242,7 @@ def health():
         "version": "1.0.0",
         "sam_configured": bool(os.getenv("SAM_SERVICE_URL")),
         "refdet_configured": bool(os.getenv("REFDET_BASE_URL")),
+        "pricing": load_pricing_from_env().model_dump(),
         "storage": "sqlite",
     }
 
@@ -278,6 +325,7 @@ async def run_refdet(request: RefDetRequest):
             items=result.items,
             elements=[Element.model_validate(el) for el in converted["elements"]],
             expressions=[Expression.model_validate(ex) for ex in converted["expressions"]],
+            cost=result.cost,
         )
     except httpx.TimeoutException as exc:
         raise HTTPException(504, "RefDet 服务响应超时，请稍后重试。") from exc
@@ -287,11 +335,61 @@ async def run_refdet(request: RefDetRequest):
         raise HTTPException(502, f"RefDet 返回格式无法解析：{exc}") from exc
 
 
+@app.post("/api/harness/auto-label", response_model=HarnessRunResult)
+async def run_auto_label_harness(request: HarnessRequest):
+    """Execute the full 6-stage auto-labeling harness:
+    图片输入 -> 图片描述 -> 给出所有Query -> 根据Query定位BBox/几何 -> SAM2分割精修 -> 校验
+    """
+    base_url = (request.base_url or os.getenv("REFDET_BASE_URL", "")).strip()
+    if not base_url:
+        raise HTTPException(503, "尚未配置模型服务。请在服务设置或 .env 中配置 REFDET_BASE_URL。")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(422, "模型服务地址必须以 http:// 或 https:// 开头。")
+    api_key = (request.api_key or os.getenv("REFDET_API_KEY", "")).strip()
+    model = (request.model or os.getenv("REFDET_MODEL", "gpt-4o")).strip() or "gpt-4o"
+    sam2_url = (request.sam2_url or os.getenv("SAM_SERVICE_URL", "")).strip()
+    sam2_key = os.getenv("SAM_API_KEY", "").strip()
+    if sam2_url and not sam2_url.startswith(("http://", "https://")):
+        raise HTTPException(422, "SAM2 服务地址必须以 http:// 或 https:// 开头。")
+
+    vlm = RefDetAgent(base_url=base_url, api_key=api_key, model=model)
+    sam2 = Sam2HttpAdapter(sam2_url, sam2_key) if (request.enable_sam2 and sam2_url) else None
+    harness = AutoLabelHarness(vlm=vlm, sam2=sam2)
+    cfg = HarnessConfig(
+        query_types=request.query_types,
+        extra_instruction=request.extra_instruction,
+        max_queries=request.max_queries,
+        enable_sam2=request.enable_sam2,
+        enable_code_exec=request.enable_code_exec,
+        enable_vlm_polygon=request.enable_vlm_polygon,
+        sam2_url=sam2_url or None,
+        sam2_api_key=sam2_key or None,
+        fallback_to_bbox=request.fallback_to_bbox,
+        enable_vlm_verify=request.enable_vlm_verify,
+        drop_failed=request.drop_failed,
+        color_offset=request.color_offset,
+    )
+    try:
+        return await harness.arun(
+            request.image,
+            width=request.image_width,
+            height=request.image_height,
+            image_name=request.image_name,
+            config=cfg,
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "自动标注流水线调用模型超时，请稍后重试。") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"自动标注流水线调用上游服务失败：{exc}") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(502, f"自动标注流水线解析失败：{exc}") from exc
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(
         "main:app",
         host=os.getenv("SERVER_HOST", "0.0.0.0"),
-        port=int(os.getenv("SERVER_PORT", "12000")),
+        port=int(os.getenv("SERVER_PORT", "8174")),
         workers=1,
     )

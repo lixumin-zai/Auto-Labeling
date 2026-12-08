@@ -20,6 +20,40 @@ export type Expression = {
   category: string;
   elementIds: string[];
 };
+export type PricingConfig = {
+  input_per_m: number;
+  output_per_m: number;
+  cache_hit_per_m: number;
+  currency: string;
+};
+export type TokenUsage = {
+  stage: string;
+  model: string;
+  prompt_tokens: number;
+  uncached_input_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  input_cost: number;
+  cache_hit_cost: number;
+  output_cost: number;
+  total_cost: number;
+};
+export type CostSummary = {
+  currency: string;
+  pricing: PricingConfig;
+  total_calls: number;
+  prompt_tokens: number;
+  uncached_input_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  input_cost: number;
+  cache_hit_cost: number;
+  output_cost: number;
+  total_cost: number;
+  calls: TokenUsage[];
+};
 export type ImageRecord = {
   id: string;
   name: string;
@@ -27,9 +61,35 @@ export type ImageRecord = {
   width: number;
   height: number;
   status: "pending" | "annotating" | "done";
+  description?: string;
+  cost?: CostSummary | null;
   elements: Element[];
   expressions: Expression[];
 };
+
+export function mergeCostSummaries(
+  prev: CostSummary | null | undefined,
+  next: CostSummary,
+): CostSummary {
+  if (!prev) return next;
+  const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
+  return {
+    currency: next.currency || prev.currency,
+    pricing: next.pricing || prev.pricing,
+    total_calls: prev.total_calls + next.total_calls,
+    prompt_tokens: prev.prompt_tokens + next.prompt_tokens,
+    uncached_input_tokens:
+      prev.uncached_input_tokens + next.uncached_input_tokens,
+    cached_tokens: prev.cached_tokens + next.cached_tokens,
+    completion_tokens: prev.completion_tokens + next.completion_tokens,
+    total_tokens: prev.total_tokens + next.total_tokens,
+    input_cost: round6(prev.input_cost + next.input_cost),
+    cache_hit_cost: round6(prev.cache_hit_cost + next.cache_hit_cost),
+    output_cost: round6(prev.output_cost + next.output_cost),
+    total_cost: round6(prev.total_cost + next.total_cost),
+    calls: [...(prev.calls ?? []), ...(next.calls ?? [])],
+  };
+}
 export type Project = { version: 1; name: string; images: ImageRecord[] };
 export type Tool =
   | "select"
@@ -212,7 +272,29 @@ export const COLORS = [
   "#a855f7",
 ];
 
-export const uid = () => crypto.randomUUID();
+export const uid = (): string => {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
+    return crypto.randomUUID();
+  }
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.getRandomValues === "function"
+  ) {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"));
+    return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10, 16).join("")}`;
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+};
 const polygon = (coords: number[][]): Shape => ({
   kind: "polygon",
   operation: "add",

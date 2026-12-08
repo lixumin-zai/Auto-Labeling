@@ -29,6 +29,7 @@ import {
   EyeOff,
   FileImage,
   FileJson,
+  FileText,
   FolderOpen,
   Hand,
   ImagePlus,
@@ -70,6 +71,7 @@ import {
   getQuerySpec,
   isNoTargetCategory,
   loadProject,
+  mergeCostSummaries,
   saveProject,
   uid,
   validateProject,
@@ -87,14 +89,15 @@ import type {
 } from "./model";
 import {
   defaultSettings,
+  downloadTextFile,
   exportProject,
   getSettings,
   predictMask,
   readImage,
   requestAPI,
-  runRefDetInference,
+  runAutoLabelHarness,
 } from "./services";
-import type { Settings } from "./services";
+import type { HarnessRunResult, Settings } from "./services";
 
 type ModalName =
   | "help"
@@ -169,6 +172,30 @@ const queryIcons: Record<QueryTypeKey, typeof Tag> = {
   no_target: Ban,
 };
 
+const toolDisplayLabels: Record<string, string> = {
+  sam2_box: "SAM2 框分割",
+  sam2_point: "SAM2 点分割",
+  vlm_polygon: "VLM 轮廓描边",
+  code_exec: "Python 几何代码",
+  bbox_direct: "紧致 BBox",
+  vlm_point: "VLM 点定位",
+  vlm_line: "VLM 线定位",
+  none: "无目标",
+};
+
+function formatCurrency(amount: number, currency = "CNY"): string {
+  const symbol = currency === "USD" ? "$" : "¥";
+  if (amount === 0) return `${symbol}0.0000`;
+  if (amount < 0.01) return `${symbol}${amount.toFixed(5)}`;
+  return `${symbol}${amount.toFixed(4)}`;
+}
+
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
 const statusLabels = {
   pending: "待标注",
   annotating: "标注中",
@@ -237,6 +264,15 @@ export default function App() {
     QUERY_TYPES.map((q) => q.key),
   );
   const [refdetPrompt, setRefdetPrompt] = useState("");
+  const [harnessSam2, setHarnessSam2] = useState(true);
+  const [harnessCodeExec, setHarnessCodeExec] = useState(true);
+  const [harnessVlmPolygon, setHarnessVlmPolygon] = useState(true);
+  const [harnessVlmVerify, setHarnessVlmVerify] = useState(false);
+  const [harnessResult, setHarnessResult] = useState<HarnessRunResult | null>(
+    null,
+  );
+  const [harnessDescDraft, setHarnessDescDraft] = useState("");
+  const [descOpen, setDescOpen] = useState(false);
   const [runningRefdet, setRunningRefdet] = useState(false);
 
   const canvasRef = useRef<CanvasHandle>(null);
@@ -700,40 +736,54 @@ export default function App() {
 
   async function executeRefDet() {
     setRunningRefdet(true);
+    setHarnessResult(null);
     try {
-      const result = await runRefDetInference(
-        settings,
-        image,
-        refdetTypes,
-        refdetPrompt,
-      );
-      if (!result.elements.length && !result.expressions.length) {
-        notify("RefDet 未返回有效结果，请调整提示词或重试。");
-        return;
-      }
-      updateImage((i) => ({
-        ...i,
-        status: "annotating",
-        elements: [...i.elements, ...result.elements],
-        expressions: [...i.expressions, ...result.expressions],
-      }));
-      if (result.elements[0]) setSelectedId(result.elements[0].id);
-      setRightTab("queries");
-      setActiveQueryFilter("all");
-      setModal(null);
+      const result = await runAutoLabelHarness(settings, image, {
+        queryTypes: refdetTypes,
+        extraInstruction: refdetPrompt,
+        enableSam2: harnessSam2,
+        enableCodeExec: harnessCodeExec,
+        enableVlmPolygon: harnessVlmPolygon,
+        enableVlmVerify: harnessVlmVerify,
+      });
+      setHarnessResult(result);
+      setHarnessDescDraft(result.description_text || "");
       notify(
-        `RefDet 已生成 ${result.elements.length} 个图元与 ${result.expressions.length} 条 Query（支持 ⌘Z 撤销）。`,
+        `流水线完成：通过 ${result.verification.valid_queries}/${result.verification.total_queries} 条，费用 ${formatCurrency(result.cost.total_cost, result.cost.currency)}。`,
       );
     } catch (error) {
       notify(
         error instanceof Error
           ? error.message
-          : "RefDet 调用失败，请在服务设置中检查配置。",
+          : "自动标注流水线执行失败，请在服务设置中检查配置。",
         true,
       );
     } finally {
       setRunningRefdet(false);
     }
+  }
+
+  function applyHarnessResult() {
+    if (!harnessResult) return;
+    const descToSave = harnessDescDraft.trim() || harnessResult.description_text;
+    updateImage((i) => ({
+      ...i,
+      status: "annotating",
+      description: descToSave || i.description || "",
+      cost: mergeCostSummaries(i.cost, harnessResult.cost),
+      elements: [...i.elements, ...harnessResult.elements],
+      expressions: [...i.expressions, ...harnessResult.expressions],
+    }));
+    if (harnessResult.elements[0]) setSelectedId(harnessResult.elements[0].id);
+    setRightTab("queries");
+    setActiveQueryFilter("all");
+    const elCount = harnessResult.elements.length;
+    const exCount = harnessResult.expressions.length;
+    setHarnessResult(null);
+    setModal(null);
+    notify(
+      `已写入 ${elCount} 个图元、${exCount} 条 Query 及图片描述（本次费用 ${formatCurrency(harnessResult.cost.total_cost, harnessResult.cost.currency)}）。`,
+    );
   }
 
   useEffect(() => {
@@ -859,6 +909,16 @@ export default function App() {
     (n, i) => n + i.expressions.length,
     0,
   );
+  const totalProjectCost = project.images.reduce(
+    (sum, i) => sum + (i.cost?.total_cost ?? 0),
+    0,
+  );
+  const totalProjectTokens = project.images.reduce(
+    (sum, i) => sum + (i.cost?.total_tokens ?? 0),
+    0,
+  );
+  const projectCurrency =
+    project.images.find((i) => i.cost?.currency)?.cost?.currency ?? "CNY";
 
   const visibleQuerySpecs =
     activeQueryFilter === "all"
@@ -1286,11 +1346,14 @@ export default function App() {
               <button
                 type="button"
                 className="refdet-button"
-                onClick={() => setModal("refdet")}
-                title="调用 RefDet 自动生成多形式 Query 与图元"
+                onClick={() => {
+                  setHarnessResult(null);
+                  setModal("refdet");
+                }}
+                title="运行 6 阶段自动标注 Harness（描述 → Query → BBox → SAM2 → 校验）"
               >
                 <Wand2 size={14} />
-                <span>RefDet 预标注</span>
+                <span>自动标注</span>
               </button>
             </div>
           </div>
@@ -1524,6 +1587,33 @@ export default function App() {
                 {image.elements.filter((e) => e.visible).length} /{" "}
                 {image.elements.length} 图元可见
               </span>
+              {(image.cost || totalProjectCost > 0) && (
+                <>
+                  <span className="status-divider" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="cost-pill-trigger"
+                    onClick={() => setModal("overview")}
+                    title={`当前图像：${formatCurrency(image.cost?.total_cost ?? 0, projectCurrency)} · 项目累计：${formatCurrency(totalProjectCost, projectCurrency)}（点击查看明细）`}
+                  >
+                    <span>
+                      费用{" "}
+                      <b>
+                        {formatCurrency(
+                          image.cost?.total_cost ?? totalProjectCost,
+                          projectCurrency,
+                        )}
+                      </b>
+                    </span>
+                    <em>
+                      {formatTokens(
+                        image.cost?.total_tokens ?? totalProjectTokens,
+                      )}{" "}
+                      tok
+                    </em>
+                  </button>
+                </>
+              )}
             </div>
             <div className="zoom-controls">
               <IconButton
@@ -1601,6 +1691,85 @@ export default function App() {
           <div className="annotation-scroll">
             {rightTab === "queries" ? (
               <div className="query-board">
+                <section className="image-desc-card">
+                  <div className="image-desc-head">
+                    <button
+                      type="button"
+                      className="image-desc-toggle"
+                      onClick={() => setDescOpen((v) => !v)}
+                    >
+                      <FileText size={13} />
+                      <strong>图片描述文本</strong>
+                      <span className="desc-status-tag">
+                        {image.description?.trim() ? "已保存" : "待填写"}
+                      </span>
+                      <ChevronDown
+                        size={13}
+                        className={descOpen ? "rotated" : ""}
+                      />
+                    </button>
+                    {image.description?.trim() && (
+                      <div className="image-desc-actions">
+                        <button
+                          type="button"
+                          title="导出为 .txt 文本文件"
+                          onClick={() => {
+                            const stem = image.name.replace(/\.[^.]+$/, "");
+                            downloadTextFile(
+                              `${stem}.description.txt`,
+                              (image.description ?? "").trim() + "\n",
+                            );
+                            notify("已导出图片描述文本。");
+                          }}
+                        >
+                          <Download size={12} />
+                          .txt
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {descOpen ? (
+                    <div className="image-desc-body">
+                      <textarea
+                        aria-label="图片描述文本"
+                        rows={5}
+                        placeholder="输入或由「自动标注」生成当前图片的完整描述文本（自动保存并随数据集导出）…"
+                        value={image.description ?? ""}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          updateImage((im) => ({ ...im, description: val }));
+                        }}
+                      />
+                      <div className="image-desc-foot">
+                        <span>{(image.description ?? "").length} 字</span>
+                        {image.description?.trim() && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => {
+                              void navigator.clipboard
+                                ?.writeText(image.description ?? "")
+                                .then(() => notify("已复制图片描述文本。"));
+                            }}
+                          >
+                            <Copy size={12} />
+                            复制
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    image.description?.trim() && (
+                      <p
+                        className="image-desc-preview"
+                        onClick={() => setDescOpen(true)}
+                      >
+                        {image.description}
+                      </p>
+                    )
+                  )}
+                </section>
+
                 <div className="query-matrix">
                   <div className="query-matrix-header">
                     <span>按 Query 形式筛选</span>
@@ -2072,7 +2241,7 @@ export default function App() {
                       : "添加指代 Query",
                     overview: "项目数据概览",
                     project: "项目设置",
-                    refdet: "RefDet 多形式自动预标注",
+                    refdet: "自动标注流水线（Auto-Label Harness）",
                   }[modal]
                 }
               </h2>
@@ -2290,83 +2459,331 @@ export default function App() {
 
             {modal === "refdet" && (
               <>
-                <p className="modal-description">
-                  调用后端 <code>RefDetAgent</code>，按选定的 Query 形式自动识别图元（点 / 线 / 区域）并生成对应指代与拒识样本。
-                </p>
-                <label className="form-label">
-                  要生成的 Query 形式
-                  <span className="field-note">
-                    已选 {refdetTypes.length} / {QUERY_TYPES.length}
-                  </span>
-                </label>
-                <div className="link-options">
-                  {QUERY_TYPES.map((spec) => {
-                    const checked = refdetTypes.includes(spec.key);
-                    const Icon = queryIcons[spec.key];
+                <div className="harness-pipeline-bar" aria-label="6阶段流水线">
+                  {[
+                    "1 图片输入",
+                    "2 图片描述",
+                    "3 生成 Query",
+                    "4 定位与路由",
+                    "5 多工具执行",
+                    "6 自动校验",
+                  ].map((label, idx) => {
+                    const st = harnessResult?.stages[idx];
                     return (
-                      <label
-                        key={spec.key}
-                        className={checked ? "selected" : ""}
+                      <span
+                        key={label}
+                        className={`pipeline-step ${st ? `status-${st.status}` : ""}`}
                       >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) =>
-                            setRefdetTypes((prev) =>
-                              e.target.checked
-                                ? [...prev, spec.key]
-                                : prev.filter((k) => k !== spec.key),
-                            )
-                          }
-                        />
-                        <Icon size={12} />
-                        <span>{spec.label}</span>
-                      </label>
+                        {label}
+                      </span>
                     );
                   })}
                 </div>
-                <label className="form-label" htmlFor="refdet-instruction">
-                  补充指令 <span className="field-note">可选</span>
-                </label>
-                <textarea
-                  id="refdet-instruction"
-                  rows={2}
-                  value={refdetPrompt}
-                  onChange={(e) => setRefdetPrompt(e.target.value)}
-                  placeholder="例如：优先关注物理实验装置部件、几何交点与符号标号"
-                />
-                <div className="relation-explainer">
-                  <Wand2 size={15} />
-                  <span>
-                    生成结果将追加到当前图像中，并自动按 9 类 Query 分组展示，随时可用 ⌘Z 一键撤销。
-                  </span>
-                </div>
+
+                {!harnessResult ? (
+                  <>
+                    <label className="form-label">
+                      启用的 Query 形式
+                      <span className="field-note">
+                        已选 {refdetTypes.length} / {QUERY_TYPES.length}
+                      </span>
+                    </label>
+                    <div className="link-options">
+                      {QUERY_TYPES.map((spec) => {
+                        const checked = refdetTypes.includes(spec.key);
+                        const Icon = queryIcons[spec.key];
+                        return (
+                          <label
+                            key={spec.key}
+                            className={checked ? "selected" : ""}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setRefdetTypes((prev) =>
+                                  e.target.checked
+                                    ? [...prev, spec.key]
+                                    : prev.filter((k) => k !== spec.key),
+                                )
+                              }
+                            />
+                            <Icon size={12} />
+                            <span>{spec.label}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    <div className="harness-toggles">
+                      <p className="harness-router-note">
+                        模型将根据每个目标的几何与语义特征，自主选择最合适的工具（SAM 只作为可选工具之一，不再全量强行调用）。
+                      </p>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={harnessSam2}
+                          onChange={(e) => setHarnessSam2(e.target.checked)}
+                        />
+                        <span>
+                          允许调用 SAM2 分割工具
+                          <small>
+                            适合复杂自然物体；未配置或单目标失败时自动降级到 VLM 轮廓描边 / BBox。
+                          </small>
+                        </span>
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={harnessCodeExec}
+                          onChange={(e) => setHarnessCodeExec(e.target.checked)}
+                        />
+                        <span>
+                          允许 Python 几何代码沙箱（code_exec）
+                          <small>
+                            适合圆形/椭圆、圆角矩形、弧线、几何交点等精确数学图形合成。
+                          </small>
+                        </span>
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={harnessVlmPolygon}
+                          onChange={(e) =>
+                            setHarnessVlmPolygon(e.target.checked)
+                          }
+                        />
+                        <span>
+                          允许模型直接多边形描边（vlm_polygon）
+                          <small>
+                            由豆包等视觉模型直接输出紧贴语义边缘的多顶点轮廓。
+                          </small>
+                        </span>
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={harnessVlmVerify}
+                          onChange={(e) =>
+                            setHarnessVlmVerify(e.target.checked)
+                          }
+                        />
+                        <span>
+                          启用 VLM 语义二次复核
+                          <small>
+                            在规则校验基础上再由多模态模型复核部件边界与拒识样本（增加 1 次模型调用）。
+                          </small>
+                        </span>
+                      </label>
+                    </div>
+
+                    <label className="form-label" htmlFor="refdet-instruction">
+                      补充指令 <span className="field-note">可选</span>
+                    </label>
+                    <textarea
+                      id="refdet-instruction"
+                      rows={2}
+                      value={refdetPrompt}
+                      onChange={(e) => setRefdetPrompt(e.target.value)}
+                      placeholder="例如：重点关注实验器材局部部件、几何交点、文本标号与拒识样本"
+                    />
+                  </>
+                ) : (
+                  <div className="harness-report">
+                    <div className="cost-summary-card">
+                      <div className="cost-summary-top">
+                        <div>
+                          <span className="cost-label">本次模型调用成本</span>
+                          <strong className="cost-total-value">
+                            {formatCurrency(
+                              harnessResult.cost.total_cost,
+                              harnessResult.cost.currency,
+                            )}
+                          </strong>
+                        </div>
+                        <span className="cost-rate-badge">
+                          输入 ¥{harnessResult.cost.pricing.input_per_m} · 命中
+                          ¥{harnessResult.cost.pricing.cache_hit_per_m} · 输出 ¥
+                          {harnessResult.cost.pricing.output_per_m} / 百万tok
+                        </span>
+                      </div>
+                      <div className="cost-breakdown-grid">
+                        <div>
+                          <span>未命中输入</span>
+                          <b>
+                            {formatTokens(
+                              harnessResult.cost.uncached_input_tokens,
+                            )}
+                          </b>
+                          <small>
+                            {formatCurrency(
+                              harnessResult.cost.input_cost,
+                              harnessResult.cost.currency,
+                            )}
+                          </small>
+                        </div>
+                        <div>
+                          <span>缓存命中</span>
+                          <b>{formatTokens(harnessResult.cost.cached_tokens)}</b>
+                          <small>
+                            {formatCurrency(
+                              harnessResult.cost.cache_hit_cost,
+                              harnessResult.cost.currency,
+                            )}
+                          </small>
+                        </div>
+                        <div>
+                          <span>输出 Token</span>
+                          <b>
+                            {formatTokens(harnessResult.cost.completion_tokens)}
+                          </b>
+                          <small>
+                            {formatCurrency(
+                              harnessResult.cost.output_cost,
+                              harnessResult.cost.currency,
+                            )}
+                          </small>
+                        </div>
+                        <div>
+                          <span>调用次数</span>
+                          <b>{harnessResult.cost.total_calls} 次</b>
+                          <small>
+                            共 {formatTokens(harnessResult.cost.total_tokens)}{" "}
+                            tok
+                          </small>
+                        </div>
+                      </div>
+                    </div>
+
+                    {Object.keys(harnessResult.tool_stats).length > 0 && (
+                      <div className="tool-routing-bar">
+                        <span>模型选择的分割工具：</span>
+                        {Object.entries(harnessResult.tool_stats).map(
+                          ([toolKey, cnt]) => (
+                            <span
+                              key={toolKey}
+                              className={`tool-stat-pill tool-key-${toolKey}`}
+                            >
+                              {toolDisplayLabels[toolKey] ?? toolKey}{" "}
+                              <b>{cnt}</b>
+                            </span>
+                          ),
+                        )}
+                      </div>
+                    )}
+
+                    <div className="harness-caption-box">
+                      <div className="harness-caption-head">
+                        <strong>图片描述文本（将一并保存）</strong>
+                        <div className="harness-caption-right">
+                          <span className="status-pill status-done">
+                            {harnessResult.description.domain}
+                          </span>
+                          <button
+                            type="button"
+                            className="mini-add-btn"
+                            onClick={() => {
+                              const stem = image.name.replace(/\.[^.]+$/, "");
+                              downloadTextFile(
+                                `${stem}.description.txt`,
+                                harnessDescDraft.trim() + "\n",
+                              );
+                              notify("已导出图片描述 .txt 文件。");
+                            }}
+                          >
+                            <Download size={11} />
+                            导出 .txt
+                          </button>
+                        </div>
+                      </div>
+                      <textarea
+                        className="harness-desc-editor"
+                        rows={4}
+                        value={harnessDescDraft}
+                        onChange={(e) => setHarnessDescDraft(e.target.value)}
+                      />
+                    </div>
+
+                    <div className="harness-stage-list">
+                      {harnessResult.stages.map((st) => (
+                        <div key={st.stage} className="harness-stage-row">
+                          <span className={`stage-dot status-${st.status}`} />
+                          <strong>{st.label}</strong>
+                          <span className="stage-summary">{st.summary}</span>
+                          <span className="stage-time">
+                            {(st.duration_ms / 1000).toFixed(1)}s
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    {harnessResult.verification.issues.length > 0 && (
+                      <div className="harness-issues">
+                        <strong>
+                          校验诊断（{harnessResult.verification.issues.length}）
+                        </strong>
+                        {harnessResult.verification.issues.map((iss, idx) => (
+                          <div
+                            key={`${iss.query_id}-${idx}`}
+                            className={`issue-item severity-${iss.severity}`}
+                          >
+                            <span>[{iss.code}]</span> {iss.query} —{" "}
+                            {iss.message}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="modal-footer">
                   <button
                     type="button"
                     className="button button-plain"
                     onClick={() => {
-                      setModal(null);
-                      showSettings();
+                      if (harnessResult) {
+                        setHarnessResult(null);
+                      } else {
+                        setModal(null);
+                        showSettings();
+                      }
                     }}
                   >
-                    <Settings2 size={14} />
-                    配置 RefDet 服务
+                    {harnessResult ? (
+                      "重新配置"
+                    ) : (
+                      <>
+                        <Settings2 size={14} />
+                        配置模型 / SAM2
+                      </>
+                    )}
                   </button>
                   <span className="spacer" />
-                  <button
-                    type="button"
-                    className="button button-primary"
-                    disabled={runningRefdet || !refdetTypes.length}
-                    onClick={() => void executeRefDet()}
-                  >
-                    {runningRefdet ? (
-                      <LoaderCircle className="spin" size={14} />
-                    ) : (
-                      <Wand2 size={14} />
-                    )}
-                    {runningRefdet ? "正在识别…" : "开始预标注"}
-                  </button>
+                  {harnessResult ? (
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      onClick={applyHarnessResult}
+                    >
+                      <Check size={14} />
+                      应用标注（{harnessResult.elements.length} 图元 /{" "}
+                      {harnessResult.expressions.length} Query）
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      disabled={runningRefdet || !refdetTypes.length}
+                      onClick={() => void executeRefDet()}
+                    >
+                      {runningRefdet ? (
+                        <LoaderCircle className="spin" size={14} />
+                      ) : (
+                        <Wand2 size={14} />
+                      )}
+                      {runningRefdet ? "流水线执行中…" : "运行 6 阶段自动标注"}
+                    </button>
+                  )}
                 </div>
               </>
             )}
@@ -2555,7 +2972,7 @@ export default function App() {
                 <div className="settings-two-col">
                   <div>
                     <label className="form-label" htmlFor="refdet-model">
-                      模型名称
+                      模型名称 <span className="field-note">可选</span>
                     </label>
                     <input
                       id="refdet-model"
@@ -2567,7 +2984,7 @@ export default function App() {
                           refdetModel: e.target.value,
                         }))
                       }
-                      placeholder="gpt-4o"
+                      placeholder="留空使用后端 REFDET_MODEL"
                     />
                   </div>
                   <div>
@@ -2683,7 +3100,7 @@ export default function App() {
                         samUrl: settingsDraft.samUrl.trim(),
                         refdetUrl: settingsDraft.refdetUrl.trim(),
                         refdetApiKey: settingsDraft.refdetApiKey.trim(),
-                        refdetModel: settingsDraft.refdetModel.trim() || "gpt-4o",
+                        refdetModel: settingsDraft.refdetModel.trim(),
                       };
                       setSettings(value);
                       localStorage.setItem(
@@ -2759,15 +3176,8 @@ export default function App() {
                     [totalElements, "标注图元"],
                     [totalExpressions, "指代 Query"],
                     [
-                      project.images.reduce(
-                        (n, i) =>
-                          n +
-                          i.expressions.filter((e) =>
-                            isNoTargetCategory(e.category),
-                          ).length,
-                        0,
-                      ),
-                      "拒识样本",
+                      formatCurrency(totalProjectCost, projectCurrency),
+                      `累计成本 (${formatTokens(totalProjectTokens)} tok)`,
                     ],
                   ].map(([value, label]) => (
                     <div key={label}>
@@ -2805,6 +3215,10 @@ export default function App() {
                         <small>
                           {item.elements.length} 个图元 ·{" "}
                           {item.expressions.length} 条 Query
+                          {item.cost
+                            ? ` · ${formatCurrency(item.cost.total_cost, item.cost.currency)}`
+                            : ""}
+                          {item.description?.trim() ? " · 已存图述" : ""}
                         </small>
                       </span>
                       <span className={`status-pill status-${item.status}`}>

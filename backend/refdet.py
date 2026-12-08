@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import os
 import re
 import uuid
 from pathlib import Path
@@ -25,6 +26,23 @@ from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, Field, model_validator
+
+
+def load_dotenv_files() -> None:
+    """Load key=value entries from backend/.env and project root .env without overwriting existing env vars."""
+    here = Path(__file__).resolve().parent
+    for env_path in (here / ".env", here.parent / ".env"):
+        if not env_path.is_file():
+            continue
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            if key:
+                os.environ.setdefault(key, value)
 
 QueryTypeKey = Literal[
     "point",
@@ -178,6 +196,15 @@ def normalize_query_type(raw: str) -> QueryTypeSpec | None:
     return QUERY_SPEC_BY_KEY[key] if key else None
 
 
+def _parse_xy_pair(val: Any) -> tuple[int, int] | None:
+    """Parse either {'x': x, 'y': y} or legacy [y, x] into normalized (y, x)."""
+    if isinstance(val, dict) and "x" in val and "y" in val:
+        return (int(round(float(val["y"]))), int(round(float(val["x"]))))
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        return (int(round(float(val[0]))), int(round(float(val[1]))))
+    return None
+
+
 class RefDetTarget(BaseModel):
     """Normalized [0, 1000] target geometry for a RefDet query item."""
 
@@ -193,6 +220,38 @@ class RefDetTarget(BaseModel):
     polygon: list[tuple[int, int]] | None = Field(
         default=None, description="Optional polygon [[y, x], ...] in 0..1000"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_named_coords(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "point" in out and out["point"] is not None:
+            parsed = _parse_xy_pair(out["point"])
+            if parsed is not None:
+                out["point"] = parsed
+        if "points" in out and isinstance(out["points"], list):
+            out["points"] = [p for raw in out["points"] if (p := _parse_xy_pair(raw)) is not None]
+        if "polygon" in out and isinstance(out["polygon"], list):
+            out["polygon"] = [p for raw in out["polygon"] if (p := _parse_xy_pair(raw)) is not None]
+        if "bbox" in out and isinstance(out["bbox"], dict):
+            b = out["bbox"]
+            if all(k in b for k in ("xmin", "ymin", "xmax", "ymax")):
+                out["bbox"] = (
+                    int(round(float(b["ymin"]))),
+                    int(round(float(b["xmin"]))),
+                    int(round(float(b["ymax"]))),
+                    int(round(float(b["xmax"]))),
+                )
+            elif all(k in b for k in ("x1", "y1", "x2", "y2")):
+                out["bbox"] = (
+                    int(round(float(b["y1"]))),
+                    int(round(float(b["x1"]))),
+                    int(round(float(b["y2"]))),
+                    int(round(float(b["x2"]))),
+                )
+        return out
 
     @model_validator(mode="after")
     def clamp_coordinates(self) -> RefDetTarget:
@@ -244,9 +303,143 @@ class RefDetQueryItem(BaseModel):
         return self
 
 
+class PricingConfig(BaseModel):
+    input_per_m: float = Field(default=4.8, ge=0.0)
+    output_per_m: float = Field(default=24.0, ge=0.0)
+    cache_hit_per_m: float = Field(default=1.2, ge=0.0)
+    currency: str = Field(default="CNY")
+
+
+def load_pricing_from_env() -> PricingConfig:
+    load_dotenv_files()
+
+    def _f(name: str, default: float) -> float:
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            return default
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return default
+
+    return PricingConfig(
+        input_per_m=_f("REFDET_PRICE_INPUT_PER_M", 4.8),
+        output_per_m=_f("REFDET_PRICE_OUTPUT_PER_M", 24.0),
+        cache_hit_per_m=_f("REFDET_PRICE_CACHE_HIT_PER_M", 1.2),
+        currency=os.getenv("REFDET_CURRENCY", "CNY").strip() or "CNY",
+    )
+
+
+class TokenUsage(BaseModel):
+    stage: str = ""
+    model: str = ""
+    prompt_tokens: int = 0
+    uncached_input_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    input_cost: float = 0.0
+    cache_hit_cost: float = 0.0
+    output_cost: float = 0.0
+    total_cost: float = 0.0
+
+
+class CostSummary(BaseModel):
+    currency: str = "CNY"
+    pricing: PricingConfig = Field(default_factory=load_pricing_from_env)
+    total_calls: int = 0
+    prompt_tokens: int = 0
+    uncached_input_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    input_cost: float = 0.0
+    cache_hit_cost: float = 0.0
+    output_cost: float = 0.0
+    total_cost: float = 0.0
+    calls: list[TokenUsage] = Field(default_factory=list)
+
+
+def compute_token_usage(
+    raw_usage: dict[str, Any] | None,
+    pricing: PricingConfig,
+    *,
+    stage: str = "",
+    model: str = "",
+) -> TokenUsage:
+    if not isinstance(raw_usage, dict):
+        return TokenUsage(stage=stage, model=model)
+    prompt_tokens = max(0, int(raw_usage.get("prompt_tokens") or raw_usage.get("input_tokens") or 0))
+    completion_tokens = max(0, int(raw_usage.get("completion_tokens") or raw_usage.get("output_tokens") or 0))
+
+    cached_tokens = 0
+    details = raw_usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and details.get("cached_tokens") is not None:
+        cached_tokens = int(details.get("cached_tokens") or 0)
+    elif raw_usage.get("cache_read_input_tokens") is not None:
+        cached_tokens = int(raw_usage.get("cache_read_input_tokens") or 0)
+    elif raw_usage.get("cached_tokens") is not None:
+        cached_tokens = int(raw_usage.get("cached_tokens") or 0)
+
+    cached_tokens = max(0, min(cached_tokens, prompt_tokens))
+    uncached_input = max(0, prompt_tokens - cached_tokens)
+    total_tokens = int(raw_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+
+    input_cost = round((uncached_input / 1_000_000.0) * pricing.input_per_m, 6)
+    cache_hit_cost = round((cached_tokens / 1_000_000.0) * pricing.cache_hit_per_m, 6)
+    output_cost = round((completion_tokens / 1_000_000.0) * pricing.output_per_m, 6)
+    total_cost = round(input_cost + cache_hit_cost + output_cost, 6)
+
+    return TokenUsage(
+        stage=stage,
+        model=model,
+        prompt_tokens=prompt_tokens,
+        uncached_input_tokens=uncached_input,
+        cached_tokens=cached_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        input_cost=input_cost,
+        cache_hit_cost=cache_hit_cost,
+        output_cost=output_cost,
+        total_cost=total_cost,
+    )
+
+
+def aggregate_cost_summary(
+    calls: list[TokenUsage],
+    pricing: PricingConfig | None = None,
+) -> CostSummary:
+    cfg = pricing or load_pricing_from_env()
+    prompt_tokens = sum(c.prompt_tokens for c in calls)
+    uncached_input = sum(c.uncached_input_tokens for c in calls)
+    cached_tokens = sum(c.cached_tokens for c in calls)
+    completion_tokens = sum(c.completion_tokens for c in calls)
+    total_tokens = sum(c.total_tokens for c in calls)
+    input_cost = round(sum(c.input_cost for c in calls), 6)
+    cache_hit_cost = round(sum(c.cache_hit_cost for c in calls), 6)
+    output_cost = round(sum(c.output_cost for c in calls), 6)
+    total_cost = round(input_cost + cache_hit_cost + output_cost, 6)
+    return CostSummary(
+        currency=cfg.currency,
+        pricing=cfg,
+        total_calls=len(calls),
+        prompt_tokens=prompt_tokens,
+        uncached_input_tokens=uncached_input,
+        cached_tokens=cached_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        input_cost=input_cost,
+        cache_hit_cost=cache_hit_cost,
+        output_cost=output_cost,
+        total_cost=total_cost,
+        calls=calls,
+    )
+
+
 class RefDetResult(BaseModel):
     items: list[RefDetQueryItem] = Field(default_factory=list)
     raw_text: str = ""
+    cost: CostSummary | None = None
 
     def to_studio_annotations(
         self,
@@ -514,12 +707,26 @@ class RefDetAgent:
         base_url: str,
         api_key: str,
         model: str = "gpt-4o",
-        timeout: float = 90.0,
+        timeout: float | None = None,
+        reasoning_effort: str | None = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
-        self.timeout = timeout
+        self.timeout = (
+            timeout
+            if timeout is not None
+            else float(os.getenv("REFDET_TIMEOUT", "180"))
+        )
+        env_effort = os.getenv("REFDET_REASONING_EFFORT", "").strip()
+        if reasoning_effort is not None:
+            self.reasoning_effort = reasoning_effort.strip() or None
+        elif env_effort:
+            self.reasoning_effort = env_effort
+        elif any(tok in model.lower() for tok in ("seed-2", "seed-1-6", "thinking")):
+            self.reasoning_effort = "minimal"
+        else:
+            self.reasoning_effort = None
         self.system_prompt = build_system_prompt()
 
     def _endpoint(self) -> str:
@@ -554,7 +761,7 @@ class RefDetAgent:
         if extra_instruction.strip():
             user_text = f"{user_text}\n补充要求：{extra_instruction.strip()}"
 
-        return {
+        payload: dict[str, Any] = {
             "model": self.model,
             "temperature": temperature,
             "messages": [
@@ -568,6 +775,9 @@ class RefDetAgent:
                 },
             ],
         }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
+        return payload
 
     def _extract_message_content(self, body: dict[str, Any]) -> str:
         choices = body.get("choices")
@@ -583,6 +793,110 @@ class RefDetAgent:
             )
         return str(content)
 
+    def _raise_for_status(self, response: httpx.Response) -> None:
+        if response.is_success:
+            return
+        detail = ""
+        try:
+            body = response.json()
+            if isinstance(body, dict):
+                err = body.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    detail = str(err["message"])
+                elif body.get("detail"):
+                    detail = str(body["detail"])
+        except Exception:
+            detail = response.text[:300].strip()
+        msg = f"HTTP {response.status_code}" + (f": {detail}" if detail else "")
+        raise httpx.HTTPStatusError(msg, request=response.request, response=response)
+
+    async def achat_json_with_usage(
+        self,
+        system_prompt: str,
+        user_text: str,
+        image: str | Path | None = None,
+        *,
+        temperature: float = 0.2,
+        stage: str = "",
+        pricing: PricingConfig | None = None,
+        max_retries: int = 2,
+    ) -> tuple[dict[str, Any], str, list[TokenUsage]]:
+        """Send a chat completion request, parse JSON (with retry on format error), and return token usage."""
+        resolved_pricing = pricing or load_pricing_from_env()
+        user_content: Any
+        if image is not None:
+            image_url = _to_image_url(image)
+            user_content = [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ]
+        else:
+            user_content = user_text
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+        usages: list[TokenUsage] = []
+        last_error: Exception | None = None
+
+        for attempt in range(max_retries):
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "temperature": temperature,
+                "messages": messages,
+            }
+            if self.reasoning_effort:
+                payload["reasoning_effort"] = self.reasoning_effort
+
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    self._endpoint(), json=payload, headers=self._headers()
+                )
+                self._raise_for_status(response)
+                body = response.json()
+
+            raw_text = self._extract_message_content(body)
+            usages.append(
+                compute_token_usage(
+                    body.get("usage"),
+                    resolved_pricing,
+                    stage=stage or f"call_{attempt + 1}",
+                    model=str(body.get("model") or self.model),
+                )
+            )
+            try:
+                return _extract_json_payload(raw_text), raw_text, usages
+            except ValueError as exc:
+                last_error = exc
+                if attempt + 1 >= max_retries:
+                    break
+                messages.append({"role": "assistant", "content": raw_text})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "你刚才的输出不是合法 JSON。请严格只输出一个合法 JSON 对象，不要包含任何多余说明文字。",
+                    }
+                )
+
+        raise ValueError(f"Model JSON parsing failed after {max_retries} attempts: {last_error}")
+
+    async def achat_json(
+        self,
+        system_prompt: str,
+        user_text: str,
+        image: str | Path | None = None,
+        temperature: float = 0.2,
+    ) -> tuple[dict[str, Any], str]:
+        """Send a multimodal or text chat completion request and parse its JSON body."""
+        data, raw_text, _ = await self.achat_json_with_usage(
+            system_prompt,
+            user_text,
+            image=image,
+            temperature=temperature,
+        )
+        return data, raw_text
+
     def detect(
         self,
         image: str | Path,
@@ -593,7 +907,7 @@ class RefDetAgent:
         payload = self._build_payload(image, query_types, extra_instruction, temperature)
         with httpx.Client(timeout=self.timeout) as client:
             response = client.post(self._endpoint(), json=payload, headers=self._headers())
-            response.raise_for_status()
+            self._raise_for_status(response)
             raw_text = self._extract_message_content(response.json())
         return parse_refdet_response(raw_text)
 
@@ -604,12 +918,22 @@ class RefDetAgent:
         extra_instruction: str = "",
         temperature: float = 0.2,
     ) -> RefDetResult:
+        pricing = load_pricing_from_env()
         payload = self._build_payload(image, query_types, extra_instruction, temperature)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(self._endpoint(), json=payload, headers=self._headers())
-            response.raise_for_status()
-            raw_text = self._extract_message_content(response.json())
-        return parse_refdet_response(raw_text)
+            self._raise_for_status(response)
+            body = response.json()
+            raw_text = self._extract_message_content(body)
+        result = parse_refdet_response(raw_text)
+        usage = compute_token_usage(
+            body.get("usage"),
+            pricing,
+            stage="refdet",
+            model=str(body.get("model") or self.model),
+        )
+        result.cost = aggregate_cost_summary([usage], pricing)
+        return result
 
     def __call__(
         self,
@@ -622,9 +946,9 @@ class RefDetAgent:
 
 
 if __name__ == "__main__":
-    import os
     import sys
 
+    load_dotenv_files()
     agent = RefDetAgent(
         base_url=os.getenv("REFDET_BASE_URL", "https://api.openai.com/v1"),
         api_key=os.getenv("REFDET_API_KEY", ""),

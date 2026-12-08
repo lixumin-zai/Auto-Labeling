@@ -6,6 +6,7 @@
     "dev": "npm --prefix frontend run dev",
     "build": "npm --prefix frontend run build",
     "preview": "npm --prefix frontend run preview",
-    "test:api": "backend/.venv/bin/python -m unittest discover -s backend -v"
+    "test:api": "backend/.venv/bin/python -m unittest discover -s backend -v",
+    "harness": "backend/.venv/bin/python backend/harness.py"
   }
 }

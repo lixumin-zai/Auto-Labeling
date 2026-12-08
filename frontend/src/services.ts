@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { makeExportMask, uid } from "./model";
 import type {
+  CostSummary,
   Element,
   Expression,
   ImageRecord,
@@ -24,16 +25,21 @@ export const defaultSettings: Settings = {
   samUrl: "",
   refdetUrl: "",
   refdetApiKey: "",
-  refdetModel: "gpt-4o",
+  refdetModel: "",
   syncEnabled: false,
 };
 
 export function getSettings(): Settings {
   try {
-    return {
+    const merged: Settings = {
       ...defaultSettings,
       ...JSON.parse(localStorage.getItem("grounding-settings") ?? "{}"),
     };
+    // Clear legacy default "gpt-4o" when no custom refdetUrl is set so backend .env REFDET_MODEL takes effect.
+    if (!merged.refdetUrl && merged.refdetModel === "gpt-4o") {
+      merged.refdetModel = "";
+    }
+    return merged;
   } catch {
     return defaultSettings;
   }
@@ -43,11 +49,12 @@ export async function requestAPI(
   settings: Settings,
   path: string,
   init?: RequestInit,
+  timeoutMs = 90000,
 ) {
   const response = await fetch(`${settings.apiUrl.replace(/\/$/, "")}${path}`, {
     ...init,
     headers: { "Content-Type": "application/json", ...init?.headers },
-    signal: AbortSignal.timeout(90000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
     let message = `服务请求失败 (${response.status})`;
@@ -102,6 +109,101 @@ export async function predictMask(
       y: Math.max(0, Math.min(image.height, y)),
     })),
   }));
+}
+
+export type HarnessStageTrace = {
+  stage: string;
+  label: string;
+  status: "completed" | "skipped" | "degraded" | "failed";
+  duration_ms: number;
+  summary: string;
+};
+
+export type HarnessVerification = {
+  passed: boolean;
+  total_queries: number;
+  valid_queries: number;
+  dropped_queries: number;
+  warning_count: number;
+  error_count: number;
+  vlm_verified: boolean;
+  issues: {
+    query_id: string;
+    query: string;
+    severity: "error" | "warning";
+    code: string;
+    message: string;
+  }[];
+};
+
+export type HarnessRunResult = {
+  description: {
+    summary: string;
+    domain: string;
+    key_objects: string[];
+    text_labels: string[];
+    spatial_relations: string[];
+  };
+  description_text: string;
+  stages: HarnessStageTrace[];
+  verification: HarnessVerification;
+  cost: CostSummary;
+  tool_stats: Record<string, number>;
+  elements: Element[];
+  expressions: Expression[];
+};
+
+export async function runAutoLabelHarness(
+  settings: Settings,
+  image: ImageRecord,
+  options: {
+    queryTypes?: QueryTypeKey[];
+    extraInstruction?: string;
+    maxQueries?: number;
+    enableSam2?: boolean;
+    enableCodeExec?: boolean;
+    enableVlmPolygon?: boolean;
+    enableVlmVerify?: boolean;
+  },
+): Promise<HarnessRunResult> {
+  const dataUrl = await imageAsDataURL(image.src);
+  const body = await requestAPI(
+    settings,
+    "/harness/auto-label",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        image: dataUrl,
+        image_width: image.width,
+        image_height: image.height,
+        image_name: image.name,
+        query_types:
+          options.queryTypes && options.queryTypes.length
+            ? options.queryTypes
+            : undefined,
+        extra_instruction: options.extraInstruction ?? "",
+        max_queries: options.maxQueries ?? 14,
+        enable_sam2: options.enableSam2 ?? true,
+        enable_code_exec: options.enableCodeExec ?? true,
+        enable_vlm_polygon: options.enableVlmPolygon ?? true,
+        enable_vlm_verify: options.enableVlmVerify ?? false,
+        base_url: settings.refdetUrl || undefined,
+        api_key: settings.refdetApiKey || undefined,
+        model: settings.refdetModel || undefined,
+        sam2_url: settings.samUrl || undefined,
+        color_offset: image.elements.length,
+      }),
+    },
+    360000,
+  );
+  if (!Array.isArray(body.elements) || !Array.isArray(body.expressions)) {
+    throw new Error("自动标注 Harness 返回格式无效。");
+  }
+  return body as HarnessRunResult;
+}
+
+export function downloadTextFile(filename: string, content: string) {
+  download(new Blob([content], { type: "text/plain;charset=utf-8" }), filename);
 }
 
 export async function runRefDetInference(
@@ -202,6 +304,8 @@ export async function exportProject(
     width: image.width,
     height: image.height,
     status: image.status,
+    description: image.description ?? "",
+    cost: image.cost ?? undefined,
     elements: image.elements.map((e) => ({
       id: e.id,
       name: e.name,
@@ -211,6 +315,16 @@ export async function exportProject(
     })),
     expressions: image.expressions,
   }));
+  const descEntries: string[] = [];
+  for (const im of project.images) {
+    if (im.description && im.description.trim()) {
+      zip.file(`descriptions/${im.id}.txt`, im.description.trim() + "\n");
+      descEntries.push(`# ${im.name}\n${im.description.trim()}`);
+    }
+  }
+  if (descEntries.length) {
+    zip.file("descriptions.txt", descEntries.join("\n\n---\n\n") + "\n");
+  }
   zip.file(
     "annotations.json",
     JSON.stringify(

@@ -2913,6 +2913,450 @@
     margin-top: 2px;
   }
 
+  /* 6-Stage Auto-Labeling Harness Modal */
+  .modal-refdet {
+    width: 610px;
+  }
+
+  .harness-pipeline-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin: 4px 0 16px;
+  }
+
+  .pipeline-step {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--surface-stone);
+    border: 1px solid var(--border);
+    color: var(--ink-secondary);
+  }
+
+  .pipeline-step.status-completed {
+    background: var(--status-done-bg);
+    border-color: var(--status-done-bd);
+    color: var(--status-done-fg);
+  }
+
+  .pipeline-step.status-degraded {
+    background: var(--status-annotating-bg);
+    border-color: var(--status-annotating-bd);
+    color: var(--status-annotating-fg);
+  }
+
+  .pipeline-step.status-skipped {
+    background: var(--surface-stone);
+    color: var(--ink-muted);
+  }
+
+  .harness-toggles {
+    margin: 12px 0 4px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface-stone);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .harness-toggles .checkbox-row {
+    margin: 0;
+  }
+
+  .harness-report {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .harness-caption-box {
+    padding: 11px 12px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    border-radius: var(--radius-lg);
+  }
+
+  .harness-caption-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+  }
+
+  .harness-caption-head strong {
+    font-size: 12.5px;
+    color: var(--accent);
+  }
+
+  .harness-caption-box p {
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink-primary);
+  }
+
+  .harness-stage-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .harness-stage-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface-paper);
+    font-size: 12px;
+  }
+
+  .stage-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--ink-muted);
+  }
+
+  .stage-dot.status-completed {
+    background: #146646;
+  }
+
+  .stage-dot.status-degraded {
+    background: #b77211;
+  }
+
+  .harness-stage-row strong {
+    width: 130px;
+    flex-shrink: 0;
+    color: var(--ink-primary);
+    font-weight: 600;
+  }
+
+  .stage-summary {
+    flex: 1;
+    min-width: 0;
+    color: var(--ink-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .stage-time {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+
+  .harness-issues {
+    padding: 10px 12px;
+    border: 1px solid var(--status-annotating-bd);
+    background: var(--status-annotating-bg);
+    border-radius: var(--radius-md);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--ink-primary);
+  }
+
+  .issue-item span {
+    font-family: var(--font-mono);
+    font-weight: 600;
+  }
+
+  .issue-item.severity-error {
+    color: var(--danger);
+  }
+
+  /* Saved Image Description Card in Inspector */
+  .image-desc-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface-stone);
+    padding: 8px 10px;
+  }
+
+  .image-desc-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .image-desc-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--ink-primary);
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+  }
+
+  .image-desc-toggle strong {
+    font-weight: 600;
+  }
+
+  .image-desc-toggle svg {
+    color: var(--accent);
+  }
+
+  .image-desc-toggle .rotated {
+    transform: rotate(180deg);
+  }
+
+  .desc-status-tag {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-paper);
+    border: 1px solid var(--border);
+    color: var(--ink-muted);
+    font-weight: 500;
+  }
+
+  .image-desc-actions button {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .image-desc-actions button:hover {
+    background: #d7ebea;
+  }
+
+  .image-desc-preview {
+    margin-top: 6px;
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: var(--ink-secondary);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    cursor: pointer;
+    white-space: pre-wrap;
+  }
+
+  .image-desc-body {
+    margin-top: 8px;
+  }
+
+  .image-desc-body textarea {
+    width: 100%;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--surface-paper);
+    padding: 8px 9px;
+    font-size: 12px;
+    line-height: 1.6;
+    resize: vertical;
+    min-height: 86px;
+  }
+
+  .image-desc-body textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .image-desc-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+
+  /* Cost Display & Tool Routing Badges */
+  .cost-pill-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    height: 24px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .cost-pill-trigger:hover {
+    background: #d7eceb;
+  }
+
+  .cost-pill-trigger b {
+    font-family: var(--font-mono);
+    font-weight: 600;
+  }
+
+  .cost-pill-trigger em {
+    font-style: normal;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    opacity: 0.78;
+  }
+
+  .harness-router-note {
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    line-height: 1.5;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .cost-summary-card {
+    padding: 12px 14px;
+    border-radius: var(--radius-lg);
+    background: #182026;
+    color: #eef3f5;
+    border: 1px solid #2b3740;
+  }
+
+  .cost-summary-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+
+  .cost-label {
+    display: block;
+    font-size: 11px;
+    color: #9fb0bc;
+  }
+
+  .cost-total-value {
+    display: block;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 22px;
+    font-weight: 700;
+    color: #5eead4;
+    line-height: 1.25;
+    margin-top: 2px;
+  }
+
+  .cost-rate-badge {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: #c7d4dd;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: var(--radius-sm);
+    padding: 3px 7px;
+    white-space: nowrap;
+  }
+
+  .cost-breakdown-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    padding-top: 9px;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .cost-breakdown-grid > div {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .cost-breakdown-grid span {
+    font-size: 10.5px;
+    color: #9fb0bc;
+  }
+
+  .cost-breakdown-grid b {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 13px;
+    color: #ffffff;
+  }
+
+  .cost-breakdown-grid small {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px;
+    color: #8ee6d8;
+  }
+
+  .tool-routing-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+
+  .tool-stat-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--surface-stone);
+    border: 1px solid var(--border-strong);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-primary);
+  }
+
+  .tool-stat-pill b {
+    font-family: var(--font-mono);
+    color: var(--accent);
+  }
+
+  .tool-stat-pill.tool-key-code_exec {
+    background: #eef0fd;
+    border-color: #c2c8f5;
+    color: #3b46a6;
+  }
+
+  .tool-stat-pill.tool-key-sam2_box,
+  .tool-stat-pill.tool-key-sam2_point {
+    background: var(--sam-soft);
+    border-color: var(--sam-border);
+    color: var(--sam);
+  }
+
+  .tool-stat-pill.tool-key-vlm_polygon {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .harness-caption-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .harness-desc-editor {
+    margin-top: 6px;
+    min-height: 80px;
+    background: var(--surface-paper);
+  }
+
   .link-options {
     display: flex;
     flex-wrap: wrap;

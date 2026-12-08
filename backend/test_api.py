@@ -7,8 +7,15 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
+from harness import execute_geometry_code
 from main import app
-from refdet import QUERY_TYPE_SPECS, build_system_prompt, parse_refdet_response
+from refdet import (
+    QUERY_TYPE_SPECS,
+    PricingConfig,
+    build_system_prompt,
+    compute_token_usage,
+    parse_refdet_response,
+)
 
 
 def project():
@@ -191,6 +198,199 @@ class APITests(unittest.TestCase):
         self.assertEqual(pt_el['shapes'][0]['points'], [{'x': 250.0, 'y': 400.0}])
         neg_expr = next(ex for ex in body['expressions'] if ex['category'] == '无目标 / 拒识')
         self.assertEqual(neg_expr['elementIds'], [])
+
+    def test_six_stage_harness_with_sam2_and_verification(self):
+        caption_reply = {
+            "domain": "物理实验",
+            "summary": "桌面左侧放置一台点燃的酒精灯，右侧为圆形烧杯与标号U。",
+            "key_objects": ["酒精灯", "酒精灯的灯芯", "圆形烧杯"],
+            "text_labels": ["A", "U"],
+            "spatial_relations": ["酒精灯位于烧杯左侧"],
+        }
+        plan_reply = {
+            "queries": [
+                {"query_type": "point", "query": "点A", "hint": "标注点"},
+                {"query_type": "part", "query": "酒精灯的灯芯", "hint": "仅灯芯"},
+                {"query_type": "basic_category", "query": "圆形烧杯", "hint": "圆形容器"},
+                {"query_type": "text_ref", "query": "文本U", "hint": "文本包围盒"},
+                {"query_type": "no_target", "query": "显微镜", "hint": "不存在"},
+                {"query_type": "外观属性", "query": "白色的纱布", "hint": "废弃类应被过滤"},
+            ]
+        }
+        ground_reply_1 = {
+            "results": [
+                {
+                    "query_id": "q1",
+                    "targets": [{"label": "点A", "tool": "vlm_point", "point": {"x": 200, "y": 500}}],
+                },
+                {
+                    "query_id": "q2",
+                    "targets": [
+                        {
+                            "label": "灯芯",
+                            "tool": "sam2_box",
+                            "tool_reason": "不规则局部部件适合SAM2分割",
+                            "bbox": {"xmin": 150, "ymin": 200, "xmax": 260, "ymax": 350},
+                        }
+                    ],
+                },
+                {
+                    "query_id": "q3",
+                    "targets": [
+                        {
+                            "label": "圆形烧杯",
+                            "tool": "code_exec",
+                            "tool_reason": "标准椭圆轮廓用几何代码更精确",
+                            "bbox": {"xmin": 500, "ymin": 300, "xmax": 700, "ymax": 550},
+                            "code": "x1, y1, x2, y2 = bbox\nresult = {'polygon': ellipse_polygon((x1+x2)/2, (y1+y2)/2, (x2-x1)/2, (y2-y1)/2, 16)}",
+                        }
+                    ],
+                },
+                {
+                    "query_id": "q4",
+                    "targets": [
+                        {
+                            "label": "文本U",
+                            "tool": "bbox_direct",
+                            "tool_reason": "文本最小包围盒直接用矩形框",
+                            "bbox": {"xmin": 750, "ymin": 100, "xmax": 810, "ymax": 170},
+                        }
+                    ],
+                },
+            ]
+        }
+        verify_reply = {
+            "checks": [
+                {"query_id": "q1", "verdict": "pass", "reason": "点位准确"},
+                {"query_id": "q2", "verdict": "pass", "reason": "局部部件边界清晰"},
+                {"query_id": "q3", "verdict": "pass", "reason": "椭圆轮廓贴合"},
+                {"query_id": "q4", "verdict": "pass", "reason": "文本包围盒准确"},
+                {"query_id": "q5", "verdict": "pass", "reason": "图中确实无显微镜"},
+            ]
+        }
+        sample_usage = {
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": 1200,
+            "prompt_tokens_details": {"cached_tokens": 400},
+        }
+        vlm_responses = [
+            httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}],
+                    "usage": sample_usage,
+                },
+                request=httpx.Request("POST", "http://vlm/v1/chat/completions"),
+            )
+            for payload in (caption_reply, plan_reply, ground_reply_1, verify_reply)
+        ]
+        sam2_poly = [[[155.0, 165.0], [250.0, 165.0], [255.0, 275.0], [152.0, 278.0]]]
+        sam2_resp = httpx.Response(
+            200,
+            json={"polygons": sam2_poly, "score": 0.96},
+            request=httpx.Request("POST", "http://sam2/predict"),
+        )
+
+        vlm_queue = list(vlm_responses)
+        sam2_calls = 0
+
+        async def route_post(url, **kwargs):
+            nonlocal sam2_calls
+            if "sam2" in str(url):
+                sam2_calls += 1
+                return sam2_resp
+            return vlm_queue.pop(0)
+
+        shared_client = AsyncMock()
+        shared_client.post.side_effect = route_post
+
+        with patch("httpx.AsyncClient") as client_factory:
+            client_factory.return_value.__aenter__.return_value = shared_client
+            res = self.client.post(
+                "/api/harness/auto-label",
+                json={
+                    "image": "data:image/png;base64,dGVzdA==",
+                    "image_width": 1000,
+                    "image_height": 800,
+                    "image_name": "lab.png",
+                    "base_url": "http://vlm/v1",
+                    "api_key": "sk-test",
+                    "model": "test-vlm",
+                    "sam2_url": "http://sam2/predict",
+                    "enable_sam2": True,
+                    "enable_code_exec": True,
+                    "enable_vlm_verify": True,
+                },
+            )
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(
+            [s["stage"] for s in body["stages"]],
+            [
+                "image_input",
+                "image_description",
+                "query_generation",
+                "query_grounding",
+                "tool_segmentation",
+                "verification",
+            ],
+        )
+        # Only the 1 sam2_box target called SAM2 (NOT text_ref bbox_direct or code_exec!)
+        self.assertEqual(sam2_calls, 1)
+        self.assertIn("【图像描述】lab.png", body["description_text"])
+        self.assertEqual(len(body["planned_queries"]), 5)
+        self.assertTrue(body["verification"]["passed"])
+        # Verify per-tool execution stats
+        self.assertEqual(body["tool_stats"]["sam2_box"], 1)
+        self.assertEqual(body["tool_stats"]["code_exec"], 1)
+        self.assertEqual(body["tool_stats"]["bbox_direct"], 1)
+        self.assertEqual(body["tool_stats"]["vlm_point"], 1)
+        # Verify Doubao cost tracking across 4 VLM calls:
+        # per call: uncached=600*4.8/1e6=0.00288, hit=400*1.2/1e6=0.00048, out=200*24/1e6=0.0048 => 0.00816 * 4 = 0.03264
+        self.assertEqual(body["cost"]["total_calls"], 4)
+        self.assertEqual(body["cost"]["uncached_input_tokens"], 2400)
+        self.assertEqual(body["cost"]["cached_tokens"], 1600)
+        self.assertEqual(body["cost"]["completion_tokens"], 800)
+        self.assertAlmostEqual(body["cost"]["total_cost"], 0.03264, places=5)
+
+    def test_cost_calculation_and_geometry_sandbox_security(self):
+        pricing = PricingConfig(input_per_m=4.8, output_per_m=24.0, cache_hit_per_m=1.2)
+        usage = compute_token_usage(
+            {
+                "prompt_tokens": 1_000_000,
+                "completion_tokens": 100_000,
+                "prompt_tokens_details": {"cached_tokens": 500_000},
+            },
+            pricing,
+        )
+        # 500k uncached * 4.8/1M = 2.4; 500k cached * 1.2/1M = 0.6; 100k out * 24/1M = 2.4 => 5.4
+        self.assertAlmostEqual(usage.input_cost, 2.4, places=5)
+        self.assertAlmostEqual(usage.cache_hit_cost, 0.6, places=5)
+        self.assertAlmostEqual(usage.output_cost, 2.4, places=5)
+        self.assertAlmostEqual(usage.total_cost, 5.4, places=5)
+
+        # Safe geometry code works
+        out = execute_geometry_code(
+            "p = line_intersection((0,0), (100,100), (0,100), (100,0))\nresult = {'point': p}",
+            width=200,
+            height=200,
+        )
+        self.assertEqual(out["point"], (50.0, 50.0))
+
+        # Unsafe imports / dunders are rejected
+        with self.assertRaises(ValueError):
+            execute_geometry_code("import os\nresult = {'point': (1,1)}", width=100, height=100)
+        with self.assertRaises(ValueError):
+            execute_geometry_code("x = ().__class__\nresult = {'point': (1,1)}", width=100, height=100)
+
+    def test_project_persists_image_description_and_cost(self):
+        payload = project()
+        payload["images"][0]["description"] = "【图像描述】image.jpg（室内场景）\n测试描述文本"
+        self.assertEqual(self.client.put("/api/project", json=payload).status_code, 200)
+        stored = self.client.get("/api/project").json()
+        self.assertEqual(stored["images"][0]["description"], payload["images"][0]["description"])
 
 
 if __name__ == '__main__':
