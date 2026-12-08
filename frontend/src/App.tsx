@@ -1,0 +1,2973 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import {
+  Activity,
+  ArrowDownToLine,
+  ArrowRight,
+  ArrowUpRight,
+  BadgeCheck,
+  Ban,
+  BoxSelect,
+  Brush,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Circle,
+  CircleHelp,
+  Compass,
+  Component,
+  Copy,
+  Crosshair,
+  Database,
+  Download,
+  Ellipsis,
+  Eraser,
+  Expand,
+  Eye,
+  EyeOff,
+  FileImage,
+  FileJson,
+  FolderOpen,
+  Hand,
+  ImagePlus,
+  Images,
+  Keyboard,
+  Layers,
+  ListOrdered,
+  LoaderCircle,
+  MessageSquareText,
+  Minus,
+  MousePointer2,
+  PanelLeftClose,
+  Pencil,
+  Plus,
+  Redo2,
+  Scan,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Spline,
+  Tag,
+  Trash2,
+  Type,
+  Undo2,
+  Upload,
+  Wand2,
+  X,
+  Zap,
+} from "lucide-react";
+import { AnnotationCanvas } from "./AnnotationCanvas";
+import type { CanvasHandle, SamPoint } from "./AnnotationCanvas";
+import {
+  COLORS,
+  QUERY_GROUPS,
+  QUERY_TYPES,
+  createDemo,
+  getElementGeometry,
+  getQuerySpec,
+  isNoTargetCategory,
+  loadProject,
+  saveProject,
+  uid,
+  validateProject,
+} from "./model";
+import type {
+  Element,
+  Expression,
+  ImageRecord,
+  LineKind,
+  Point,
+  Project,
+  QueryTypeKey,
+  Shape,
+  Tool,
+} from "./model";
+import {
+  defaultSettings,
+  exportProject,
+  getSettings,
+  predictMask,
+  readImage,
+  requestAPI,
+  runRefDetInference,
+} from "./services";
+import type { Settings } from "./services";
+
+type ModalName =
+  | "help"
+  | "settings"
+  | "export"
+  | "expression"
+  | "overview"
+  | "project"
+  | "refdet"
+  | null;
+type History = { project: Project; past: Project[]; future: Project[] };
+
+function IconButton({
+  children,
+  title,
+  onClick,
+  disabled = false,
+  active = false,
+  className = "",
+}: {
+  children: ReactNode;
+  title: string;
+  onClick?: () => void;
+  disabled?: boolean;
+  active?: boolean;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      className={`icon-button ${active ? "active" : ""} ${className}`}
+      title={title}
+      aria-label={title}
+      onClick={onClick}
+      disabled={disabled}
+    >
+      {children}
+    </button>
+  );
+}
+
+const toolItems: {
+  id: Tool;
+  icon: typeof MousePointer2;
+  label: string;
+  key: string;
+}[] = [
+  { id: "select", icon: MousePointer2, label: "选择", key: "1" },
+  { id: "polygon", icon: Scan, label: "区域", key: "2" },
+  { id: "point", icon: Crosshair, label: "点", key: "3" },
+  { id: "line", icon: Spline, label: "线", key: "4" },
+  { id: "brush", icon: Brush, label: "画笔", key: "5" },
+  { id: "erase", icon: Eraser, label: "橡皮", key: "6" },
+  { id: "pan", icon: Hand, label: "移动", key: "7" },
+];
+
+const lineKindOptions: { id: LineKind; label: string; desc: string }[] = [
+  { id: "segment", label: "线段", desc: "两点直连" },
+  { id: "line", label: "直线", desc: "Line" },
+  { id: "path", label: "曲线", desc: "Path 多点路径" },
+];
+
+const queryIcons: Record<QueryTypeKey, typeof Tag> = {
+  point: Crosshair,
+  line: Spline,
+  basic_category: Tag,
+  text_ref: Type,
+  state: Activity,
+  spatial: Compass,
+  ordinal: ListOrdered,
+  part: Component,
+  no_target: Ban,
+};
+
+const statusLabels = {
+  pending: "待标注",
+  annotating: "标注中",
+  done: "已完成",
+};
+
+export default function App() {
+  const [history, setHistory] = useState<History>(() => ({
+    project: createDemo(),
+    past: [],
+    future: [],
+  }));
+  const { project } = history;
+  const [ready, setReady] = useState(false);
+  const [currentId, setCurrentId] = useState("living-room");
+  const [selectedId, setSelectedId] = useState<string | null>("sofa");
+  const [tool, setTool] = useState<Tool>("select");
+  const [lineKind, setLineKind] = useState<LineKind>("segment");
+  const [zoom, setZoom] = useState(1);
+  const [opacity, setOpacity] = useState(0.3);
+  const [showMasks, setShowMasks] = useState(true);
+  const [brushSize, setBrushSize] = useState(40);
+  const [cursor, setCursor] = useState<Point | null>(null);
+  const [saveStatus, setSaveStatus] = useState<
+    "saved" | "saving" | "error" | "sync-error"
+  >("saved");
+  const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(
+    null,
+  );
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<"all" | "pending" | "done">("all");
+  const [rightTab, setRightTab] = useState<"queries" | "elements">("queries");
+  const [activeQueryFilter, setActiveQueryFilter] = useState<
+    QueryTypeKey | "all"
+  >("all");
+  const [modal, setModal] = useState<ModalName>(null);
+  const [newRegion, setNewRegion] = useState(false);
+  const [settings, setSettings] = useState<Settings>(getSettings);
+  const [elementMenu, setElementMenu] = useState<string | null>(null);
+  const [imageMenu, setImageMenu] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [editingExpression, setEditingExpression] = useState<Expression | null>(
+    null,
+  );
+  const [expressionText, setExpressionText] = useState("");
+  const [expressionCategory, setExpressionCategory] = useState(
+    QUERY_TYPES[2].label,
+  );
+  const [expressionLinks, setExpressionLinks] = useState<string[]>([]);
+  const [settingsDraft, setSettingsDraft] = useState(settings);
+  const [testStatus, setTestStatus] = useState("");
+  const [testing, setTesting] = useState(false);
+  const [exportFormat, setExportFormat] = useState<"zip" | "json">("zip");
+  const [exportScope, setExportScope] = useState<"all" | "current">("all");
+  const [includeMasks, setIncludeMasks] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [projectName, setProjectName] = useState(project.name);
+  const [samMode, setSamMode] = useState<"point" | "box" | null>(null);
+  const [samPoints, setSamPoints] = useState<SamPoint[]>([]);
+  const [samBox, setSamBox] = useState<[number, number, number, number] | null>(
+    null,
+  );
+  const [predicting, setPredicting] = useState(false);
+  const [refdetTypes, setRefdetTypes] = useState<QueryTypeKey[]>(() =>
+    QUERY_TYPES.map((q) => q.key),
+  );
+  const [refdetPrompt, setRefdetPrompt] = useState("");
+  const [runningRefdet, setRunningRefdet] = useState(false);
+
+  const canvasRef = useRef<CanvasHandle>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
+
+  const notify = useCallback(
+    (text: string, error = false) => setToast({ text, error }),
+    [],
+  );
+
+  const image =
+    project.images.find((i) => i.id === currentId) ?? project.images[0];
+  const selected = image.elements.find((e) => e.id === selectedId);
+  const index = project.images.findIndex((i) => i.id === image.id);
+  const completeCount = project.images.filter(
+    (i) => i.status === "done",
+  ).length;
+  const pendingCount = project.images.length - completeCount;
+  const filteredImages = project.images.filter(
+    (i) =>
+      i.name.toLowerCase().includes(search.toLowerCase()) &&
+      (filter === "all" ||
+        (filter === "pending" ? i.status !== "done" : i.status === "done")),
+  );
+  const linkedExpressions = image.expressions.filter((e) =>
+    e.elementIds.includes(selectedId ?? ""),
+  );
+  const activeExprSpec = getQuerySpec(expressionCategory);
+
+  const expressionsByType = QUERY_TYPES.reduce(
+    (acc, spec) => {
+      acc[spec.key] = image.expressions.filter(
+        (ex) => getQuerySpec(ex.category).key === spec.key,
+      );
+      return acc;
+    },
+    {} as Record<QueryTypeKey, Expression[]>,
+  );
+
+  const commit = useCallback((update: (p: Project) => Project) => {
+    setHistory((prev) => ({
+      project: update(structuredClone(prev.project)),
+      past: [...prev.past, prev.project].slice(-35),
+      future: [],
+    }));
+  }, []);
+
+  const updateImage = useCallback(
+    (update: (i: ImageRecord) => ImageRecord) => {
+      commit((p) => ({
+        ...p,
+        images: p.images.map((i) => (i.id === image.id ? update(i) : i)),
+      }));
+    },
+    [commit, image.id],
+  );
+
+  const undo = useCallback(
+    () =>
+      setHistory((h) =>
+        h.past.length
+          ? {
+              project: h.past[h.past.length - 1],
+              past: h.past.slice(0, -1),
+              future: [h.project, ...h.future],
+            }
+          : h,
+      ),
+    [],
+  );
+
+  const redo = useCallback(
+    () =>
+      setHistory((h) =>
+        h.future.length
+          ? {
+              project: h.future[0],
+              past: [...h.past, h.project],
+              future: h.future.slice(1),
+            }
+          : h,
+      ),
+    [],
+  );
+
+  useEffect(() => {
+    loadProject()
+      .then((saved) => {
+        if (saved && validateProject(saved)) {
+          const demo = createDemo();
+          saved.images.forEach((im) => {
+            const sample = demo.images.find((d) => d.src === im.src);
+            if (sample) {
+              im.width = sample.width;
+              im.height = sample.height;
+            }
+          });
+          setHistory({ project: saved, past: [], future: [] });
+          setCurrentId(saved.images[0].id);
+          setSelectedId(saved.images[0].elements[0]?.id ?? null);
+        }
+      })
+      .catch(() => notify("浏览器存储不可用，请及时导出项目。", true))
+      .finally(() => setReady(true));
+  }, [notify]);
+
+  useEffect(() => {
+    if (!ready) return;
+    setSaveStatus("saving");
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      saveQueue.current = saveQueue.current
+        .catch(() => {})
+        .then(async () => {
+          if (cancelled) return;
+          try {
+            await saveProject(project);
+          } catch {
+            if (!cancelled) setSaveStatus("error");
+            return;
+          }
+          if (settings.syncEnabled) {
+            try {
+              await requestAPI(settings, "/project", {
+                method: "PUT",
+                body: JSON.stringify(project),
+              });
+            } catch {
+              if (!cancelled) setSaveStatus("sync-error");
+              return;
+            }
+          }
+          if (!cancelled) setSaveStatus("saved");
+        });
+    }, 650);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [project, ready, settings]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 4500);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    if (!project.images.some((i) => i.id === currentId)) {
+      setCurrentId(project.images[0].id);
+      setSelectedId(project.images[0].elements[0]?.id ?? null);
+    }
+  }, [project, currentId]);
+
+  useEffect(() => {
+    if (selectedId && !image.elements.some((e) => e.id === selectedId))
+      setSelectedId(null);
+  }, [image, selectedId]);
+
+  function switchImage(id: string) {
+    if (predicting || runningRefdet) {
+      notify("正在执行推理，请稍候再切换图像。");
+      return;
+    }
+    setCurrentId(id);
+    setSelectedId(
+      project.images.find((i) => i.id === id)?.elements[0]?.id ?? null,
+    );
+    setTool("select");
+    setNewRegion(false);
+    setZoom(1);
+    setSamMode(null);
+    setSamPoints([]);
+    setSamBox(null);
+    setImageMenu(false);
+  }
+
+  function useTool(next: Tool) {
+    setSamMode(null);
+    if ((next === "brush" || next === "erase") && !selected) {
+      notify("请先选择一个区域元素，再使用画笔或橡皮擦。");
+      return;
+    }
+    if (
+      (next === "brush" || next === "erase") &&
+      selected &&
+      getElementGeometry(selected).kind !== "region"
+    ) {
+      notify("画笔与橡皮擦仅适用于区域 Mask 元素。");
+      return;
+    }
+    setTool(next);
+    if (next === "polygon" || next === "point" || next === "line") {
+      setNewRegion(true);
+    } else {
+      setNewRegion(false);
+    }
+  }
+
+  function startGeometry(next: "polygon" | "point" | "line", lk?: LineKind) {
+    setTool(next);
+    if (lk) setLineKind(lk);
+    setSamMode(null);
+    setNewRegion(true);
+    canvasRef.current?.cancel();
+    if (next === "point") notify("点击画布放置精确点坐标。");
+    else if (next === "line")
+      notify("点击画布绘制线段、直线或曲线路径（曲线按 Enter 完成）。");
+    else notify("点击画布绘制新区域，按 Enter 完成。");
+  }
+
+  function addShapes(shapes: Shape[]) {
+    const primary = shapes[0];
+    const isPoint = primary?.kind === "point";
+    const isLine = primary?.kind === "line";
+    if (newRegion || !selected || isPoint || isLine) {
+      const id = uid();
+      const prefix = isPoint
+        ? "标注点"
+        : isLine
+          ? primary.lineKind === "line"
+            ? "直线"
+            : primary.lineKind === "path"
+              ? "曲线"
+              : "线段"
+          : "新区域";
+      const element: Element = {
+        id,
+        name: `${prefix} ${image.elements.length + 1}`,
+        color: COLORS[image.elements.length % COLORS.length],
+        visible: true,
+        shapes,
+      };
+      updateImage((i) => ({
+        ...i,
+        status: "annotating",
+        elements: [...i.elements, element],
+      }));
+      setSelectedId(id);
+      setNewRegion(false);
+      setTool("select");
+      notify(
+        isPoint
+          ? "已添加点标注，可在右侧关联「点」Query。"
+          : isLine
+            ? "已添加线标注，可在右侧关联「线」Query。"
+            : "已创建新区域元素，可以为它添加指代 Query。",
+      );
+    } else {
+      updateImage((i) => ({
+        ...i,
+        status: "annotating",
+        elements: i.elements.map((e) =>
+          e.id === selectedId
+            ? { ...e, visible: true, shapes: [...e.shapes, ...shapes] }
+            : e,
+        ),
+      }));
+    }
+  }
+
+  function addShape(shape: Shape) {
+    addShapes([shape]);
+  }
+
+  function deleteElement(id: string) {
+    updateImage((i) => ({
+      ...i,
+      elements: i.elements.filter((e) => e.id !== id),
+      expressions: i.expressions.map((e) => ({
+        ...e,
+        elementIds: e.elementIds.filter((eid) => eid !== id),
+      })),
+    }));
+    setElementMenu(null);
+    notify("元素已删除，可通过撤销恢复；相关 Query 已保留。");
+  }
+
+  function duplicateElement(id: string) {
+    const original = image.elements.find((e) => e.id === id);
+    if (!original) return;
+    const newId = uid();
+    updateImage((i) => ({
+      ...i,
+      elements: [
+        ...i.elements,
+        {
+          ...structuredClone(original),
+          id: newId,
+          name: `${original.name} 副本`,
+          color: COLORS[i.elements.length % COLORS.length],
+        },
+      ],
+    }));
+    setSelectedId(newId);
+    setElementMenu(null);
+    notify("已复制元素及其几何标注。");
+  }
+
+  function openExpression(
+    expression: Expression | null = null,
+    presetKey?: QueryTypeKey,
+  ) {
+    const targetSpec = expression
+      ? getQuerySpec(expression.category)
+      : presetKey
+        ? getQuerySpec(presetKey)
+        : selected
+          ? getElementGeometry(selected).kind === "point"
+            ? QUERY_TYPES[0]
+            : getElementGeometry(selected).kind === "line"
+              ? QUERY_TYPES[1]
+              : QUERY_TYPES[2]
+          : QUERY_TYPES[2];
+
+    if (targetSpec.key !== "no_target" && !image.elements.length && !expression) {
+      // Allow opening directly even if no elements exist yet so user can switch to no_target or see guidance
+    }
+
+    setEditingExpression(expression);
+    setExpressionText(expression?.text ?? "");
+    setExpressionCategory(targetSpec.label);
+    if (targetSpec.key === "no_target") {
+      setExpressionLinks([]);
+    } else if (expression) {
+      setExpressionLinks(expression.elementIds);
+    } else if (selected) {
+      const selGeom = getElementGeometry(selected).kind;
+      if (
+        targetSpec.geometry === "point" ||
+        targetSpec.geometry === "line"
+      ) {
+        setExpressionLinks(selGeom === targetSpec.geometry ? [selected.id] : []);
+      } else {
+        setExpressionLinks([selected.id]);
+      }
+    } else {
+      setExpressionLinks([]);
+    }
+    setModal("expression");
+  }
+
+  function selectExpressionCategory(label: string) {
+    setExpressionCategory(label);
+    const spec = getQuerySpec(label);
+    if (spec.key === "no_target") {
+      setExpressionLinks([]);
+    }
+  }
+
+  function saveExpression() {
+    const isNeg = isNoTargetCategory(expressionCategory);
+    if (!expressionText.trim()) return;
+    if (!isNeg && !expressionLinks.length) return;
+    const record: Expression = {
+      id: editingExpression?.id ?? uid(),
+      text: expressionText.trim(),
+      category: expressionCategory,
+      elementIds: isNeg ? [] : expressionLinks,
+    };
+    updateImage((i) => ({
+      ...i,
+      status: i.status === "pending" ? "annotating" : i.status,
+      expressions: editingExpression
+        ? i.expressions.map((e) => (e.id === editingExpression.id ? record : e))
+        : [...i.expressions, record],
+    }));
+    setModal(null);
+    notify(editingExpression ? "Query 已更新。" : "已添加指代 Query。");
+  }
+
+  async function importFiles(files: FileList | null) {
+    if (!files?.length) return;
+    try {
+      const list = Array.from(files);
+      if (list.some((f) => f.name.endsWith(".json"))) {
+        if (list.length !== 1) throw new Error("项目 JSON 请单独导入。");
+        const value = JSON.parse(await list[0].text());
+        if (!validateProject(value))
+          throw new Error(
+            "项目格式无效，请使用 Grounding Studio 导出的 project.json。",
+          );
+        commit(() => value);
+        switchImage(value.images[0].id);
+        setSelectedId(value.images[0].elements[0]?.id ?? null);
+        notify(`已导入项目「${value.name}」`);
+      } else {
+        const imported = await Promise.all(list.map(readImage));
+        commit((p) => ({ ...p, images: [...p.images, ...imported] }));
+        setCurrentId(imported[0].id);
+        setSelectedId(null);
+        setZoom(1);
+        setTool("select");
+        setSamMode(null);
+        setSamPoints([]);
+        setSamBox(null);
+        notify(`已导入 ${imported.length} 张图像。`);
+      }
+    } catch (error) {
+      notify(
+        error instanceof Error ? error.message : "导入失败，请检查文件格式。",
+        true,
+      );
+    } finally {
+      if (inputRef.current) inputRef.current.value = "";
+    }
+  }
+
+  function markComplete() {
+    if (!image.elements.length && !image.expressions.length) {
+      notify("请先标注至少一个元素或拒识 Query。");
+      return;
+    }
+    const hasUnlinkedRegular = image.expressions.some(
+      (e) => !isNoTargetCategory(e.category) && !e.elementIds.length,
+    );
+    const hasUnreferencedElement = image.elements.some(
+      (el) => !image.expressions.some((ex) => ex.elementIds.includes(el.id)),
+    );
+    if (hasUnlinkedRegular || hasUnreferencedElement) {
+      notify("请为每个图元关联至少一条 Query，并补全非拒识类 Query 的关联目标。");
+      return;
+    }
+    updateImage((i) => ({
+      ...i,
+      status: i.status === "done" ? "annotating" : "done",
+    }));
+    notify(
+      image.status === "done"
+        ? "已重新打开标注。"
+        : "标注已完成，所有 Query 与图元关联已通过检查。",
+    );
+  }
+
+  async function runPrediction() {
+    if (!samPoints.length && !samBox) {
+      notify("请先在图像上添加提示点或绘制目标框。");
+      return;
+    }
+    setPredicting(true);
+    try {
+      const shapes = await predictMask(settings, image, samPoints, samBox);
+      addShapes(shapes);
+      setSamMode(null);
+      setSamPoints([]);
+      setSamBox(null);
+      notify("已生成 mask，可用节点、画笔和橡皮擦继续微调。");
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "SAM 服务调用失败，请检查服务设置。",
+        true,
+      );
+    } finally {
+      setPredicting(false);
+    }
+  }
+
+  async function executeRefDet() {
+    setRunningRefdet(true);
+    try {
+      const result = await runRefDetInference(
+        settings,
+        image,
+        refdetTypes,
+        refdetPrompt,
+      );
+      if (!result.elements.length && !result.expressions.length) {
+        notify("RefDet 未返回有效结果，请调整提示词或重试。");
+        return;
+      }
+      updateImage((i) => ({
+        ...i,
+        status: "annotating",
+        elements: [...i.elements, ...result.elements],
+        expressions: [...i.expressions, ...result.expressions],
+      }));
+      if (result.elements[0]) setSelectedId(result.elements[0].id);
+      setRightTab("queries");
+      setActiveQueryFilter("all");
+      setModal(null);
+      notify(
+        `RefDet 已生成 ${result.elements.length} 个图元与 ${result.expressions.length} 条 Query（支持 ⌘Z 撤销）。`,
+      );
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : "RefDet 调用失败，请在服务设置中检查配置。",
+        true,
+      );
+    } finally {
+      setRunningRefdet(false);
+    }
+  }
+
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.key.toLowerCase() === "k" &&
+        !modal
+      ) {
+        event.preventDefault();
+        setSidebarOpen(true);
+        setTimeout(() => searchRef.current?.focus(), 0);
+        return;
+      }
+      if (
+        (event.target as HTMLElement).closest(
+          "input,textarea,select,[contenteditable]",
+        ) ||
+        modal
+      )
+        return;
+      const key = event.key.toLowerCase();
+      if ((event.metaKey || event.ctrlKey) && key === "z") {
+        event.preventDefault();
+        if (event.shiftKey) redo();
+        else if (!canvasRef.current?.removeLast()) undo();
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && key === "y") {
+        event.preventDefault();
+        redo();
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const matched = toolItems.find((t) => t.key.toLowerCase() === key);
+      if (matched) {
+        event.preventDefault();
+        useTool(matched.id);
+      }
+      if (key === "escape") {
+        canvasRef.current?.cancel();
+        setSamMode(null);
+        setTool("select");
+        setNewRegion(false);
+      }
+      if (key === "enter" && (tool === "polygon" || tool === "line"))
+        canvasRef.current?.finish();
+      if (key === "m") setShowMasks((s) => !s);
+      if (key === "[") setBrushSize((s) => Math.max(4, s - 8));
+      if (key === "]") setBrushSize((s) => Math.min(200, s + 8));
+      if (key === "=" || key === "+") setZoom((z) => Math.min(4, z + 0.1));
+      if (key === "-") setZoom((z) => Math.max(0.25, z - 0.1));
+      if (key === "0") {
+        setZoom(1);
+        canvasRef.current?.resetPan();
+      }
+      if (key === "arrowright" && index < project.images.length - 1)
+        switchImage(project.images[index + 1].id);
+      if (key === "arrowleft" && index > 0)
+        switchImage(project.images[index - 1].id);
+      if ((key === "delete" || key === "backspace") && selectedId) {
+        event.preventDefault();
+        deleteElement(selectedId);
+      }
+      if (key === "?") setModal("help");
+    };
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  });
+
+  useEffect(() => {
+    if (!modal) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const frame = requestAnimationFrame(() => {
+      const dialog = document.querySelector<HTMLElement>("[role=dialog]");
+      dialog
+        ?.querySelector<HTMLElement>(
+          "[autofocus],textarea,input:not([type=checkbox]):not([type=radio]),button",
+        )
+        ?.focus();
+    });
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !exporting && !runningRefdet) {
+        setModal(null);
+        return;
+      }
+      if (event.key === "Tab") {
+        const nodes = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            "[role=dialog] button:not(:disabled),[role=dialog] input:not(:disabled),[role=dialog] textarea",
+          ),
+        ).filter((el) => el.offsetParent !== null);
+        const first = nodes[0],
+          last = nodes[nodes.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first?.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", keydown);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", keydown);
+      previous?.focus();
+    };
+  }, [modal, exporting, runningRefdet]);
+
+  function showSettings() {
+    setSettingsDraft(settings);
+    setTestStatus("");
+    setModal("settings");
+  }
+
+  const totalElements = project.images.reduce(
+    (n, i) => n + i.elements.length,
+    0,
+  );
+  const totalExpressions = project.images.reduce(
+    (n, i) => n + i.expressions.length,
+    0,
+  );
+
+  const visibleQuerySpecs =
+    activeQueryFilter === "all"
+      ? QUERY_TYPES
+      : QUERY_TYPES.filter((q) => q.key === activeQueryFilter);
+
+  // Order linkable elements in expression modal so matching geometry appears first
+  const sortedLinkElements = [...image.elements].sort((a, b) => {
+    const aMatch =
+      getElementGeometry(a).kind === activeExprSpec.geometry ? 0 : 1;
+    const bMatch =
+      getElementGeometry(b).kind === activeExprSpec.geometry ? 0 : 1;
+    return aMatch - bMatch;
+  });
+
+  return (
+    <div
+      className="app-shell"
+      onClick={() => {
+        if (elementMenu) setElementMenu(null);
+        if (imageMenu) setImageMenu(false);
+      }}
+    >
+      <input
+        ref={inputRef}
+        type="file"
+        className="hidden-input"
+        multiple
+        accept="image/png,image/jpeg,image/webp,image/gif,.json"
+        onChange={(e) => void importFiles(e.target.files)}
+      />
+      <header className="app-header">
+        <div className="header-brand">
+          <span className="brand-mark" aria-hidden="true">
+            <StudioMark />
+          </span>
+          <button
+            type="button"
+            className="project-trigger"
+            onClick={() => {
+              setProjectName(project.name);
+              setModal("project");
+            }}
+          >
+            <span className="project-name-text">{project.name}</span>
+            <ChevronDown size={14} />
+          </button>
+        </div>
+
+        <div className="header-image-bar">
+          <div className="header-image-meta">
+            <FileImage size={15} className="header-image-icon" />
+            <h1 className="header-image-title" title={image.name}>
+              {image.name}
+            </h1>
+            <span className={`status-pill status-${image.status}`}>
+              <i aria-hidden="true" />
+              {statusLabels[image.status]}
+            </span>
+          </div>
+          <div className="image-navigation">
+            <span className="nav-counter">
+              <b>{String(index + 1).padStart(2, "0")}</b>/
+              {String(project.images.length).padStart(2, "0")}
+            </span>
+            <IconButton
+              title="上一张 (←)"
+              disabled={index === 0}
+              onClick={() => switchImage(project.images[index - 1].id)}
+            >
+              <ChevronLeft size={16} />
+            </IconButton>
+            <IconButton
+              title="下一张 (→)"
+              disabled={index === project.images.length - 1}
+              onClick={() => switchImage(project.images[index + 1].id)}
+            >
+              <ChevronRight size={16} />
+            </IconButton>
+            <div className="menu-container">
+              <IconButton
+                title="图像操作"
+                onClick={() => setImageMenu(!imageMenu)}
+              >
+                <Ellipsis size={16} />
+              </IconButton>
+              {imageMenu && (
+                <div
+                  className="dropdown image-dropdown"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateImage((i) => ({
+                        ...i,
+                        elements: i.elements.map((e) => ({
+                          ...e,
+                          visible: true,
+                        })),
+                      }));
+                      setImageMenu(false);
+                    }}
+                  >
+                    <Eye size={14} />
+                    显示所有元素
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    disabled={project.images.length <= 1}
+                    onClick={() => {
+                      commit((p) => ({
+                        ...p,
+                        images: p.images.filter((i) => i.id !== image.id),
+                      }));
+                      setImageMenu(false);
+                      notify("图像已移除，可通过撤销恢复。");
+                    }}
+                  >
+                    <Trash2 size={14} />
+                    移除此图像
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="header-actions">
+          <span
+            className={`save-state ${saveStatus === "error" || saveStatus === "sync-error" ? "save-error" : ""}`}
+            aria-live="polite"
+          >
+            {saveStatus === "saving" ? (
+              <LoaderCircle className="spin" size={13} />
+            ) : saveStatus === "error" || saveStatus === "sync-error" ? (
+              <Circle size={10} />
+            ) : (
+              <CheckCheck size={14} />
+            )}
+            <span>
+              {saveStatus === "saving"
+                ? "保存中…"
+                : saveStatus === "error"
+                  ? "保存失败"
+                  : saveStatus === "sync-error"
+                    ? "仅本地保存"
+                    : settings.syncEnabled
+                      ? "已同步"
+                      : "已自动保存"}
+            </span>
+          </span>
+          <span className="header-separator" aria-hidden="true" />
+          <button
+            type="button"
+            className="button button-secondary import-top"
+            onClick={() => inputRef.current?.click()}
+          >
+            <Upload size={14} />
+            导入
+          </button>
+          <button
+            type="button"
+            className="button button-primary"
+            onClick={() => setModal("export")}
+          >
+            <ArrowUpRight size={15} />
+            导出数据集
+          </button>
+        </div>
+      </header>
+
+      <div className="workspace-body">
+        <nav className="nav-rail" aria-label="主导航">
+          <div className="rail-top">
+            <IconButton
+              title="标注工作台"
+              active={!modal}
+              onClick={() => setModal(null)}
+            >
+              <Scan size={19} />
+            </IconButton>
+            <IconButton
+              title={sidebarOpen ? "收起图像集" : "展开图像集"}
+              onClick={() => setSidebarOpen((s) => !s)}
+              active={sidebarOpen}
+            >
+              <Images size={19} />
+            </IconButton>
+            <IconButton
+              title="数据概览"
+              active={modal === "overview"}
+              onClick={() => setModal("overview")}
+            >
+              <Database size={18} />
+            </IconButton>
+          </div>
+          <div className="rail-bottom">
+            <IconButton
+              title="快捷键与帮助 (?)"
+              active={modal === "help"}
+              onClick={() => setModal("help")}
+            >
+              <CircleHelp size={19} />
+            </IconButton>
+            <IconButton
+              title="服务设置"
+              active={modal === "settings"}
+              onClick={showSettings}
+            >
+              <Settings2 size={19} />
+            </IconButton>
+          </div>
+        </nav>
+
+        {sidebarOpen && (
+          <aside className="dataset-sidebar" aria-label="项目图像列表">
+            <div className="dataset-heading">
+              <span>
+                项目图像 <b>{String(project.images.length).padStart(2, "0")}</b>
+              </span>
+              <IconButton
+                title="收起图像集"
+                onClick={() => setSidebarOpen(false)}
+              >
+                <PanelLeftClose size={15} />
+              </IconButton>
+            </div>
+            <div className="dataset-search">
+              <Search size={14} />
+              <input
+                ref={searchRef}
+                aria-label="搜索图像"
+                placeholder="搜索文件名…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+              {search ? (
+                <button
+                  type="button"
+                  className="search-clear"
+                  aria-label="清空搜索"
+                  onClick={() => setSearch("")}
+                >
+                  <X size={13} />
+                </button>
+              ) : (
+                <kbd>⌘K</kbd>
+              )}
+            </div>
+            <div
+              className="dataset-filter"
+              role="tablist"
+              aria-label="状态筛选"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filter === "all"}
+                className={filter === "all" ? "selected" : ""}
+                onClick={() => setFilter("all")}
+              >
+                全部 <span>{project.images.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filter === "pending"}
+                className={filter === "pending" ? "selected" : ""}
+                onClick={() => setFilter("pending")}
+              >
+                待完成 <span>{pendingCount}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={filter === "done"}
+                className={filter === "done" ? "selected" : ""}
+                onClick={() => setFilter("done")}
+              >
+                已完成 <span>{completeCount}</span>
+              </button>
+            </div>
+            <div className="image-list">
+              {filteredImages.map((item) => (
+                <button
+                  type="button"
+                  className={`image-card ${image.id === item.id ? "selected" : ""}`}
+                  key={item.id}
+                  onClick={() => switchImage(item.id)}
+                >
+                  <div className="image-thumb">
+                    <img src={item.src} alt="" />
+                    <span className="thumbnail-number">
+                      {String(project.images.indexOf(item) + 1).padStart(
+                        2,
+                        "0",
+                      )}
+                    </span>
+                    {item.status === "done" && (
+                      <span className="thumbnail-done">
+                        <Check size={10} />
+                      </span>
+                    )}
+                  </div>
+                  <div className="image-card-info">
+                    <strong>{item.name}</strong>
+                    <span className={`image-status status-${item.status}`}>
+                      <i />
+                      {statusLabels[item.status]}
+                      <span className="image-element-count">
+                        {item.expressions.length} Query
+                      </span>
+                    </span>
+                  </div>
+                  {image.id === item.id && <span className="card-active-dot" />}
+                </button>
+              ))}
+              {!filteredImages.length && (
+                <div className="empty-search">
+                  <Search size={22} />
+                  <p>没有找到图像</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearch("");
+                      setFilter("all");
+                    }}
+                  >
+                    清除筛选
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                className="import-dropzone"
+                onClick={() => inputRef.current?.click()}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  void importFiles(e.dataTransfer.files);
+                }}
+              >
+                <ImagePlus size={20} />
+                <span>添加图像</span>
+                <small>点击上传或拖拽至此</small>
+              </button>
+            </div>
+            <div className="dataset-footer">
+              <div className="progress-label">
+                <span>标注进度</span>
+                <span>
+                  <b>{completeCount}</b> / {project.images.length}
+                </span>
+              </div>
+              <div
+                className="progress-track"
+                role="progressbar"
+                aria-valuenow={completeCount}
+                aria-valuemin={0}
+                aria-valuemax={project.images.length}
+                aria-label="项目标注完成进度"
+              >
+                <i
+                  style={{
+                    width: `${(completeCount / project.images.length) * 100}%`,
+                  }}
+                />
+              </div>
+            </div>
+          </aside>
+        )}
+
+        <main className="annotation-workspace">
+          <div className="editor-toolbar">
+            <div className="tools" role="toolbar" aria-label="绘图工具">
+              {toolItems.map((item) => (
+                <button
+                  type="button"
+                  key={item.id}
+                  className={`tool-button ${tool === item.id && !samMode ? "selected" : ""}`}
+                  title={`${item.label} (${item.key})`}
+                  aria-label={`${item.label} (${item.key})`}
+                  aria-pressed={tool === item.id && !samMode}
+                  onClick={() => useTool(item.id)}
+                >
+                  <item.icon size={15} />
+                  <span>{item.label}</span>
+                  <kbd>{item.key}</kbd>
+                </button>
+              ))}
+            </div>
+            <div className="toolbar-right">
+              <span className="toolbar-separator" aria-hidden="true" />
+              <IconButton
+                title="撤销 (⌘Z)"
+                onClick={undo}
+                disabled={!history.past.length}
+              >
+                <Undo2 size={16} />
+              </IconButton>
+              <IconButton
+                title="重做 (⌘⇧Z)"
+                onClick={redo}
+                disabled={!history.future.length}
+              >
+                <Redo2 size={16} />
+              </IconButton>
+              <span className="toolbar-separator" aria-hidden="true" />
+              <button
+                type="button"
+                className={`sam-button ${samMode ? "selected" : ""}`}
+                aria-pressed={!!samMode}
+                onClick={() => {
+                  setSamMode(samMode ? null : "point");
+                  setSamPoints([]);
+                  setSamBox(null);
+                  setNewRegion(false);
+                }}
+              >
+                <Sparkles size={14} />
+                <span>SAM</span>
+              </button>
+              <button
+                type="button"
+                className="refdet-button"
+                onClick={() => setModal("refdet")}
+                title="调用 RefDet 自动生成多形式 Query 与图元"
+              >
+                <Wand2 size={14} />
+                <span>RefDet 预标注</span>
+              </button>
+            </div>
+          </div>
+
+          {samMode ? (
+            <div className="tool-options sam-options">
+              <span className="sam-options-title">
+                <Sparkles size={13} />
+                SAM 提示
+              </span>
+              <button
+                type="button"
+                className={samMode === "point" ? "option-selected" : ""}
+                onClick={() => {
+                  setSamMode("point");
+                  setSamBox(null);
+                }}
+              >
+                <MousePointer2 size={12} />
+                点选
+              </button>
+              <button
+                type="button"
+                className={samMode === "box" ? "option-selected" : ""}
+                onClick={() => {
+                  setSamMode("box");
+                  setSamPoints([]);
+                }}
+              >
+                <BoxSelect size={12} />
+                框选
+              </button>
+              <button
+                type="button"
+                title="清空提示"
+                onClick={() => {
+                  setSamPoints([]);
+                  setSamBox(null);
+                }}
+              >
+                清空
+              </button>
+              <label className="sam-new">
+                <input
+                  type="checkbox"
+                  checked={newRegion || !selected}
+                  disabled={!selected}
+                  onChange={(e) => setNewRegion(e.target.checked)}
+                />
+                创建新元素
+              </label>
+              <button
+                type="button"
+                className="run-sam"
+                disabled={predicting || (!samPoints.length && !samBox)}
+                onClick={() => void runPrediction()}
+              >
+                {predicting ? (
+                  <LoaderCircle size={12} className="spin" />
+                ) : (
+                  <Zap size={12} />
+                )}
+                生成 mask
+              </button>
+              <IconButton title="退出智能分割" onClick={() => setSamMode(null)}>
+                <X size={13} />
+              </IconButton>
+            </div>
+          ) : (
+            <div className="tool-options">
+              <span className="tool-option-status">
+                <span className="tiny-status-dot" />
+                {tool === "polygon"
+                  ? newRegion
+                    ? "绘制新区域"
+                    : "追加到当前区域"
+                  : tool === "point"
+                    ? "点标注（点A / 交点）"
+                    : tool === "line"
+                      ? "线标注"
+                      : tool === "brush"
+                        ? "画笔补充"
+                        : tool === "erase"
+                          ? "橡皮擦除"
+                          : "选择与微调"}
+              </span>
+              {tool === "polygon" ? (
+                <>
+                  <button
+                    type="button"
+                    className={newRegion ? "option-selected" : ""}
+                    onClick={() => setNewRegion(true)}
+                  >
+                    新建区域
+                  </button>
+                  <button
+                    type="button"
+                    className={!newRegion ? "option-selected" : ""}
+                    disabled={
+                      !selected || getElementGeometry(selected).kind !== "region"
+                    }
+                    onClick={() => setNewRegion(false)}
+                  >
+                    追加区域
+                  </button>
+                  <button
+                    type="button"
+                    className="finish-polygon"
+                    onClick={() => canvasRef.current?.finish()}
+                  >
+                    <Check size={12} />
+                    完成绘制
+                  </button>
+                </>
+              ) : tool === "line" ? (
+                <>
+                  {lineKindOptions.map((opt) => (
+                    <button
+                      type="button"
+                      key={opt.id}
+                      className={lineKind === opt.id ? "option-selected" : ""}
+                      onClick={() => setLineKind(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                  {lineKind === "path" && (
+                    <button
+                      type="button"
+                      className="finish-polygon"
+                      onClick={() => canvasRef.current?.finish()}
+                    >
+                      <Check size={12} />
+                      完成路径
+                    </button>
+                  )}
+                </>
+              ) : tool === "point" ? (
+                <span className="option-tip">
+                  单击画布即可精确定位点坐标，适合“点A”“xx与xx交点”等 Query
+                </span>
+              ) : tool === "brush" || tool === "erase" ? (
+                <>
+                  <span className="option-label">画笔大小</span>
+                  <input
+                    aria-label="画笔大小"
+                    type="range"
+                    min="4"
+                    max="200"
+                    value={brushSize}
+                    onChange={(e) => setBrushSize(Number(e.target.value))}
+                  />
+                  <span className="option-value">{brushSize} px</span>
+                </>
+              ) : (
+                <span className="option-tip">
+                  {selected
+                    ? "拖动节点微调轮廓 / 点 / 线；Shift 加点，Alt 删点"
+                    : "按 2 画区域、3 标点、4 画线，或使用 RefDet 自动预标注"}
+                </span>
+              )}
+              <div className="mask-opacity">
+                <button
+                  type="button"
+                  title="显示 / 隐藏标注层 (M)"
+                  className={!showMasks ? "muted" : ""}
+                  onClick={() => setShowMasks((s) => !s)}
+                >
+                  {showMasks ? <Eye size={13} /> : <EyeOff size={13} />}
+                  <span>图层</span>
+                </button>
+                <input
+                  type="range"
+                  aria-label="Mask 不透明度"
+                  min="0"
+                  max=".8"
+                  step=".05"
+                  value={opacity}
+                  onChange={(e) => setOpacity(Number(e.target.value))}
+                />
+                <span>{Math.round(opacity * 100)}%</span>
+              </div>
+            </div>
+          )}
+
+          <AnnotationCanvas
+            ref={canvasRef}
+            image={image}
+            selectedId={selectedId}
+            tool={tool}
+            lineKind={lineKind}
+            zoom={zoom}
+            opacity={opacity}
+            showMasks={showMasks}
+            brushSize={brushSize}
+            onSelect={setSelectedId}
+            onShape={addShape}
+            onEdit={(id, shapes) =>
+              updateImage((i) => ({
+                ...i,
+                status: "annotating",
+                elements: i.elements.map((e) =>
+                  e.id === id ? { ...e, shapes } : e,
+                ),
+              }))
+            }
+            onZoom={setZoom}
+            onCursor={setCursor}
+            samMode={samMode}
+            samPoints={samPoints}
+            onSamPoints={setSamPoints}
+            samBox={samBox}
+            onSamBox={setSamBox}
+          />
+
+          <div className="workspace-bottom">
+            <div className="canvas-status">
+              <span className="coordinate">
+                <CrosshairIcon />
+                {cursor
+                  ? `${Math.round(cursor.x)}, ${Math.round(cursor.y)}`
+                  : "—, —"}
+              </span>
+              <span className="status-divider" aria-hidden="true" />
+              <span className="status-dims">
+                {image.width} × {image.height} px
+              </span>
+              <span className="status-divider" aria-hidden="true" />
+              <span>
+                <Layers size={13} />
+                {image.elements.filter((e) => e.visible).length} /{" "}
+                {image.elements.length} 图元可见
+              </span>
+            </div>
+            <div className="zoom-controls">
+              <IconButton
+                title="缩小 (-)"
+                disabled={zoom <= 0.25}
+                onClick={() => setZoom((z) => Math.max(0.25, z - 0.1))}
+              >
+                <Minus size={14} />
+              </IconButton>
+              <button
+                type="button"
+                className="zoom-value"
+                title="点击重置缩放 (0)"
+                onClick={() => {
+                  setZoom(1);
+                  canvasRef.current?.resetPan();
+                }}
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <IconButton
+                title="放大 (+)"
+                disabled={zoom >= 4}
+                onClick={() => setZoom((z) => Math.min(4, z + 0.1))}
+              >
+                <Plus size={14} />
+              </IconButton>
+              <IconButton
+                title="适应画布 (0)"
+                onClick={() => {
+                  setZoom(1);
+                  canvasRef.current?.resetPan();
+                }}
+              >
+                <Expand size={14} />
+              </IconButton>
+              <span className="status-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="shortcut-trigger"
+                onClick={() => setModal("help")}
+              >
+                <Keyboard size={13} />
+                <span>快捷键</span>
+                <kbd>?</kbd>
+              </button>
+            </div>
+          </div>
+        </main>
+
+        <aside className="annotation-sidebar" aria-label="Query 与图元检查器">
+          <div className="annotation-tabs">
+            <button
+              type="button"
+              className={rightTab === "queries" ? "selected" : ""}
+              onClick={() => setRightTab("queries")}
+            >
+              <MessageSquareText size={15} />
+              Query 分组<span>{image.expressions.length}</span>
+            </button>
+            <button
+              type="button"
+              className={rightTab === "elements" ? "selected" : ""}
+              onClick={() => setRightTab("elements")}
+            >
+              <Layers size={15} />
+              图元<span>{image.elements.length}</span>
+            </button>
+            <span className="annotation-tab-fill" />
+            <IconButton title="查看 Query 规范与快捷键" onClick={() => setModal("help")}>
+              <CircleHelp size={15} />
+            </IconButton>
+          </div>
+
+          <div className="annotation-scroll">
+            {rightTab === "queries" ? (
+              <div className="query-board">
+                <div className="query-matrix">
+                  <div className="query-matrix-header">
+                    <span>按 Query 形式筛选</span>
+                    {activeQueryFilter !== "all" && (
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => setActiveQueryFilter("all")}
+                      >
+                        显示全部 ({image.expressions.length})
+                      </button>
+                    )}
+                  </div>
+                  {QUERY_GROUPS.map((group) => (
+                    <div key={group.key} className="query-family-row">
+                      <span className="query-family-label">{group.label}</span>
+                      <div className="query-chip-grid">
+                        {QUERY_TYPES.filter((q) => q.group === group.key).map(
+                          (spec) => {
+                            const Icon = queryIcons[spec.key];
+                            const count = expressionsByType[spec.key].length;
+                            const isActive = activeQueryFilter === spec.key;
+                            return (
+                              <button
+                                type="button"
+                                key={spec.key}
+                                className={`query-chip qtype-${spec.key} ${isActive ? "is-active" : ""} ${count > 0 ? "has-items" : ""}`}
+                                onClick={() =>
+                                  setActiveQueryFilter(
+                                    isActive ? "all" : spec.key,
+                                  )
+                                }
+                                title={`${spec.label}：${spec.description}`}
+                              >
+                                <Icon size={12} />
+                                <span>{spec.label}</span>
+                                <b>{count}</b>
+                              </button>
+                            );
+                          },
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="query-sections">
+                  {visibleQuerySpecs.map((spec) => {
+                    const items = expressionsByType[spec.key];
+                    const Icon = queryIcons[spec.key];
+                    return (
+                      <section
+                        key={spec.key}
+                        className={`query-section qtype-${spec.key} ${items.length === 0 ? "is-empty" : ""}`}
+                      >
+                        <header className="query-section-head">
+                          <div className="query-section-title">
+                            <span className={`query-type-icon qtype-${spec.key}`}>
+                              <Icon size={13} />
+                            </span>
+                            <div>
+                              <div className="query-section-name">
+                                <strong>{spec.label}</strong>
+                                <span className="query-section-count">
+                                  {items.length}
+                                </span>
+                              </div>
+                              <p className="query-section-hint">
+                                {spec.shortHint}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="query-section-actions">
+                            {spec.geometry === "point" && (
+                              <button
+                                type="button"
+                                className="mini-draw-btn"
+                                title="在画布上标点"
+                                onClick={() => startGeometry("point")}
+                              >
+                                <Crosshair size={12} />
+                                标点
+                              </button>
+                            )}
+                            {spec.geometry === "line" && (
+                              <button
+                                type="button"
+                                className="mini-draw-btn"
+                                title="在画布上画线"
+                                onClick={() => startGeometry("line", lineKind)}
+                              >
+                                <Spline size={12} />
+                                画线
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="mini-add-btn"
+                              onClick={() => openExpression(null, spec.key)}
+                            >
+                              <Plus size={12} />
+                              添加
+                            </button>
+                          </div>
+                        </header>
+
+                        {items.length > 0 ? (
+                          <div className="expression-list">
+                            {items.map((expression) => (
+                              <ExpressionCard
+                                key={expression.id}
+                                expression={expression}
+                                image={image}
+                                onEdit={() => openExpression(expression)}
+                                onFocusElement={(eid) => setSelectedId(eid)}
+                              />
+                            ))}
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="query-empty-slot"
+                            onClick={() => openExpression(null, spec.key)}
+                          >
+                            <span>
+                              例：{spec.examples.join(" / ")}
+                            </span>
+                            <b>+ 添加</b>
+                          </button>
+                        )}
+                      </section>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="section-heading">
+                  <span>已标注图元</span>
+                  <span className="section-meta">
+                    {image.elements.length} 项
+                  </span>
+                </div>
+                <div className="geometry-quick-bar">
+                  <button
+                    type="button"
+                    onClick={() => startGeometry("polygon")}
+                  >
+                    <Scan size={13} />+ 区域
+                  </button>
+                  <button type="button" onClick={() => startGeometry("point")}>
+                    <Crosshair size={13} />+ 点
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startGeometry("line", lineKind)}
+                  >
+                    <Spline size={13} />+ 线
+                  </button>
+                </div>
+                <div className="element-list">
+                  {image.elements.map((element, i) => {
+                    const geom = getElementGeometry(element);
+                    return (
+                      <div
+                        key={element.id}
+                        className={`element-card ${selectedId === element.id ? "selected" : ""} ${!element.visible ? "is-hidden" : ""}`}
+                        style={
+                          {
+                            "--element-color": element.color,
+                          } as React.CSSProperties
+                        }
+                        onClick={() => {
+                          setSelectedId(element.id);
+                          setNewRegion(false);
+                        }}
+                      >
+                        <span className="element-swatch" aria-hidden="true" />
+                        <span className="element-number">
+                          {String(i + 1).padStart(2, "0")}
+                        </span>
+                        <div className="element-info">
+                          <div className="element-name-row">
+                            <strong>{element.name}</strong>
+                            <span className={`geom-badge geom-${geom.kind}`}>
+                              {geom.badge}
+                            </span>
+                          </div>
+                          <span>
+                            {
+                              image.expressions.filter((e) =>
+                                e.elementIds.includes(element.id),
+                              ).length
+                            }{" "}
+                            条 Query
+                          </span>
+                        </div>
+                        <span
+                          className="element-actions"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <IconButton
+                            title={element.visible ? "隐藏元素" : "显示元素"}
+                            onClick={() =>
+                              updateImage((im) => ({
+                                ...im,
+                                elements: im.elements.map((e) =>
+                                  e.id === element.id
+                                    ? { ...e, visible: !e.visible }
+                                    : e,
+                                ),
+                              }))
+                            }
+                          >
+                            {element.visible ? (
+                              <Eye size={14} />
+                            ) : (
+                              <EyeOff size={14} />
+                            )}
+                          </IconButton>
+                          <div className="menu-container">
+                            <IconButton
+                              title={`操作 ${element.name}`}
+                              onClick={() =>
+                                setElementMenu(
+                                  elementMenu === element.id
+                                    ? null
+                                    : element.id,
+                                )
+                              }
+                            >
+                              <Ellipsis size={15} />
+                            </IconButton>
+                            {elementMenu === element.id && (
+                              <div
+                                className="dropdown element-dropdown"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => duplicateElement(element.id)}
+                                >
+                                  <Copy size={13} />
+                                  复制元素
+                                </button>
+                                {geom.kind === "region" && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedId(element.id);
+                                      setTool("polygon");
+                                      setNewRegion(false);
+                                      setElementMenu(null);
+                                    }}
+                                  >
+                                    <Plus size={13} />
+                                    追加区域
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="danger"
+                                  onClick={() => deleteElement(element.id)}
+                                >
+                                  <Trash2 size={13} />
+                                  删除元素
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+                {!image.elements.length && (
+                  <div className="empty-elements">
+                    <div>
+                      <Scan size={24} />
+                    </div>
+                    <h3>从一个图元开始</h3>
+                    <p>
+                      按 2 绘制多边形区域、按 3 标点、按 4 画线，
+                      <br />
+                      或点击工具栏「RefDet 预标注」自动生成。
+                    </p>
+                  </div>
+                )}
+                {selected && (
+                  <>
+                    <div className="selected-element-properties">
+                      <div className="property-label">
+                        当前图元
+                        <span>
+                          #
+                          {String(
+                            image.elements.indexOf(selected) + 1,
+                          ).padStart(2, "0")}
+                        </span>
+                      </div>
+                      <div className="element-name-field">
+                        <label
+                          className="color-input"
+                          title="修改元素颜色"
+                          style={{ background: selected.color }}
+                        >
+                          <input
+                            aria-label="元素颜色"
+                            type="color"
+                            value={selected.color}
+                            onChange={(e) =>
+                              updateImage((i) => ({
+                                ...i,
+                                elements: i.elements.map((el) =>
+                                  el.id === selected.id
+                                    ? { ...el, color: e.target.value }
+                                    : el,
+                                ),
+                              }))
+                            }
+                          />
+                        </label>
+                        <input
+                          aria-label="元素名称"
+                          key={selected.id + selected.name}
+                          defaultValue={selected.name}
+                          onBlur={(e) => {
+                            const name = e.target.value.trim();
+                            if (name && name !== selected.name)
+                              updateImage((i) => ({
+                                ...i,
+                                elements: i.elements.map((el) =>
+                                  el.id === selected.id ? { ...el, name } : el,
+                                ),
+                              }));
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") e.currentTarget.blur();
+                          }}
+                        />
+                        <Pencil size={12} />
+                      </div>
+                    </div>
+                    <div className="expressions-section">
+                      <div className="section-heading">
+                        <span>
+                          关联 Query <b>{linkedExpressions.length}</b>
+                        </span>
+                        <button
+                          type="button"
+                          className="text-button"
+                          onClick={() => openExpression()}
+                        >
+                          <Plus size={13} />
+                          添加
+                        </button>
+                      </div>
+                      <div className="expression-list">
+                        {linkedExpressions.map((expression) => (
+                          <ExpressionCard
+                            key={expression.id}
+                            expression={expression}
+                            image={image}
+                            onEdit={() => openExpression(expression)}
+                            onFocusElement={(eid) => setSelectedId(eid)}
+                          />
+                        ))}
+                        {!linkedExpressions.length && (
+                          <button
+                            type="button"
+                            className="empty-expression"
+                            onClick={() => openExpression()}
+                          >
+                            <Plus size={15} />
+                            为当前图元添加第一条 Query
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="annotation-footer">
+            <div className="footer-action-row">
+              <button
+                type="button"
+                className="add-element-button"
+                onClick={() =>
+                  openExpression(
+                    null,
+                    activeQueryFilter === "all" ? undefined : activeQueryFilter,
+                  )
+                }
+              >
+                <Plus size={15} />
+                新建 Query
+              </button>
+              <button
+                type="button"
+                className="add-element-button"
+                onClick={() => startGeometry("polygon")}
+              >
+                <Scan size={14} />
+                画区域
+                <kbd>2</kbd>
+              </button>
+            </div>
+            <button
+              type="button"
+              className={`complete-button ${image.status === "done" ? "is-done" : ""}`}
+              onClick={markComplete}
+            >
+              {image.status === "done" ? (
+                <BadgeCheck size={16} />
+              ) : (
+                <Check size={16} />
+              )}{" "}
+              {image.status === "done" ? "已完成 · 重新编辑" : "完成这张图像"}
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        </aside>
+      </div>
+
+      {toast && (
+        <div
+          className={`toast ${toast.error ? "error" : ""}`}
+          role={toast.error ? "alert" : "status"}
+          aria-live={toast.error ? "assertive" : "polite"}
+        >
+          {toast.error ? <CircleHelp size={16} /> : <Check size={16} />}
+          <span>{toast.text}</span>
+          <button
+            type="button"
+            aria-label="关闭提示"
+            onClick={() => setToast(null)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {modal && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !exporting && !runningRefdet)
+              setModal(null);
+          }}
+        >
+          <section
+            className={`modal modal-${modal}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="modal-title"
+          >
+            <div className="modal-heading">
+              <h2 id="modal-title">
+                {
+                  {
+                    help: "Query 标注规范与快捷键",
+                    settings: "服务与存储设置",
+                    export: "导出数据集",
+                    expression: editingExpression
+                      ? "编辑指代 Query"
+                      : "添加指代 Query",
+                    overview: "项目数据概览",
+                    project: "项目设置",
+                    refdet: "RefDet 多形式自动预标注",
+                  }[modal]
+                }
+              </h2>
+              <IconButton
+                title="关闭对话框"
+                disabled={exporting || runningRefdet}
+                onClick={() => setModal(null)}
+              >
+                <X size={20} />
+              </IconButton>
+            </div>
+
+            {modal === "expression" && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  saveExpression();
+                }}
+              >
+                <label className="form-label">Query 形式</label>
+                <div className="modal-query-groups">
+                  {QUERY_GROUPS.map((group) => (
+                    <div key={group.key} className="modal-query-group">
+                      <span className="modal-query-group-title">
+                        {group.label}
+                      </span>
+                      <div className="category-options">
+                        {QUERY_TYPES.filter((q) => q.group === group.key).map(
+                          (spec) => {
+                            const Icon = queryIcons[spec.key];
+                            return (
+                              <button
+                                type="button"
+                                key={spec.key}
+                                className={`qtype-btn qtype-${spec.key} ${activeExprSpec.key === spec.key ? "selected" : ""}`}
+                                onClick={() =>
+                                  selectExpressionCategory(spec.label)
+                                }
+                              >
+                                <Icon size={12} />
+                                {spec.label}
+                              </button>
+                            );
+                          },
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className={`spec-guide-box qtype-${activeExprSpec.key}`}>
+                  <div className="spec-guide-row">
+                    <b>定义</b>
+                    <span>{activeExprSpec.description}</span>
+                  </div>
+                  <div className="spec-guide-row">
+                    <b>预期</b>
+                    <span>{activeExprSpec.expectedOutput}</span>
+                  </div>
+                  <div className="spec-guide-row">
+                    <b>样例</b>
+                    <div className="spec-examples">
+                      {activeExprSpec.examples.map((ex) => (
+                        <button
+                          type="button"
+                          key={ex}
+                          onClick={() => {
+                            if (!expressionText.trim()) setExpressionText(ex);
+                          }}
+                          title="点击填入空白输入框"
+                        >
+                          {ex}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <label className="form-label" htmlFor="expression-text">
+                  Query 文本<span className="required">*</span>
+                </label>
+                <textarea
+                  id="expression-text"
+                  autoFocus
+                  placeholder={`例如：${activeExprSpec.examples[0]}`}
+                  maxLength={1000}
+                  rows={2}
+                  value={expressionText}
+                  onChange={(e) => setExpressionText(e.target.value)}
+                />
+                <div className="textarea-count">
+                  {expressionText.length} / 1000
+                </div>
+
+                {activeExprSpec.key === "no_target" ? (
+                  <div className="no-target-notice">
+                    <Ban size={15} />
+                    <span>
+                      当前为「无目标 / 拒识」样本，预期输出为<strong>没有任何东西</strong>，无需关联任何图元。
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    <label className="form-label">
+                      关联图元
+                      <span className="field-note">
+                        可多选 · 已选择 {expressionLinks.length} 个
+                      </span>
+                    </label>
+                    {sortedLinkElements.length > 0 ? (
+                      <div className="link-options">
+                        {sortedLinkElements.map((e) => {
+                          const geom = getElementGeometry(e);
+                          return (
+                            <label
+                              className={
+                                expressionLinks.includes(e.id) ? "selected" : ""
+                              }
+                              key={e.id}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={expressionLinks.includes(e.id)}
+                                onChange={(event) =>
+                                  setExpressionLinks((ids) =>
+                                    event.target.checked
+                                      ? [...ids, e.id]
+                                      : ids.filter((id) => id !== e.id),
+                                  )
+                                }
+                              />
+                              <span
+                                className="color-dot"
+                                style={{ background: e.color }}
+                              />
+                              <span>{e.name}</span>
+                              <em className={`geom-mini geom-${geom.kind}`}>
+                                {geom.badge}
+                              </em>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="no-elements-cta">
+                        <span>当前图像还没有已标注的图元。</span>
+                        <button
+                          type="button"
+                          className="text-button"
+                          onClick={() => {
+                            setModal(null);
+                            startGeometry(
+                              activeExprSpec.geometry === "point"
+                                ? "point"
+                                : activeExprSpec.geometry === "line"
+                                  ? "line"
+                                  : "polygon",
+                            );
+                          }}
+                        >
+                          先去画布绘制
+                        </button>
+                      </div>
+                    )}
+                    {!expressionLinks.length && sortedLinkElements.length > 0 && (
+                      <p className="field-hint">
+                        非拒识类 Query 需至少关联一个图元。
+                      </p>
+                    )}
+                  </>
+                )}
+
+                <div className="modal-footer">
+                  {editingExpression && (
+                    <button
+                      type="button"
+                      className="button button-danger"
+                      onClick={() => {
+                        updateImage((i) => ({
+                          ...i,
+                          expressions: i.expressions.filter(
+                            (e) => e.id !== editingExpression.id,
+                          ),
+                        }));
+                        setModal(null);
+                        notify("Query 已删除，可通过撤销恢复。");
+                      }}
+                    >
+                      <Trash2 size={14} />
+                      删除
+                    </button>
+                  )}
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => setModal(null)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    className="button button-primary"
+                    disabled={
+                      !expressionText.trim() ||
+                      (activeExprSpec.key !== "no_target" &&
+                        !expressionLinks.length)
+                    }
+                  >
+                    <Check size={14} />
+                    保存 Query
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {modal === "refdet" && (
+              <>
+                <p className="modal-description">
+                  调用后端 <code>RefDetAgent</code>，按选定的 Query 形式自动识别图元（点 / 线 / 区域）并生成对应指代与拒识样本。
+                </p>
+                <label className="form-label">
+                  要生成的 Query 形式
+                  <span className="field-note">
+                    已选 {refdetTypes.length} / {QUERY_TYPES.length}
+                  </span>
+                </label>
+                <div className="link-options">
+                  {QUERY_TYPES.map((spec) => {
+                    const checked = refdetTypes.includes(spec.key);
+                    const Icon = queryIcons[spec.key];
+                    return (
+                      <label
+                        key={spec.key}
+                        className={checked ? "selected" : ""}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setRefdetTypes((prev) =>
+                              e.target.checked
+                                ? [...prev, spec.key]
+                                : prev.filter((k) => k !== spec.key),
+                            )
+                          }
+                        />
+                        <Icon size={12} />
+                        <span>{spec.label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                <label className="form-label" htmlFor="refdet-instruction">
+                  补充指令 <span className="field-note">可选</span>
+                </label>
+                <textarea
+                  id="refdet-instruction"
+                  rows={2}
+                  value={refdetPrompt}
+                  onChange={(e) => setRefdetPrompt(e.target.value)}
+                  placeholder="例如：优先关注物理实验装置部件、几何交点与符号标号"
+                />
+                <div className="relation-explainer">
+                  <Wand2 size={15} />
+                  <span>
+                    生成结果将追加到当前图像中，并自动按 9 类 Query 分组展示，随时可用 ⌘Z 一键撤销。
+                  </span>
+                </div>
+                <div className="modal-footer">
+                  <button
+                    type="button"
+                    className="button button-plain"
+                    onClick={() => {
+                      setModal(null);
+                      showSettings();
+                    }}
+                  >
+                    <Settings2 size={14} />
+                    配置 RefDet 服务
+                  </button>
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    disabled={runningRefdet || !refdetTypes.length}
+                    onClick={() => void executeRefDet()}
+                  >
+                    {runningRefdet ? (
+                      <LoaderCircle className="spin" size={14} />
+                    ) : (
+                      <Wand2 size={14} />
+                    )}
+                    {runningRefdet ? "正在识别…" : "开始预标注"}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {modal === "export" && (
+              <>
+                <p className="modal-description">
+                  导出完整图元（区域 / 点 / 线）、9 类 Query 表达及多对多关联。
+                </p>
+                <label className="form-label">导出范围</label>
+                <div className="scope-options">
+                  <label>
+                    <input
+                      type="radio"
+                      name="scope"
+                      checked={exportScope === "all"}
+                      onChange={() => setExportScope("all")}
+                    />
+                    整个数据集 <span>{project.images.length} 张图像</span>
+                  </label>
+                  <label>
+                    <input
+                      type="radio"
+                      name="scope"
+                      checked={exportScope === "current"}
+                      onChange={() => setExportScope("current")}
+                    />
+                    当前图像 <span>1 张图像</span>
+                  </label>
+                </div>
+                <label className="form-label">文件格式</label>
+                <div className="format-options">
+                  <button
+                    type="button"
+                    className={exportFormat === "zip" ? "selected" : ""}
+                    onClick={() => setExportFormat("zip")}
+                  >
+                    <FolderOpen size={21} />
+                    <strong>RefSeg / RefDet 数据集</strong>
+                    <span>ZIP · 标注 + 图像 + Mask</span>
+                    {exportFormat === "zip" && <Check size={15} />}
+                  </button>
+                  <button
+                    type="button"
+                    className={exportFormat === "json" ? "selected" : ""}
+                    onClick={() => setExportFormat("json")}
+                  >
+                    <FileJson size={21} />
+                    <strong>项目文件</strong>
+                    <span>JSON · 完整项目，可重新导入</span>
+                    {exportFormat === "json" && <Check size={15} />}
+                  </button>
+                </div>
+                {exportFormat === "zip" && (
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={includeMasks}
+                      onChange={(e) => setIncludeMasks(e.target.checked)}
+                    />
+                    <span>
+                      包含每个元素的二值 PNG Mask
+                      <small>原始分辨率，白色前景 / 黑色背景</small>
+                    </span>
+                  </label>
+                )}
+                <div className="export-note">
+                  <ShieldCheck size={17} />
+                  <span>保留多对多关联与拒识空样本，所有图像嵌入项目文件。</span>
+                </div>
+                {exporting && (
+                  <div className="export-progress">
+                    <i style={{ width: `${exportProgress}%` }} />
+                  </div>
+                )}
+                <div className="modal-footer">
+                  <span className="export-total">
+                    {exportScope === "all"
+                      ? totalElements
+                      : image.elements.length}{" "}
+                    个图元 ·{" "}
+                    {exportScope === "all"
+                      ? totalExpressions
+                      : image.expressions.length}{" "}
+                    条 Query
+                  </span>
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    disabled={exporting}
+                    onClick={async () => {
+                      setExporting(true);
+                      setExportProgress(0);
+                      try {
+                        await exportProject(
+                          exportScope === "all"
+                            ? project
+                            : { ...project, images: [image] },
+                          exportFormat,
+                          includeMasks,
+                          setExportProgress,
+                        );
+                        setModal(null);
+                        notify("数据集已导出。");
+                      } catch (error) {
+                        notify(
+                          error instanceof Error ? error.message : "导出失败",
+                          true,
+                        );
+                      } finally {
+                        setExporting(false);
+                      }
+                    }}
+                  >
+                    {exporting ? (
+                      <LoaderCircle className="spin" size={15} />
+                    ) : (
+                      <Download size={15} />
+                    )}{" "}
+                    {exporting ? `正在导出 ${exportProgress}%` : "开始导出"}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {modal === "settings" && (
+              <>
+                <p className="modal-description">
+                  连接数据后端、SAM 分割服务与 RefDet 多模态预标注服务。
+                </p>
+                <div className="settings-section-title">
+                  <Database size={16} />
+                  <strong>数据服务</strong>
+                  <span>FastAPI</span>
+                </div>
+                <label className="form-label" htmlFor="api-url">
+                  后端 API 地址
+                </label>
+                <input
+                  id="api-url"
+                  className="text-input"
+                  value={settingsDraft.apiUrl}
+                  onChange={(e) =>
+                    setSettingsDraft((s) => ({ ...s, apiUrl: e.target.value }))
+                  }
+                  placeholder="/api"
+                />
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.syncEnabled}
+                    onChange={(e) =>
+                      setSettingsDraft((s) => ({
+                        ...s,
+                        syncEnabled: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>
+                    自动同步到后端
+                    <small>本地自动保存始终启用。远端项目需手动载入。</small>
+                  </span>
+                </label>
+
+                <div className="settings-section-title">
+                  <Wand2 size={16} />
+                  <strong>RefDet 多模态模型</strong>
+                  <span>OpenAI Compatible</span>
+                </div>
+                <label className="form-label" htmlFor="refdet-url">
+                  RefDet Base URL <span className="field-note">可选</span>
+                </label>
+                <input
+                  id="refdet-url"
+                  className="text-input"
+                  value={settingsDraft.refdetUrl}
+                  onChange={(e) =>
+                    setSettingsDraft((s) => ({
+                      ...s,
+                      refdetUrl: e.target.value,
+                    }))
+                  }
+                  placeholder="留空使用后端 REFDET_BASE_URL"
+                />
+                <div className="settings-two-col">
+                  <div>
+                    <label className="form-label" htmlFor="refdet-model">
+                      模型名称
+                    </label>
+                    <input
+                      id="refdet-model"
+                      className="text-input"
+                      value={settingsDraft.refdetModel}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          refdetModel: e.target.value,
+                        }))
+                      }
+                      placeholder="gpt-4o"
+                    />
+                  </div>
+                  <div>
+                    <label className="form-label" htmlFor="refdet-key">
+                      API Key <span className="field-note">可选</span>
+                    </label>
+                    <input
+                      id="refdet-key"
+                      type="password"
+                      className="text-input"
+                      value={settingsDraft.refdetApiKey}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          refdetApiKey: e.target.value,
+                        }))
+                      }
+                      placeholder="留空使用后端环境变量"
+                    />
+                  </div>
+                </div>
+
+                <div className="settings-section-title">
+                  <Sparkles size={16} />
+                  <strong>分割推理</strong>
+                  <span>SAM / SAM 2</span>
+                </div>
+                <label className="form-label" htmlFor="sam-url">
+                  SAM 服务地址 <span className="field-note">可选</span>
+                </label>
+                <input
+                  id="sam-url"
+                  className="text-input"
+                  value={settingsDraft.samUrl}
+                  onChange={(e) =>
+                    setSettingsDraft((s) => ({ ...s, samUrl: e.target.value }))
+                  }
+                  placeholder="留空使用后端 SAM_SERVICE_URL 配置"
+                />
+                <div className="settings-test">
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    disabled={testing}
+                    onClick={async () => {
+                      setTesting(true);
+                      try {
+                        const result = await requestAPI(
+                          settingsDraft,
+                          "/health",
+                        );
+                        setTestStatus(
+                          `后端已连接 · SAM ${result.sam_configured ? "已配置" : "未配置"} · RefDet ${result.refdet_configured ? "已配置" : "未配置"}`,
+                        );
+                      } catch {
+                        setTestStatus("连接失败，请检查地址和后端是否启动。");
+                      } finally {
+                        setTesting(false);
+                      }
+                    }}
+                  >
+                    {testing ? (
+                      <LoaderCircle className="spin" size={13} />
+                    ) : (
+                      <Zap size={13} />
+                    )}
+                    测试连接
+                  </button>
+                  <span>{testStatus}</span>
+                </div>
+                <button
+                  type="button"
+                  className="remote-load"
+                  onClick={async () => {
+                    try {
+                      const value = await requestAPI(settingsDraft, "/project");
+                      if (!validateProject(value))
+                        throw new Error("远端没有有效项目");
+                      commit(() => value);
+                      setCurrentId(value.images[0].id);
+                      setSelectedId(value.images[0].elements[0]?.id ?? null);
+                      setModal(null);
+                      notify("已载入后端项目，原项目可通过撤销恢复。");
+                    } catch (error) {
+                      notify(
+                        error instanceof Error ? error.message : "载入失败",
+                        true,
+                      );
+                    }
+                  }}
+                >
+                  <ArrowDownToLine size={14} />
+                  载入后端项目
+                  <ArrowRight size={13} />
+                </button>
+                <div className="modal-footer">
+                  <button
+                    type="button"
+                    className="button button-plain"
+                    onClick={() => setSettingsDraft(defaultSettings)}
+                  >
+                    恢复默认
+                  </button>
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    disabled={!settingsDraft.apiUrl.trim()}
+                    onClick={() => {
+                      const value = {
+                        ...settingsDraft,
+                        apiUrl: settingsDraft.apiUrl.trim(),
+                        samUrl: settingsDraft.samUrl.trim(),
+                        refdetUrl: settingsDraft.refdetUrl.trim(),
+                        refdetApiKey: settingsDraft.refdetApiKey.trim(),
+                        refdetModel: settingsDraft.refdetModel.trim() || "gpt-4o",
+                      };
+                      setSettings(value);
+                      localStorage.setItem(
+                        "grounding-settings",
+                        JSON.stringify(value),
+                      );
+                      setModal(null);
+                      notify("服务设置已保存。");
+                    }}
+                  >
+                    <Check size={14} />
+                    保存设置
+                  </button>
+                </div>
+              </>
+            )}
+
+            {modal === "help" && (
+              <>
+                <p className="modal-description">
+                  支持 9 种显式 Query 形式（点、线、基础类别、文本指代、状态、空间与方位、序数、部件级指代、无目标 / 拒识）。
+                </p>
+                <div className="help-query-table">
+                  {QUERY_TYPES.map((spec) => (
+                    <div key={spec.key} className="help-query-row">
+                      <span className={`category-tag qtype-${spec.key}`}>
+                        {spec.label}
+                      </span>
+                      <div>
+                        <strong>{spec.description}</strong>
+                        <small>
+                          例：{spec.examples.join("、")} · {spec.expectedOutput}
+                        </small>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="keyboard-grid">
+                  {[
+                    ["选择 / 拖动节点", "1"],
+                    ["多边形区域", "2"],
+                    ["点标注", "3"],
+                    ["线标注 (线段/直线/曲线)", "4"],
+                    ["画笔补充", "5"],
+                    ["橡皮擦除", "6"],
+                    ["移动画布", "7 / 空格"],
+                    ["完成绘制", "Enter"],
+                    ["取消绘制", "Esc"],
+                    ["显示 / 隐藏图层", "M"],
+                    ["撤销 / 重做", "⌘Z / ⌘⇧Z"],
+                    ["适应画布", "0"],
+                    ["切换图像", "← / →"],
+                    ["删除元素", "Delete"],
+                  ].map(([name, key]) => (
+                    <div key={name}>
+                      <span>{name}</span>
+                      <kbd>{key}</kbd>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {modal === "overview" && (
+              <>
+                <p className="modal-description">
+                  {project.name} <span className="dot-separator">·</span>{" "}
+                  Referring Detection &amp; Segmentation
+                </p>
+                <div className="overview-stats">
+                  {[
+                    [project.images.length, "项目图像"],
+                    [totalElements, "标注图元"],
+                    [totalExpressions, "指代 Query"],
+                    [
+                      project.images.reduce(
+                        (n, i) =>
+                          n +
+                          i.expressions.filter((e) =>
+                            isNoTargetCategory(e.category),
+                          ).length,
+                        0,
+                      ),
+                      "拒识样本",
+                    ],
+                  ].map(([value, label]) => (
+                    <div key={label}>
+                      <strong>{value}</strong>
+                      <span>{label}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="overview-completion">
+                  <span>完成进度</span>
+                  <b>
+                    {completeCount} / {project.images.length}
+                  </b>
+                </div>
+                <div className="progress-track">
+                  <i
+                    style={{
+                      width: `${(completeCount / project.images.length) * 100}%`,
+                    }}
+                  />
+                </div>
+                <div className="overview-list">
+                  {project.images.map((item) => (
+                    <button
+                      type="button"
+                      key={item.id}
+                      onClick={() => {
+                        switchImage(item.id);
+                        setModal(null);
+                      }}
+                    >
+                      <img src={item.src} alt="" />
+                      <span>
+                        <strong>{item.name}</strong>
+                        <small>
+                          {item.elements.length} 个图元 ·{" "}
+                          {item.expressions.length} 条 Query
+                        </small>
+                      </span>
+                      <span className={`status-pill status-${item.status}`}>
+                        <i aria-hidden="true" />
+                        {statusLabels[item.status]}
+                      </span>
+                      <ChevronRight size={14} />
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {modal === "project" && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!projectName.trim()) return;
+                  commit((p) => ({ ...p, name: projectName.trim() }));
+                  setModal(null);
+                  notify("项目名称已更新。");
+                }}
+              >
+                <p className="modal-description">
+                  管理当前多模态指代标注项目名称。
+                </p>
+                <label className="form-label" htmlFor="project-name">
+                  项目名称
+                </label>
+                <input
+                  id="project-name"
+                  className="text-input"
+                  autoFocus
+                  maxLength={60}
+                  value={projectName}
+                  onChange={(e) => setProjectName(e.target.value)}
+                />
+                <div className="project-type">
+                  <Scan size={20} />
+                  <div>
+                    <strong>Referring Detection &amp; Segmentation</strong>
+                    <span>点 · 线 · 区域多维指代 · 部件级分割 · 拒识样本</span>
+                  </div>
+                  <Check size={17} />
+                </div>
+                <div className="modal-footer">
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => setModal(null)}
+                  >
+                    取消
+                  </button>
+                  <span className="spacer" />
+                  <button
+                    className="button button-primary"
+                    disabled={!projectName.trim()}
+                  >
+                    保存项目
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StudioMark() {
+  return (
+    <svg width="24" height="24" viewBox="0 0 40 40" fill="none">
+      <rect width="40" height="40" rx="10" fill="currentColor" />
+      <path
+        d="M26 12H16a4 4 0 0 0-4 4v9m3 3h9a4 4 0 0 0 4-4v-8M20 20h8v8"
+        stroke="#ffffff"
+        strokeWidth="2.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx="12" cy="28" r="2.3" fill="#8ce8de" />
+    </svg>
+  );
+}
+
+function CrosshairIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+      <path d="M8 1v14M1 8h14" stroke="currentColor" strokeWidth="1.4" />
+      <circle cx="8" cy="8" r="4" stroke="currentColor" strokeWidth="1.4" />
+    </svg>
+  );
+}
+
+function ExpressionCard({
+  expression,
+  image,
+  onEdit,
+  onFocusElement,
+}: {
+  expression: Expression;
+  image: ImageRecord;
+  onEdit: () => void;
+  onFocusElement: (elementId: string) => void;
+}) {
+  const spec = getQuerySpec(expression.category);
+  const isNeg = spec.key === "no_target";
+  const linked = expression.elementIds
+    .map((id) => image.elements.find((e) => e.id === id))
+    .filter((e): e is Element => Boolean(e));
+
+  return (
+    <div
+      className={`expression-card ${!isNeg && !linked.length ? "unlinked" : ""} ${isNeg ? "is-no-target" : ""}`}
+      onClick={onEdit}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onEdit();
+        }
+      }}
+    >
+      <div className="expression-card-top">
+        <span className={`category-tag qtype-${spec.key}`}>{spec.label}</span>
+        <Pencil size={12} />
+      </div>
+      <p>{expression.text}</p>
+      {isNeg ? (
+        <div className="no-target-badge">
+          <Ban size={11} />
+          <span>预期空输出 · 画面中无目标</span>
+        </div>
+      ) : linked.length > 0 ? (
+        <div
+          className="expression-target-pills"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {linked.map((el) => {
+            const geom = getElementGeometry(el);
+            return (
+              <button
+                type="button"
+                key={el.id}
+                className="target-pill"
+                title={`定位到图元「${el.name}」`}
+                onClick={() => onFocusElement(el.id)}
+              >
+                <span
+                  className="color-dot"
+                  style={{ background: el.color }}
+                />
+                <span>{el.name}</span>
+                <em className={`geom-mini geom-${geom.kind}`}>{geom.badge}</em>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="unlinked-note">尚未关联图元 · 点击补全</div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,268 @@
+import JSZip from "jszip";
+import { makeExportMask, uid } from "./model";
+import type {
+  Element,
+  Expression,
+  ImageRecord,
+  Project,
+  QueryTypeKey,
+  Shape,
+} from "./model";
+import type { SamPoint } from "./AnnotationCanvas";
+
+export type Settings = {
+  apiUrl: string;
+  samUrl: string;
+  refdetUrl: string;
+  refdetApiKey: string;
+  refdetModel: string;
+  syncEnabled: boolean;
+};
+
+export const defaultSettings: Settings = {
+  apiUrl: "/api",
+  samUrl: "",
+  refdetUrl: "",
+  refdetApiKey: "",
+  refdetModel: "gpt-4o",
+  syncEnabled: false,
+};
+
+export function getSettings(): Settings {
+  try {
+    return {
+      ...defaultSettings,
+      ...JSON.parse(localStorage.getItem("grounding-settings") ?? "{}"),
+    };
+  } catch {
+    return defaultSettings;
+  }
+}
+
+export async function requestAPI(
+  settings: Settings,
+  path: string,
+  init?: RequestInit,
+) {
+  const response = await fetch(`${settings.apiUrl.replace(/\/$/, "")}${path}`, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
+    signal: AbortSignal.timeout(90000),
+  });
+  if (!response.ok) {
+    let message = `服务请求失败 (${response.status})`;
+    try {
+      const body = await response.json();
+      if (typeof body.detail === "string") message = body.detail;
+    } catch {
+      /* use HTTP status */
+    }
+    throw new Error(message);
+  }
+  return response.json();
+}
+
+export async function predictMask(
+  settings: Settings,
+  image: ImageRecord,
+  points: SamPoint[],
+  box: [number, number, number, number] | null,
+): Promise<Shape[]> {
+  const dataUrl = await imageAsDataURL(image.src);
+  const body = await requestAPI(settings, "/inference/sam", {
+    method: "POST",
+    body: JSON.stringify({
+      image: dataUrl,
+      image_width: image.width,
+      image_height: image.height,
+      points: points.map((p) => ({ x: p.x, y: p.y, label: p.label })),
+      box,
+      service_url: settings.samUrl || undefined,
+    }),
+  });
+  if (
+    !Array.isArray(body.polygons) ||
+    !body.polygons.length ||
+    !body.polygons.every(
+      (polygon: unknown) =>
+        Array.isArray(polygon) &&
+        polygon.length >= 3 &&
+        polygon.every(
+          (p: unknown) =>
+            Array.isArray(p) && p.length === 2 && p.every(Number.isFinite),
+        ),
+    )
+  )
+    throw new Error("SAM 返回结果中没有有效的多边形，请检查服务协议。");
+  return body.polygons.map((polygon: number[][]) => ({
+    kind: "polygon",
+    operation: "add",
+    points: polygon.map(([x, y]) => ({
+      x: Math.max(0, Math.min(image.width, x)),
+      y: Math.max(0, Math.min(image.height, y)),
+    })),
+  }));
+}
+
+export async function runRefDetInference(
+  settings: Settings,
+  image: ImageRecord,
+  queryTypes?: QueryTypeKey[],
+  extraInstruction = "",
+): Promise<{ elements: Element[]; expressions: Expression[] }> {
+  const dataUrl = await imageAsDataURL(image.src);
+  const body = await requestAPI(settings, "/inference/refdet", {
+    method: "POST",
+    body: JSON.stringify({
+      image: dataUrl,
+      image_width: image.width,
+      image_height: image.height,
+      query_types: queryTypes && queryTypes.length ? queryTypes : undefined,
+      extra_instruction: extraInstruction,
+      base_url: settings.refdetUrl || undefined,
+      api_key: settings.refdetApiKey || undefined,
+      model: settings.refdetModel || undefined,
+      color_offset: image.elements.length,
+    }),
+  });
+  if (!Array.isArray(body.elements) || !Array.isArray(body.expressions)) {
+    throw new Error("RefDet 返回格式无效。");
+  }
+  return {
+    elements: body.elements as Element[],
+    expressions: body.expressions as Expression[],
+  };
+}
+
+async function imageAsDataURL(src: string): Promise<string> {
+  if (src.startsWith("data:")) return src;
+  const response = await fetch(src);
+  if (!response.ok) throw new Error("无法读取图像文件");
+  return blobAsDataURL(await response.blob());
+}
+
+export function blobAsDataURL(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error("读取文件失败"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function readImage(file: File): Promise<ImageRecord> {
+  const src = await blobAsDataURL(file);
+  const dimensions = await new Promise<{ width: number; height: number }>(
+    (resolve, reject) => {
+      const image = new Image();
+      image.onload = () =>
+        resolve({ width: image.naturalWidth, height: image.naturalHeight });
+      image.onerror = () => reject(new Error(`无法读取 ${file.name}`));
+      image.src = src;
+    },
+  );
+  if (dimensions.width * dimensions.height > 48000000)
+    throw new Error(`${file.name} 超过 4800 万像素，请缩小后导入。`);
+  return {
+    id: uid(),
+    name: file.name,
+    src,
+    ...dimensions,
+    status: "pending",
+    elements: [],
+    expressions: [],
+  };
+}
+
+export async function exportProject(
+  project: Project,
+  format: "zip" | "json",
+  includeMasks: boolean,
+  onProgress: (n: number) => void,
+) {
+  const portable: Project = structuredClone(project);
+  for (let i = 0; i < portable.images.length; i++) {
+    portable.images[i].src = await imageAsDataURL(portable.images[i].src);
+    onProgress(Math.round(((i + 1) / portable.images.length) * 40));
+  }
+  if (format === "json") {
+    download(
+      new Blob([JSON.stringify(portable, null, 2)], {
+        type: "application/json",
+      }),
+      `${project.name}-project.json`,
+    );
+    return;
+  }
+  const zip = new JSZip();
+  zip.file("project.json", JSON.stringify(portable, null, 2));
+  const images = project.images.map((image) => ({
+    id: image.id,
+    file_name: image.name,
+    width: image.width,
+    height: image.height,
+    status: image.status,
+    elements: image.elements.map((e) => ({
+      id: e.id,
+      name: e.name,
+      color: e.color,
+      shapes: e.shapes,
+      mask: includeMasks ? `masks/${image.id}/${e.id}.png` : undefined,
+    })),
+    expressions: image.expressions,
+  }));
+  zip.file(
+    "annotations.json",
+    JSON.stringify(
+      {
+        version: 1,
+        coordinate_system: "image_pixels",
+        task: "referring_segmentation",
+        images,
+      },
+      null,
+      2,
+    ),
+  );
+  if (includeMasks) {
+    for (const image of project.images) {
+      for (const element of image.elements) {
+        const mask = makeExportMask(element, image.width, image.height);
+        const ctx = mask.getContext("2d")!;
+        const pixels = ctx.getImageData(0, 0, image.width, image.height);
+        for (let j = 0; j < pixels.data.length; j += 4) {
+          const v = pixels.data[j + 3] >= 128 ? 255 : 0;
+          pixels.data[j] = v;
+          pixels.data[j + 1] = v;
+          pixels.data[j + 2] = v;
+          pixels.data[j + 3] = 255;
+        }
+        ctx.putImageData(pixels, 0, 0);
+        const blob = await new Promise<Blob>((resolve, reject) =>
+          mask.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error("Mask 导出失败"))),
+            "image/png",
+          ),
+        );
+        zip.file(`masks/${image.id}/${element.id}.png`, blob);
+      }
+    }
+  }
+  zip.file(
+    "README.txt",
+    "Grounding Studio / Referring Detection & Segmentation Dataset\n\nproject.json: 可在 Grounding Studio 中重新导入的完整项目（含嵌入图像）。\nannotations.json: 图像、元素（支持 polygon / stroke / point / line）、与 9 类 Query 表达的多对多关联（含无目标/拒识空关联）。\nmasks/: 单元素二值 PNG mask，白色为前景、黑色为背景。\n",
+  );
+  const result = await zip.generateAsync({ type: "blob" }, (metadata) =>
+    onProgress(40 + Math.round(metadata.percent * 0.6)),
+  );
+  download(result, `${project.name}-refseg.zip`);
+}
+
+function download(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}

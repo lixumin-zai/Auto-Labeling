@@ -1,0 +1,297 @@
+"""Grounding Studio data API and independent SAM service gateway.
+
+Run: uvicorn main:app --reload --port 8174 (from backend/).
+No model weights or inference runtime are required by this service.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, ConfigDict, model_validator
+
+from refdet import QUERY_TYPE_SPECS, QueryTypeKey, RefDetAgent, RefDetQueryItem
+
+app = FastAPI(title="Grounding Studio", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174").split(","),
+    allow_methods=["GET", "PUT", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+class Point(BaseModel):
+    x: float = Field(allow_inf_nan=False)
+    y: float = Field(allow_inf_nan=False)
+
+
+class Shape(BaseModel):
+    kind: Literal["polygon", "stroke", "point", "line"]
+    points: list[Point] = Field(min_length=1)
+    operation: Literal["add", "subtract"]
+    radius: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    lineKind: Literal["segment", "line", "path"] | None = None
+
+    @model_validator(mode="after")
+    def validate_shape(self):
+        if self.kind == "polygon" and len(self.points) < 3:
+            raise ValueError("A polygon needs at least three vertices")
+        if self.kind == "stroke" and self.radius is None:
+            raise ValueError("A stroke needs a radius")
+        if self.kind == "point" and len(self.points) != 1:
+            raise ValueError("A point needs exactly one coordinate")
+        if self.kind == "line" and len(self.points) < 2:
+            raise ValueError("A line needs at least two vertices")
+        return self
+
+
+class Element(BaseModel):
+    id: str
+    name: str = Field(min_length=1)
+    color: str = Field(pattern=r"^#[\da-fA-F]{6}$")
+    visible: bool
+    shapes: list[Shape]
+
+
+class Expression(BaseModel):
+    id: str
+    text: str = Field(min_length=1, max_length=1000)
+    category: str
+    elementIds: list[str]
+
+
+class ImageRecord(BaseModel):
+    id: str
+    name: str
+    src: str
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    status: Literal["pending", "annotating", "done"]
+    elements: list[Element]
+    expressions: list[Expression]
+
+    @model_validator(mode="after")
+    def validate_image(self):
+        if self.width * self.height > 48_000_000:
+            raise ValueError("Image exceeds 48 megapixels")
+        if not re.match(r"^(data:image/(png|jpeg|webp|gif);base64,|/images/)", self.src):
+            raise ValueError("Image must be an embedded image or bundled sample")
+        ids = {e.id for e in self.elements}
+        if len(ids) != len(self.elements):
+            raise ValueError("Duplicate element IDs")
+        if len({e.id for e in self.expressions}) != len(self.expressions):
+            raise ValueError("Duplicate expression IDs")
+        if any(not set(e.elementIds).issubset(ids) for e in self.expressions):
+            raise ValueError("Expression references an unknown element")
+        return self
+
+
+class Project(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1]
+    name: str = Field(min_length=1, max_length=60)
+    images: list[ImageRecord] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def unique_images(self):
+        if len({image.id for image in self.images}) != len(self.images):
+            raise ValueError("Duplicate image IDs")
+        return self
+
+
+class SamPoint(Point):
+    label: Literal[0, 1] = 1
+
+
+class SamRequest(BaseModel):
+    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image_width: int = Field(gt=0)
+    image_height: int = Field(gt=0)
+    points: list[SamPoint] = Field(default_factory=list, max_length=1000)
+    box: tuple[float, float, float, float] | None = None
+    service_url: str | None = None
+
+    @model_validator(mode="after")
+    def validate_prompts(self):
+        if self.image_width * self.image_height > 48_000_000:
+            raise ValueError("Image exceeds 48 megapixels")
+        if not self.points and self.box is None:
+            raise ValueError("Provide at least one point or a box")
+        for point in self.points:
+            if not 0 <= point.x <= self.image_width or not 0 <= point.y <= self.image_height:
+                raise ValueError("Prompt points must be inside the image")
+        if self.box is not None:
+            x1, y1, x2, y2 = self.box
+            if not all(math.isfinite(v) for v in self.box) or not (0 <= x1 < x2 <= self.image_width and 0 <= y1 < y2 <= self.image_height):
+                raise ValueError("Invalid prompt box")
+        return self
+
+
+class SamResponse(BaseModel):
+    polygons: list[list[tuple[float, float]]]
+    score: float | None = None
+
+    @model_validator(mode="after")
+    def validate_polygons(self):
+        if not self.polygons or any(len(polygon) < 3 for polygon in self.polygons):
+            raise ValueError("SAM must return at least one valid polygon")
+        if any(not math.isfinite(v) for polygon in self.polygons for point in polygon for v in point):
+            raise ValueError("Polygon coordinates must be finite")
+        return self
+
+
+class RefDetRequest(BaseModel):
+    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image_width: int = Field(gt=0)
+    image_height: int = Field(gt=0)
+    query_types: list[QueryTypeKey] | None = None
+    extra_instruction: str = Field(default="", max_length=1000)
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    color_offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def validate_dimensions(self):
+        if self.image_width * self.image_height > 48_000_000:
+            raise ValueError("Image exceeds 48 megapixels")
+        return self
+
+
+class RefDetAPIResponse(BaseModel):
+    items: list[RefDetQueryItem]
+    elements: list[Element]
+    expressions: list[Expression]
+
+
+@contextmanager
+def database():
+    path = Path(os.getenv("GROUNDING_DATABASE", str(Path(__file__).parent / "data" / "grounding.sqlite3")))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=10)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        yield db
+        db.commit()
+    finally:
+        db.close()
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "version": "1.0.0",
+        "sam_configured": bool(os.getenv("SAM_SERVICE_URL")),
+        "refdet_configured": bool(os.getenv("REFDET_BASE_URL")),
+        "storage": "sqlite",
+    }
+
+
+@app.get("/api/query-schema")
+def query_schema():
+    return {"query_types": [spec.model_dump() for spec in QUERY_TYPE_SPECS]}
+
+
+@app.get("/api/project", response_model=Project)
+def get_project():
+    with database() as db:
+        row = db.execute("SELECT content FROM projects WHERE id = 'current'").fetchone()
+    if row is None:
+        raise HTTPException(404, "后端还没有项目。请先启用自动同步保存一个项目。")
+    return json.loads(row[0])
+
+
+@app.put("/api/project")
+def put_project(project: Project):
+    now = datetime.now(timezone.utc).isoformat()
+    with database() as db:
+        db.execute("INSERT INTO projects (id, content, updated_at) VALUES ('current', ?, ?) ON CONFLICT(id) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at", (project.model_dump_json(), now))
+    return {"saved": True, "updated_at": now, "images": len(project.images)}
+
+
+@app.post("/api/inference/sam", response_model=SamResponse)
+async def segment(request: SamRequest):
+    """Replace this adapter to integrate a SAM service with another wire format.
+
+    Forwarded input: image data URL, original dimensions, points, box.
+    Expected output: {polygons: [[[x, y], ...], ...], score?: number}.
+    Coordinates are original image pixels, with origin at top left.
+    """
+    endpoint = request.service_url or os.getenv("SAM_SERVICE_URL", "")
+    if not endpoint:
+        raise HTTPException(503, "尚未配置 SAM 服务。请在服务设置中填写地址，或配置后端 SAM_SERVICE_URL。")
+    if not endpoint.startswith(("http://", "https://")):
+        raise HTTPException(422, "SAM 服务地址必须以 http:// 或 https:// 开头。")
+    headers = {}
+    if key := os.getenv("SAM_API_KEY"):
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        async with httpx.AsyncClient(timeout=75) as client:
+            response = await client.post(endpoint, json=request.model_dump(exclude={"service_url"}), headers=headers)
+            response.raise_for_status()
+            return SamResponse.model_validate(response.json())
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "SAM 服务响应超时，请稍后重试。") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "SAM 服务连接失败，请检查服务地址与运行状态。") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(502, "SAM 返回格式无效，需要 polygons: [[[x,y],...],...]。") from exc
+
+
+@app.post("/api/inference/refdet", response_model=RefDetAPIResponse)
+async def run_refdet(request: RefDetRequest):
+    """Run multimodal RefDet agent across the 9 explicit query forms."""
+    base_url = (request.base_url or os.getenv("REFDET_BASE_URL", "")).strip()
+    if not base_url:
+        raise HTTPException(503, "尚未配置 RefDet 服务。请在服务设置中填写地址，或配置后端 REFDET_BASE_URL。")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(422, "RefDet 服务地址必须以 http:// 或 https:// 开头。")
+    api_key = (request.api_key or os.getenv("REFDET_API_KEY", "")).strip()
+    model = (request.model or os.getenv("REFDET_MODEL", "gpt-4o")).strip() or "gpt-4o"
+
+    agent = RefDetAgent(base_url=base_url, api_key=api_key, model=model)
+    try:
+        result = await agent.adetect(
+            image=request.image,
+            query_types=request.query_types,
+            extra_instruction=request.extra_instruction,
+        )
+        converted = result.to_studio_annotations(
+            image_width=request.image_width,
+            image_height=request.image_height,
+            color_offset=request.color_offset,
+        )
+        return RefDetAPIResponse(
+            items=result.items,
+            elements=[Element.model_validate(el) for el in converted["elements"]],
+            expressions=[Expression.model_validate(ex) for ex in converted["expressions"]],
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "RefDet 服务响应超时，请稍后重试。") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "RefDet 服务连接失败，请检查服务地址、模型名与密钥。") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(502, f"RefDet 返回格式无法解析：{exc}") from exc
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "main:app",
+        host=os.getenv("SERVER_HOST", "0.0.0.0"),
+        port=int(os.getenv("SERVER_PORT", "12000")),
+        workers=1,
+    )
