@@ -71,18 +71,24 @@ async def run_batch(args: argparse.Namespace) -> None:
         raw_keys = [k.strip() for k in args.query_types.split(",") if k.strip()]
         query_types = [k for k in raw_keys if k in QUERY_SPEC_BY_KEY]  # type: ignore[misc]
 
-    harness = AutoLabelHarness.from_env(sam2_url=args.sam2_url)
+    harness = AutoLabelHarness.from_env(
+        model=args.model,
+        sam2_url=args.sam2_url,
+        segment_image_url=args.segment_image_url,
+    )
     cfg = HarnessConfig(
         query_types=query_types,
         max_queries=args.max_queries,
         max_turns=args.max_turns,
         max_cost_cny=args.max_cost_per_image,
         enable_sam2=not args.no_sam2,
+        enable_segment_image=not args.no_segment_image,
         enable_code_exec=not args.no_code_exec,
         enable_vlm_polygon=not args.no_vlm_polygon,
         enable_crop_zoom=not args.no_crop_zoom,
         enable_visual_inspect=not args.no_visual_inspect,
         sam2_url=args.sam2_url,
+        segment_image_url=args.segment_image_url,
         extra_instruction=args.instruction,
     )
 
@@ -105,7 +111,7 @@ async def run_batch(args: argparse.Namespace) -> None:
 
     t_batch_start = time.perf_counter()
     print(
-        f"[BatchLabel] Start: {len(image_paths)} images | concurrency={args.concurrency} | "
+        f"[BatchLabel] Start: {len(image_paths)} images | model={harness.vlm.model} | concurrency={args.concurrency} | "
         f"max_turns={cfg.max_turns} | max_cost/img=¥{cfg.max_cost_cny:.2f} | "
         f"max_total=¥{args.max_total_cost:.2f} | resume={args.resume}",
         flush=True,
@@ -210,6 +216,7 @@ async def run_batch(args: argparse.Namespace) -> None:
 
     summary = {
         "input": str(input_path),
+        "model": harness.vlm.model,
         "total_images": len(image_paths),
         "succeeded": batch_state["succeeded"],
         "resumed": batch_state["resumed"],
@@ -249,6 +256,7 @@ def main() -> None:
     parser.add_argument("input", help="Directory of images, single image, or .txt manifest file")
     parser.add_argument("--output-dir", "-o", default="batch_output", help="Output directory")
     parser.add_argument("--project-name", default="批量自动标注项目", help="Project name inside project.json")
+    parser.add_argument("--model", default=None, help="Override VLM model ID, e.g. doubao-seed-2-1-pro-260915 or gemini-4-hydrogen")
     parser.add_argument("--concurrency", "-c", type=int, default=2, help="Parallel images to process")
     parser.add_argument("--limit", type=int, default=0, help="Process only the first N images (0 = all)")
     parser.add_argument("--resume", action="store_true", help="Skip already-completed images via checkpoint")
@@ -258,7 +266,9 @@ def main() -> None:
     parser.add_argument("--max-total-cost", type=float, default=20.0, help="Max total RMB cost for whole batch")
     parser.add_argument("--query-types", default="", help="Comma-separated query keys, e.g. point,line,part,no_target")
     parser.add_argument("--sam2-url", default=None, help="Optional SAM2 HTTP endpoint")
+    parser.add_argument("--segment-image-url", default=None, help="Optional /segment/image HTTP endpoint")
     parser.add_argument("--no-sam2", action="store_true")
+    parser.add_argument("--no-segment-image", action="store_true")
     parser.add_argument("--no-code-exec", action="store_true")
     parser.add_argument("--no-vlm-polygon", action="store_true")
     parser.add_argument("--no-crop-zoom", action="store_true")

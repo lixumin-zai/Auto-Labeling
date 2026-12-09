@@ -1,0 +1,20 @@
+{
+  "name": "grounding-studio-local",
+  "interface": {
+    "displayName": "Grounding Studio 本地插件"
+  },
+  "plugins": [
+    {
+      "name": "grounding-studio",
+      "source": {
+        "source": "local",
+        "path": "./plugins/grounding-studio"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -9,7 +9,7 @@
 相比把所有目标都硬编码交给 SAM 或用固定线性流水线“一锤子买卖”，本 Harness 采用受 `pi-agent-core` 启发的极简闭环设计：
 
 1. **真实多轮工具闭环**：核心就是一个透明可控的 `while turn < max_turns and cost < max_cost_cny:` 循环，每一轮由多模态模型基于当前状态自主决定下一步动作（并行发出一个或多个 OpenAI Function Calling 工具调用）。
-2. **SAM2 只是可选工具之一**：模型按目标形态自主选择最合适的几何生成方式——自然复杂物体用 `run_sam2`，规则几何/曲线/交点用 `run_python` 几何代码沙箱，文本/矩形物体用 `bbox_direct`，不规则局部部件可用 `vlm_polygon` 或先 `crop_zoom` 放大再标。
+2. **模型自主选择分割接口**：按类别/描述寻找目标可用 `run_segment_image`，已有目标框可用 `run_sam2`，两者无固定调用顺序；还可选择 `run_python` 几何代码沙箱、`bbox_direct`、`vlm_polygon`，或先 `crop_zoom` 放大再标。
 3. **视觉闭环自检与自修**：模型可以调用 `render_and_verify(visual_inspect=true)` 将所有当前标注叠加画回原图，作为下一轮多模态观察图自行肉眼审图；同时几何沙箱报错或校验错误都会直接以工具结果回传给模型，驱动模型在下一轮自动修正。
 4. **成本可见、预算硬止损**：所有调用按「未命中输入 / 前缀缓存命中 / 输出」三档单价精确记账，超过 `max_cost_cny` 或 `max_turns` 自动优雅汇总已有标注。
 
@@ -28,7 +28,7 @@
                 │                                                 │
     ┌───────────┴──────────────────────────────────────┐          │
     │ 1) save_description + plan_queries (首轮并行)     │          │
-    │ 2) 按需调用 crop_zoom / run_python / run_sam2     │          │
+    │ 2) 按需调用 crop_zoom / run_python / 分割工具     │          │
     │ 3) upsert_annotation 写入或覆盖修复单条 Query     │          │
     │ 4) render_and_verify 规则校验 + 叠加回图肉眼核查  │          │
     │ 5) 发现偏框/报错/漏标 ────────────────────────────┼──────────┘
@@ -38,11 +38,11 @@
     [最终确定性规则校验 → 输出 Studio 图元 / Query / 描述 / 成本报告]
 ```
 
-> 所有工具入参均采用 **0–1000 归一化显式命名坐标**（`{"xmin", "ymin", "xmax", "ymax"}` 与 `{"x", "y"}`），避免不同模型在数组顺序 `[ymin, xmin, ...]` 与 `[xmin, ymin, ...]` 上产生 X/Y 轴转置错误；Harness 内部自动换算为原图像素坐标并执行边界裁剪。
+> 所有工具入参均采用 **0–1000 归一化显式命名坐标**（`{"xmin", "ymin", "xmax", "ymax"}` 与 `{"x", "y"}`），Harness 自动换算为原图像素；新的 SAM2 接口会拒绝越界/颠倒框，返回模型修正。
 
 ---
 
-## 3. 8 个核心工具说明
+## 3. 9 个核心工具说明
 
 | 工具名 | 作用 | 关键入参 | 返回与视觉反馈 |
 | --- | --- | --- | --- |
@@ -50,7 +50,8 @@
 | `plan_queries` | 登记本次要标注的 Query 清单 | `queries: [{query_id, query_type, query, hint?}]` | 自动过滤非法或废弃类别（如 `外观属性`、`功能与常识推理`），返回已接受列表 |
 | `crop_zoom` | 裁切并放大图像局部细节 | `bbox: {xmin, ymin, xmax, ymax}`, `reason?` | 将放大后的局部 JPEG 作为下一轮多模态观察图回传，并在前端实时展示缩略图 |
 | `run_python` | 在安全 AST 沙箱中执行纯 Python 几何代码 | `code`, `bbox?`（自动转为像素 tuple 注入）, `label?` | 返回 `geometry_ref`（如 `geom_1`）供 `upsert_annotation` 引用；代码报错直接返回错误信息供模型自修 |
-| `run_sam2` | 按需调用外部 SAM2 HTTP 服务提取像素级 Mask | `bbox?`, `points?: [{x, y, label}]`, `label?` | 仅当配置了 `SAM_SERVICE_URL` 且启用时暴露；返回 `geometry_ref`（如 `sam_1`）与顶点数/得分 |
+| `run_sam2` | 按已定位框调用外部 SAM2 提取 Mask | `bbox`, `label?`（旧服务还支持 `points`） | 配置了 `SGLANG_URL` 或 `SAM_SERVICE_URL` 且启用时暴露；返回 `geometry_ref`（如 `sam_1`）与 mask 质量分数 |
+| `run_segment_image` | 按类别/自然语言描述定位并分割所有匹配实例 | `text`, `mask_threshold?`, `polygon_epsilon?`, `max_new_tokens?` | 配置了 `SGLANG_URL` / `SEGMENT_IMAGE_URL` 或新 SAM2 地址且启用时暴露；每个非空实例返回独立 `geometry_ref`，模型自主选择后引用 |
 | `upsert_annotation` | 写入或覆盖修复某条 Query 的标注 | `query_id`, `targets: [{label, tool?, geometry_ref?, bbox?, polygon?, point?, points?, line_kind?}]` | 同一 `query_id` 重复写入自动计入 `repair_count`；`no_target` 传 `targets: []` |
 | `render_and_verify` | 执行确定性规则校验并渲染叠加自检图 | `visual_inspect?: boolean`（默认 `true`） | 返回所有 error/warning 诊断列表，并将带 `q1/q2/...` 标签的叠加渲染图回传给模型自查 |
 | `finish` | 申请结束当前图像标注 | `summary?` | 若尚未保存描述、未规划 Query 或仍存在 `error` 级校验问题，会拒绝结束并告知模型先修复 |
@@ -64,6 +65,7 @@
 | 工具标识 | 前端显示 | 适用场景 |
 | --- | --- | --- |
 | `sam2_box` / `sam2_point` | SAM2 框分割 / 点分割 | 复杂不规则自然物体或粘连边缘（配置了 SAM2 服务时按需调用） |
+| `segment_image` | 文本分割 | 按类别或描述查找未知位置目标、多个同类实例；保留孔洞和不连通区域 |
 | `code_exec` | Python 几何代码 | 圆形/椭圆器皿、圆角矩形、正多边形、弧线、贝塞尔路径、直线精确交点 |
 | `vlm_polygon` | VLM 轮廓描边 | 贴合语义边界的中等多边形轮廓，或精细局部部件（`part`） |
 | `bbox_direct` | 紧致 BBox | 文本区域（`text_ref`）、矩形仪器/看板/书本等轴对齐目标 |
@@ -101,17 +103,22 @@
 
 ## 6. 豆包计价、前缀缓存与性能调优
 
-### 计价配置（`.env`）
+### 计价与多模型汇率配置（`.env`）
 
 ```dotenv
 REFDET_PRICE_INPUT_PER_M=4.8
 REFDET_PRICE_OUTPUT_PER_M=24.0
 REFDET_PRICE_CACHE_HIT_PER_M=1.2
 REFDET_CURRENCY=CNY
+# 美元计费模型折算人民币汇率（默认 6.7）
+USD_TO_CNY_RATE=6.7
 ```
 
+- 内置模型与自动人民币换算（统一按 `¥` 记账与展示）：
+  - `doubao-seed-2-1-pro-260915`：输入 `¥4.8/M`、缓存命中 `¥1.2/M`、输出 `¥24.0/M`。
+  - `gemini-4-hydrogen`（全模态、1M 上下文、64K 输出）：输入 `$1.05/M`、缓存命中 `$0.053/M`、输出 `$5.25/M`，乘以 `USD_TO_CNY_RATE`（默认 `6.7`）折算为 `¥7.035 / ¥0.3551 / ¥35.175 / 百万tok`。
 - Harness 会自动解析接口返回的 `usage.prompt_tokens_details.cached_tokens`（兼容 `cached_prompt_tokens` 字段）。
-- 在多轮工具循环中，前序系统提示词、图像与历史工具调用作为共享前缀，实测豆包 `doubao-seed-2-1-pro-260915` 缓存命中率可达 **50%–65%**，大幅降低多轮迭代成本。
+- 在多轮工具循环中，前序系统提示词、图像与历史工具调用作为共享前缀，实测缓存命中率可达 **50%–65%**，大幅降低多轮迭代成本。
 
 ### 思考模型延迟调优
 
@@ -165,6 +172,7 @@ npm run batch-label -- ./image_list.txt \
 | `input`（位置参数） | 必填 | 图片目录（递归查找）、单张图片路径或 `.txt` 路径清单 |
 | `--output-dir`, `-o` | `batch_output` | 批量输出目录 |
 | `--project-name` | `批量自动标注项目` | 写入 `project.json` 的项目名称 |
+| `--model` | 读取 `.env` | 指定推理模型 ID（如 `doubao-seed-2-1-pro-260915` 或 `gemini-4-hydrogen`），自动匹配对应人民币单价 |
 | `--concurrency`, `-c` | `2` | 并发处理图像数 |
 | `--limit` | `0` | 仅处理前 N 张图像（`0` 表示全部，适合先小样本试跑） |
 | `--resume` | `false` | 开启断点续跑：跳过 `records/` 中已成功落盘的图像，不重复付费 |
@@ -174,6 +182,8 @@ npm run batch-label -- ./image_list.txt \
 | `--max-total-cost` | `20.0` | 整批人民币总预算上限（¥），触顶后自动停止调度新图像 |
 | `--query-types` | 全部 9 类 | 逗号分隔的启用品类 key，如 `point,line,part,no_target` |
 | `--sam2-url` | 读取 `.env` | 覆盖 `SAM_SERVICE_URL` |
+| `--segment-image-url` | 读取 `.env` | 覆盖 `SEGMENT_IMAGE_URL` |
+| `--no-segment-image` | 默认启用 | 禁用模型调用文本分割工具 |
 | `--no-sam2` / `--no-code-exec` / `--no-vlm-polygon` / `--no-crop-zoom` / `--no-visual-inspect` | 均启用 | 按需关闭对应 Agent 工具 |
 | `--instruction` | `""` | 追加给每张图像的额外领域指令 |
 

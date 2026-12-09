@@ -26,7 +26,15 @@ from harness import (
     AutoLabelHarness,
     HarnessConfig,
     HarnessRunResult,
-    Sam2HttpAdapter,
+    _make_sam2_adapter,
+    ingest_image,
+)
+from segmentation import (
+    ImageSegmentationHttpAdapter,
+    SglangSam2HttpAdapter,
+    is_sglang_sam2,
+    resolve_segmentation_urls,
+    segmentation_api_key,
 )
 from refdet import (
     QUERY_TYPE_SPECS,
@@ -34,8 +42,11 @@ from refdet import (
     QueryTypeKey,
     RefDetAgent,
     RefDetQueryItem,
+    get_model_presets,
     load_dotenv_files,
     load_pricing_from_env,
+    load_usd_to_cny_rate,
+    resolve_pricing_for_model,
 )
 
 load_dotenv_files()
@@ -160,13 +171,19 @@ class SamRequest(BaseModel):
 
 class SamResponse(BaseModel):
     polygons: list[list[tuple[float, float]]]
+    polygon_holes: list[list[list[tuple[float, float]]]] = Field(default_factory=list)
     score: float | None = None
 
     @model_validator(mode="after")
     def validate_polygons(self):
         if not self.polygons or any(len(polygon) < 3 for polygon in self.polygons):
             raise ValueError("SAM must return at least one valid polygon")
-        if any(not math.isfinite(v) for polygon in self.polygons for point in polygon for v in point):
+        if self.polygon_holes and len(self.polygon_holes) != len(self.polygons):
+            raise ValueError("SAM holes must correspond to polygon exteriors")
+        rings = self.polygons + [hole for holes in self.polygon_holes for hole in holes]
+        if any(len(ring) < 3 for ring in rings):
+            raise ValueError("SAM holes need at least three vertices")
+        if any(not math.isfinite(v) for polygon in rings for point in polygon for v in point):
             raise ValueError("Polygon coordinates must be finite")
         return self
 
@@ -207,6 +224,7 @@ class HarnessRequest(BaseModel):
     max_turns: int = Field(default=12, ge=2, le=30)
     max_cost_cny: float = Field(default=1.0, ge=0.01, le=50.0)
     enable_sam2: bool = True
+    enable_segment_image: bool = True
     enable_code_exec: bool = True
     enable_vlm_polygon: bool = True
     enable_crop_zoom: bool = True
@@ -218,6 +236,7 @@ class HarnessRequest(BaseModel):
     api_key: str | None = None
     model: str | None = None
     sam2_url: str | None = None
+    segment_image_url: str | None = None
     color_offset: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
@@ -243,13 +262,33 @@ def database():
 
 @app.get("/api/health")
 def health():
+    default_model = (
+        os.getenv("REFDET_MODEL", "doubao-seed-2-1-pro-260915").strip()
+        or "doubao-seed-2-1-pro-260915"
+    )
     return {
         "status": "ok",
         "version": "1.0.0",
-        "sam_configured": bool(os.getenv("SAM_SERVICE_URL")),
+        "sam_configured": bool(os.getenv("SAM_SERVICE_URL") or os.getenv("SGLANG_URL") or os.getenv("SEGMENT_IMAGE_URL")),
+        "segment_image_configured": bool(os.getenv("SEGMENT_IMAGE_URL") or os.getenv("SGLANG_URL") or is_sglang_sam2(os.getenv("SAM_SERVICE_URL", ""))),
         "refdet_configured": bool(os.getenv("REFDET_BASE_URL")),
-        "pricing": load_pricing_from_env().model_dump(),
+        "default_model": default_model,
+        "usd_to_cny_rate": load_usd_to_cny_rate(),
+        "pricing": resolve_pricing_for_model(default_model).model_dump(),
         "storage": "sqlite",
+    }
+
+
+@app.get("/api/models")
+def list_models():
+    """Return available multimodal model presets with CNY pricing converted via USD_TO_CNY_RATE."""
+    presets = get_model_presets()
+    default_model = next((p.id for p in presets if p.is_default), presets[0].id if presets else "")
+    return {
+        "default_model": default_model,
+        "usd_to_cny_rate": load_usd_to_cny_rate(),
+        "currency": "CNY",
+        "models": [p.model_dump() for p in presets],
     }
 
 
@@ -283,11 +322,29 @@ async def segment(request: SamRequest):
     Expected output: {polygons: [[[x, y], ...], ...], score?: number}.
     Coordinates are original image pixels, with origin at top left.
     """
-    endpoint = request.service_url or os.getenv("SAM_SERVICE_URL", "")
+    try:
+        endpoint, _ = resolve_segmentation_urls(request.service_url)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if not endpoint:
         raise HTTPException(503, "尚未配置 SAM 服务。请在服务设置中填写地址，或配置后端 SAM_SERVICE_URL。")
     if not endpoint.startswith(("http://", "https://")):
         raise HTTPException(422, "SAM 服务地址必须以 http:// 或 https:// 开头。")
+    if is_sglang_sam2(endpoint):
+        if request.points or request.box is None:
+            raise HTTPException(422, "当前 /segment/sam2 接口仅支持框提示，请切换到框选并清除正负点。")
+        try:
+            image = await ingest_image(request.image, width=request.image_width, height=request.image_height)
+            result = await SglangSam2HttpAdapter(endpoint, segmentation_api_key(endpoint)).segment(image, box=request.box)
+            if not result.polygons:
+                raise ValueError("SAM2 返回空掩码，请调整框选区域")
+            return SamResponse(polygons=result.polygons, polygon_holes=result.polygon_holes, score=result.score)
+        except httpx.TimeoutException as exc:
+            raise HTTPException(504, "SAM2 服务响应超时，请稍后重试。") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, "SAM2 服务连接失败，请检查服务地址。") from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(502, f"SAM2 分割失败：{exc}") from exc
     headers = {}
     if key := os.getenv("SAM_API_KEY"):
         headers["Authorization"] = f"Bearer {key}"
@@ -349,14 +406,16 @@ def _build_harness_runtime(request: HarnessRequest) -> tuple[AutoLabelHarness, H
         raise HTTPException(422, "模型服务地址必须以 http:// 或 https:// 开头。")
     api_key = (request.api_key or os.getenv("REFDET_API_KEY", "")).strip()
     model = (request.model or os.getenv("REFDET_MODEL", "gpt-4o")).strip() or "gpt-4o"
-    sam2_url = (request.sam2_url or os.getenv("SAM_SERVICE_URL", "")).strip()
-    sam2_key = os.getenv("SAM_API_KEY", "").strip()
-    if sam2_url and not sam2_url.startswith(("http://", "https://")):
-        raise HTTPException(422, "SAM2 服务地址必须以 http:// 或 https:// 开头。")
+    try:
+        sam2_url, segment_image_url = resolve_segmentation_urls(request.sam2_url, request.segment_image_url)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    sam2_key = segmentation_api_key(sam2_url)
 
     vlm = RefDetAgent(base_url=base_url, api_key=api_key, model=model)
-    sam2 = Sam2HttpAdapter(sam2_url, sam2_key) if (request.enable_sam2 and sam2_url) else None
-    harness = AutoLabelHarness(vlm=vlm, sam2=sam2)
+    sam2 = _make_sam2_adapter(sam2_url, sam2_key) if (request.enable_sam2 and sam2_url) else None
+    segment_image = ImageSegmentationHttpAdapter(segment_image_url, segmentation_api_key(segment_image_url)) if (request.enable_segment_image and segment_image_url) else None
+    harness = AutoLabelHarness(vlm=vlm, sam2=sam2, segment_image=segment_image)
     cfg = HarnessConfig(
         query_types=request.query_types,
         extra_instruction=request.extra_instruction,
@@ -364,12 +423,14 @@ def _build_harness_runtime(request: HarnessRequest) -> tuple[AutoLabelHarness, H
         max_turns=request.max_turns,
         max_cost_cny=request.max_cost_cny,
         enable_sam2=request.enable_sam2,
+        enable_segment_image=request.enable_segment_image,
         enable_code_exec=request.enable_code_exec,
         enable_vlm_polygon=request.enable_vlm_polygon,
         enable_crop_zoom=request.enable_crop_zoom,
         enable_visual_inspect=request.enable_visual_inspect,
         sam2_url=sam2_url or None,
         sam2_api_key=sam2_key or None,
+        segment_image_url=segment_image_url or None,
         fallback_to_bbox=request.fallback_to_bbox,
         enable_vlm_verify=request.enable_vlm_verify,
         drop_failed=request.drop_failed,

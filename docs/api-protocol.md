@@ -10,7 +10,8 @@
 
 | 方法 | 路径 | Content-Type | 用途 |
 | --- | --- | --- | --- |
-| `GET` | `/api/health` | `application/json` | 返回服务状态、`sam_configured`、`refdet_configured` 与当前 `pricing` |
+| `GET` | `/api/health` | `application/json` | 返回服务状态、`sam_configured`、`segment_image_configured`、`refdet_configured`、`default_model`、`usd_to_cny_rate` 与当前 `pricing` |
+| `GET` | `/api/models` | `application/json` | 返回可选模型预设列表（`doubao-seed-2-1-pro-260915`、`gemini-4-hydrogen` 等）及按 `USD_TO_CNY_RATE` 折算后的人民币单价 |
 | `GET` | `/api/query-schema` | `application/json` | 返回 9 类显式 Query 标注规范（`query_types[]`） |
 | `GET` | `/api/project` | `application/json` | 读取 SQLite 持久化项目（尚无项目时返回 `404`） |
 | `PUT` | `/api/project` | `application/json` | 校验多对多引用完整性并保存完整项目 |
@@ -39,6 +40,7 @@
   "max_turns": 12,
   "max_cost_cny": 1.0,
   "enable_sam2": true,
+  "enable_segment_image": true,
   "enable_code_exec": true,
   "enable_vlm_polygon": true,
   "enable_crop_zoom": true,
@@ -50,11 +52,12 @@
   "base_url": null,
   "api_key": null,
   "model": null,
-  "sam2_url": null
+  "sam2_url": null,
+  "segment_image_url": null
 }
 ```
 
-> `base_url` / `api_key` / `model` / `sam2_url` 留空或省略时，自动读取后端 `.env` 中的配置。
+> `base_url` / `api_key` / `model` / `sam2_url` / `segment_image_url` 留空或省略时，自动读取后端 `.env` 中的配置。两个分割工具分别由 `enable_sam2` 和 `enable_segment_image` 控制，默认均启用；只有配置了地址的工具才会向模型暴露。
 
 ### NDJSON 响应事件协议
 
@@ -64,7 +67,8 @@
 | --- | --- | --- |
 | `start` | 图像载入完成、启动循环前 | `image` (`id/name/width/height`), `max_turns`, `max_cost_cny`, `pricing`, `model` |
 | `turn_start` | 每轮调用 VLM 之前 | `turn`, `max_turns`, `cumulative_cost` |
-| `assistant_response` | 收到模型本轮回复后 | `turn`, `assistant_note`, `tool_count`, `turn_cost`, `cumulative_cost`, `prompt_tokens`, `uncached_input_tokens`, `cached_tokens`, `completion_tokens`, `total_tokens` |
+| `assistant_delta` | 上游模型 SSE 逐字流式输出时 | `turn`, `channel` (`reasoning` / `content` / `tool_args`), `delta`；工具参数流附加 `tool_index`, `tool_name` |
+| `assistant_response` | 收到模型本轮完整回复后 | `turn`, `assistant_note`, `tool_count`, `turn_cost`, `cumulative_cost`, `prompt_tokens`, `uncached_input_tokens`, `cached_tokens`, `completion_tokens`, `total_tokens` |
 | `tool_start` | 某个工具开始执行时 | `turn`, `call_index`, `call_id`, `name`, `args_summary` |
 | `tool_end` | 某个工具执行完成时 | `turn`, `call_index`, `call_id`, `name`, `args_summary`, `ok`, `result_summary`, `duration_ms`, `has_visual_feedback`, `planned_count`, `annotated_count`, `repair_count`；按工具附加：`description_text` + `domain`（`save_description`）、`planned_queries[]`（`plan_queries`）、`query_id` + `is_repair`（`upsert_annotation`）、`visual_preview` Base64 JPEG（`crop_zoom` / `render_and_verify`） |
 | `turn_end` | 本轮全部工具执行完毕后 | `turn`, `trace` (`AgentTurnTrace`), `planned_count`, `annotated_count`, `repair_count` |
@@ -89,7 +93,36 @@
 
 ## 3. 独立 SAM / SAM 2 服务接入协议
 
-后端不在本进程加载分割模型，而是通过 HTTP 适配层转发给独立部署的 SAM / SAM 2 服务（前端交互分割 `/api/inference/sam` 与 Agent 的 `run_sam2` 工具复用同一协议）。
+后端不在本进程加载分割模型。Agent 通过 OpenAI function calling 自主选择以下两个工具，无固定调用顺序；前端交互分割 `/api/inference/sam` 也支持新的 SAM2 bbox 协议。
+
+### SGLang JSON 分割接口
+
+在项目 `.env` 或 `backend/.env` 中配置：
+
+```dotenv
+SGLANG_URL=http://10.195.0.3:45678
+SGLANG_API_KEY=your-sglang-api-key
+SGLANG_TIMEOUT=300
+```
+
+自动派生 `POST /segment/image` 与 `POST /segment/sam2`。也可通过 `SEGMENT_IMAGE_URL` / `SAM_SERVICE_URL`，前端「服务设置」，或 API 的 `segment_image_url` / `sam2_url` 分别覆盖完整地址。优先级为请求覆盖 > 对应端点环境变量 > `SGLANG_URL`；只配置其中一个新接口完整地址时，可推导另一接口地址。旧 SAM 地址不用于推导文本接口。
+
+| Agent 工具 | 上游请求 | 用途 |
+| --- | --- | --- |
+| `run_segment_image` | `{"image_base64":"...","text":"sofa","include_masks":false,"mask_threshold":0.5,"polygon_epsilon":1.0,"max_new_tokens":512}` | 按类别或自然语言寻找并分割所有匹配实例，无需 bbox |
+| `run_sam2` | `{"image_base64":"...","bbox":[100,150,400,350]}` | 按已定位框提取 mask；新接口仅支持 bbox，不接受正负点和 text |
+
+- 模型的 bbox 仍使用 0–1000 归一化命名坐标，适配层换算为原图像素 `xyxy`；新 SAM2 提示框必须有序且在范围内，不会裁剪或交换坐标。返回尺寸和坐标协议均校验，保留框外预测轮廓。
+- 图片以纯 Base64 转发，支持本地、上传及已由 Harness 下载的图片；超过 20 MiB / 2000 万像素时返回工具错误。Harness 将带 EXIF 旋转的图像统一转正，所有工具看到同一图像与坐标。
+- 两个接口均使用 `Authorization: Bearer <SGLANG_API_KEY>`（未设置时兼容 `SAM_API_KEY`），自动附带 `X-Request-Id`。密钥和图片 Base64 不写入工具观察、轨迹或日志。
+- 解析 `code/msg/data` 包装。文本分割每个非空实例得到独立 `geometry_ref`（例如 `seg_1`），工具观察仅含标签、归一化 bbox、mask_area 和引用；模型选择一个或多个引用交给 `upsert_annotation`。服务端不提供分类置信度，因此不会生成该分数。
+- 所有不连通轮廓与孔洞都保留，孔洞写为 `operation: "subtract"` 图元，叠加预览和导出 mask 也会扣除；SAM2 的 `score` 仅记录 mask 质量。
+- `instances=[]` 为正常无匹配目标。`mask_area=0` 为空掩码，不创建几何引用；SAM2 空 mask 返回可修复的工具错误。非零 code、HTTP 错误或格式错误不会被转换成「无目标」。
+- 默认超时 300 秒，可通过 `SGLANG_TIMEOUT` 调整。503 带有效的 `Retry-After`（0–30 秒）时最多重试两次，复用请求 ID；其他错误直接回传模型供其修正、重试或更换工具。
+
+### 兼容旧 SAM 服务
+
+`SAM_SERVICE_URL` 指向其他路径（如 `/predict`）时沿用以下协议，使用 `SAM_API_KEY` 鉴权，仍支持正负点。
 
 ### 发送给 SAM 服务的请求
 
@@ -200,9 +233,17 @@
 | `REFDET_PRICE_INPUT_PER_M` | `4.8` | 未命中输入单价（元 / 百万 Token） |
 | `REFDET_PRICE_OUTPUT_PER_M` | `24.0` | 输出单价（元 / 百万 Token） |
 | `REFDET_PRICE_CACHE_HIT_PER_M` | `1.2` | 缓存命中输入单价（元 / 百万 Token） |
-| `REFDET_CURRENCY` | `CNY` | 费用币种标识（`CNY` / `USD`） |
+| `REFDET_CURRENCY` | `CNY` | 费用币种标识（前端统一展示人民币 `CNY`） |
+| `USD_TO_CNY_RATE` | `6.7` | 美元计费模型（如 `gemini-4-hydrogen`）折算为人民币的汇率 |
+| `GEMINI_HYDROGEN_PRICE_INPUT_USD` | `1.05` | `gemini-4-hydrogen` 输入单价（美元 / 百万 Token，可选覆写） |
+| `GEMINI_HYDROGEN_PRICE_OUTPUT_USD` | `5.25` | `gemini-4-hydrogen` 输出单价（美元 / 百万 Token，可选覆写） |
+| `GEMINI_HYDROGEN_PRICE_CACHE_HIT_USD` | `0.053` | `gemini-4-hydrogen` 缓存命中单价（美元 / 百万 Token，可选覆写） |
 | `SAM_SERVICE_URL` | 空 | 独立 SAM / SAM 2 推理服务完整 URL |
 | `SAM_API_KEY` | 空 | SAM 服务可选 Bearer Token |
+| `SGLANG_URL` | 空 | SGLang 基地址，派生 `/segment/image` 与 `/segment/sam2` |
+| `SGLANG_API_KEY` | 空 | 两个 JSON 分割接口的 Bearer Token，未设置时兼容 `SAM_API_KEY` |
+| `SGLANG_TIMEOUT` | `300` | JSON 分割单次 HTTP 请求超时（秒），适配 SAM2 首次加载 |
+| `SEGMENT_IMAGE_URL` | 空 | 覆盖文本分割接口完整 URL |
 | `GROUNDING_DATABASE` | `backend/data/grounding.sqlite3` | SQLite 数据库文件路径 |
 | `CORS_ORIGINS` | `http://localhost:5174,http://127.0.0.1:5174` | 允许跨域直连的浏览器源列表（逗号分隔） |
 | `SERVER_HOST` | `0.0.0.0` | 直接运行 `python backend/main.py` 时的监听地址 |

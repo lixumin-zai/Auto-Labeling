@@ -1,0 +1,4 @@
+interface:
+  display_name: "Grounding Studio 自动标注"
+  short_description: "由当前 Agent 直接看图、规划 Query、调用几何工具并完成标注自检"
+  default_prompt: "使用 $auto-label，由你直接完成图像描述、Query 规划和标注，查看叠加预览并修正后导出。"

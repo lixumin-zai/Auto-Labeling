@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
-from harness import execute_geometry_code
+from harness import _build_agent_tools, execute_geometry_code
 from main import app
 from refdet import (
     QUERY_TYPE_SPECS,
@@ -15,6 +15,7 @@ from refdet import (
     build_system_prompt,
     compute_token_usage,
     parse_refdet_response,
+    resolve_pricing_for_model,
 )
 
 
@@ -32,6 +33,9 @@ class APITests(unittest.TestCase):
                 "GROUNDING_DATABASE": self.temp.name + "/test.sqlite3",
                 "SAM_SERVICE_URL": "",
                 "SAM_API_KEY": "",
+                "SGLANG_URL": "",
+                "SGLANG_API_KEY": "",
+                "SEGMENT_IMAGE_URL": "",
                 "REFDET_BASE_URL": "",
                 "REFDET_API_KEY": "",
                 "REFDET_MODEL": "",
@@ -482,16 +486,88 @@ class APITests(unittest.TestCase):
             ],
         }
 
-        queue = [
-            httpx.Response(
-                200,
-                json={"choices": [{"message": msg}], "usage": usage},
-                request=httpx.Request("POST", "http://vlm/v1/chat/completions"),
-            )
-            for msg in (turn1, turn2)
-        ]
+        def make_sse_lines(msg: dict, usage_obj: dict) -> list[str]:
+            lines: list[str] = []
+            if msg.get("reasoning_content"):
+                lines.append(
+                    "data: " + json.dumps({"choices": [{"delta": {"reasoning_content": msg["reasoning_content"]}}]}, ensure_ascii=False)
+                )
+            text = msg.get("content") or ""
+            if text:
+                mid = max(1, len(text) // 2)
+                for piece in (text[:mid], text[mid:]):
+                    if piece:
+                        lines.append("data: " + json.dumps({"choices": [{"delta": {"content": piece}}]}, ensure_ascii=False))
+            for idx, tc in enumerate(msg.get("tool_calls") or []):
+                args_str = tc["function"]["arguments"]
+                split_at = max(1, len(args_str) // 2)
+                lines.append(
+                    "data: "
+                    + json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": idx,
+                                                "id": tc["id"],
+                                                "type": "function",
+                                                "provider_specific_fields": {"thought_signature": f"sig_{idx}"},
+                                                "function": {"name": tc["function"]["name"], "arguments": args_str[:split_at]},
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                if args_str[split_at:]:
+                    lines.append(
+                        "data: "
+                        + json.dumps(
+                            {
+                                "choices": [
+                                    {
+                                        "delta": {
+                                            "tool_calls": [
+                                                {"index": idx, "function": {"arguments": args_str[split_at:]}}
+                                            ]
+                                        }
+                                    }
+                                ]
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+            lines.append("data: " + json.dumps({"choices": [], "usage": usage_obj}, ensure_ascii=False))
+            lines.append("data: [DONE]")
+            return lines
+
+        turn1["reasoning_content"] = "先观察画面中的点A与矩形区域。"
+
+        class FakeStreamResponse:
+            def __init__(self, sse_lines: list[str]):
+                self.status_code = 200
+                self.is_success = True
+                self.headers = {"content-type": "text/event-stream; charset=utf-8"}
+                self._lines = sse_lines
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def aiter_lines(self):
+                for ln in self._lines:
+                    yield ln
+
+        stream_queue = [FakeStreamResponse(make_sse_lines(msg, usage)) for msg in (turn1, turn2)]
         shared_client = AsyncMock()
-        shared_client.post.side_effect = lambda *args, **kwargs: queue.pop(0)
+        shared_client.stream = lambda *args, **kwargs: stream_queue.pop(0)
 
         with patch("httpx.AsyncClient") as client_factory:
             client_factory.return_value.__aenter__.return_value = shared_client
@@ -519,10 +595,19 @@ class APITests(unittest.TestCase):
         self.assertEqual(types[0], "start")
         self.assertEqual(types[-1], "result")
         self.assertIn("turn_start", types)
+        self.assertIn("assistant_delta", types)
         self.assertIn("assistant_response", types)
         self.assertIn("tool_start", types)
         self.assertIn("tool_end", types)
         self.assertIn("turn_end", types)
+
+        # Verify streamed reasoning, content, and tool_args deltas arrived before assistant_response
+        deltas = [e for e in events if e["type"] == "assistant_delta"]
+        channels = {e["channel"] for e in deltas}
+        self.assertEqual(channels, {"reasoning", "content", "tool_args"})
+        t1_content = "".join(e["delta"] for e in deltas if e["turn"] == 1 and e["channel"] == "content")
+        self.assertEqual(t1_content, turn1["content"])
+        self.assertLess(types.index("assistant_delta"), types.index("assistant_response"))
 
         # Verify save_description & plan_queries live payloads
         desc_evt = next(e for e in events if e["type"] == "tool_end" and e["name"] == "save_description")
@@ -538,6 +623,63 @@ class APITests(unittest.TestCase):
         self.assertEqual(len(final_result["elements"]), 2)
         self.assertEqual(len(final_result["expressions"]), 2)
         self.assertEqual(final_result["cost"]["total_calls"], 2)
+
+    def test_models_endpoint_and_gemini_cny_conversion(self):
+        with patch.dict(os.environ, {"USD_TO_CNY_RATE": "6.7", "REFDET_MODEL": "doubao-seed-2-1-pro-260915"}):
+            res = self.client.get("/api/models")
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertEqual(data["currency"], "CNY")
+            self.assertAlmostEqual(data["usd_to_cny_rate"], 6.7, places=4)
+            ids = [m["id"] for m in data["models"]]
+            self.assertIn("doubao-seed-2-1-pro-260915", ids)
+            self.assertIn("gemini-4-hydrogen", ids)
+
+            gemini = next(m for m in data["models"] if m["id"] == "gemini-4-hydrogen")
+            self.assertEqual(gemini["context_window"], "1M")
+            self.assertEqual(gemini["max_output"], "64K")
+            self.assertEqual(gemini["native_currency"], "USD")
+            self.assertEqual(gemini["pricing"]["currency"], "CNY")
+            self.assertAlmostEqual(gemini["pricing"]["input_per_m"], 1.05 * 6.7, places=5)
+            self.assertAlmostEqual(gemini["pricing"]["output_per_m"], 5.25 * 6.7, places=5)
+            self.assertAlmostEqual(gemini["pricing"]["cache_hit_per_m"], 0.053 * 6.7, places=5)
+
+            resolved = resolve_pricing_for_model("gemini-4-hydrogen")
+            self.assertEqual(resolved.currency, "CNY")
+            self.assertAlmostEqual(resolved.input_per_m, 7.035, places=5)
+            self.assertAlmostEqual(resolved.output_per_m, 35.175, places=5)
+            self.assertAlmostEqual(resolved.cache_hit_per_m, 0.3551, places=5)
+
+        # Verify configurable USD_TO_CNY_RATE takes effect dynamically
+        with patch.dict(os.environ, {"USD_TO_CNY_RATE": "7.0"}):
+            resolved_7 = resolve_pricing_for_model("gemini-4-hydrogen")
+            self.assertAlmostEqual(resolved_7.input_per_m, 7.35, places=5)
+            self.assertAlmostEqual(resolved_7.output_per_m, 36.75, places=5)
+            self.assertAlmostEqual(resolved_7.cache_hit_per_m, 0.371, places=5)
+
+    def test_agent_tool_schemas_are_vertex_gemini_compatible(self):
+        forbidden = {"exclusiveMinimum", "exclusiveMaximum", "additionalProperties", "$schema", "default"}
+
+        def walk(node):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    self.assertNotIn(k, forbidden)
+                    if k == "enum" and isinstance(v, list):
+                        self.assertTrue(all(isinstance(item, str) for item in v))
+                    walk(v)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        for pts in (True, False):
+            tools = _build_agent_tools(
+                sam2_available=True,
+                segment_image_available=True,
+                enable_code_exec=True,
+                enable_crop_zoom=True,
+                sam2_supports_points=pts,
+            )
+            walk(tools)
 
 
 if __name__ == '__main__':

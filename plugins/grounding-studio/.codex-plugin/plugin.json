@@ -1,0 +1,35 @@
+{
+  "name": "grounding-studio",
+  "version": "0.2.0",
+  "description": "由当前 Codex Agent 主导的图像描述、Query 规划、定位分割、看图自检与标注导出工作流。",
+  "author": {
+    "name": "Grounding Studio"
+  },
+  "keywords": [
+    "annotation",
+    "refdet",
+    "refseg",
+    "segmentation",
+    "sam2"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Grounding Studio",
+    "shortDescription": "当前 Agent 主导的闭环标注",
+    "longDescription": "当前 Codex Agent 直接理解图像、规划 Query、选择工具、修正标注并查看叠加预览。插件提供持久化的本地几何、裁剪、校验和导出工具，按需调用 SAM2 等辅助分割服务，不启动其他大模型代理。",
+    "developerName": "Grounding Studio",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "composerIcon": "./assets/icon.svg",
+    "logo": "./assets/icon.svg",
+    "brandColor": "#0F6E6E",
+    "defaultPrompt": [
+      "使用 $auto-label，由你直接看图并完成这张图片的标注、叠加自检和项目导出。",
+      "使用 $auto-label，由你逐图标注这个图片目录，保存会话并合并项目。",
+      "使用 $auto-label 继续已有标注会话，检查当前预览并修正未完成项。"
+    ]
+  }
+}

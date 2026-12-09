@@ -8,6 +8,8 @@
     "preview": "npm --prefix frontend run preview",
     "test:api": "backend/.venv/bin/python -m unittest discover -s backend -v",
     "harness": "backend/.venv/bin/python backend/harness.py",
-    "batch-label": "backend/.venv/bin/python backend/batch_label.py"
+    "batch-label": "backend/.venv/bin/python backend/batch_label.py",
+    "plugin": "python3 plugins/grounding-studio/skills/auto-label/scripts/run.py",
+    "test:plugin": "python3 -B -m unittest discover -s plugins/grounding-studio/skills/auto-label/scripts -p 'test_*.py' -v"
   }
 }

@@ -92,9 +92,11 @@ import type {
   Tool,
 } from "./model";
 import {
+  DEFAULT_MODEL_CATALOG,
   defaultSettings,
   downloadTextFile,
   exportProject,
+  fetchModelCatalog,
   getSettings,
   predictMask,
   readImage,
@@ -104,6 +106,7 @@ import {
 import type {
   HarnessRunResult,
   HarnessStreamEvent,
+  ModelCatalog,
   PlannedQueryBrief,
   Settings,
 } from "./services";
@@ -184,6 +187,7 @@ const queryIcons: Record<QueryTypeKey, typeof Tag> = {
 const toolDisplayLabels: Record<string, string> = {
   sam2_box: "SAM2 框分割",
   sam2_point: "SAM2 点分割",
+  segment_image: "文本分割",
   vlm_polygon: "VLM 轮廓描边",
   code_exec: "Python 几何代码",
   bbox_direct: "紧致 BBox",
@@ -198,6 +202,7 @@ const agentToolMeta: Record<string, { label: string; tone: string }> = {
   crop_zoom: { label: "局部放大", tone: "amber" },
   run_python: { label: "几何代码", tone: "indigo" },
   run_sam2: { label: "SAM2 分割", tone: "violet" },
+  run_segment_image: { label: "文本分割", tone: "violet" },
   upsert_annotation: { label: "写入标注", tone: "neutral" },
   render_and_verify: { label: "画图自检", tone: "emerald" },
   finish: { label: "完成确认", tone: "emerald" },
@@ -215,10 +220,19 @@ type LiveToolEntry = {
   isRepair?: boolean;
 };
 
+type LiveStreamToolDraft = {
+  toolIndex: number;
+  toolName: string;
+  argsText: string;
+};
+
 type LiveTurnEntry = {
   turn: number;
   status: "thinking" | "running_tools" | "done";
   assistantNote: string;
+  streamContent: string;
+  streamReasoning: string;
+  streamToolDrafts: LiveStreamToolDraft[];
   durationMs?: number;
   turnCost?: number;
   cachedTokens?: number;
@@ -269,6 +283,10 @@ function formatCurrency(amount: number, currency = "CNY"): string {
   if (amount === 0) return `${symbol}0.0000`;
   if (amount < 0.01) return `${symbol}${amount.toFixed(5)}`;
   return `${symbol}${amount.toFixed(4)}`;
+}
+
+function formatRateCny(ratePerM: number): string {
+  return Number(ratePerM.toFixed(4)).toString();
 }
 
 function formatTokens(n: number): string {
@@ -346,12 +364,19 @@ export default function App() {
   );
   const [refdetPrompt, setRefdetPrompt] = useState("");
   const [harnessSam2, setHarnessSam2] = useState(true);
+  const [harnessSegmentImage, setHarnessSegmentImage] = useState(true);
   const [harnessCodeExec, setHarnessCodeExec] = useState(true);
   const [harnessVlmPolygon, setHarnessVlmPolygon] = useState(true);
   const [harnessCropZoom, setHarnessCropZoom] = useState(true);
   const [harnessVisualInspect, setHarnessVisualInspect] = useState(true);
   const [harnessMaxTurns, setHarnessMaxTurns] = useState(12);
   const [harnessMaxCost, setHarnessMaxCost] = useState(1.0);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalog>(
+    DEFAULT_MODEL_CATALOG,
+  );
+  const [selectedModel, setSelectedModel] = useState<string>(
+    () => getSettings().refdetModel || "",
+  );
   const [harnessResult, setHarnessResult] = useState<HarnessRunResult | null>(
     null,
   );
@@ -361,6 +386,7 @@ export default function App() {
   const [liveTurns, setLiveTurns] = useState<LiveTurnEntry[]>([]);
   const [liveStats, setLiveStats] = useState<LiveAgentStats | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [showToolArgsStream, setShowToolArgsStream] = useState(true);
   const [previewLightbox, setPreviewLightbox] = useState<{
     src: string;
     title: string;
@@ -372,6 +398,7 @@ export default function App() {
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const abortRef = useRef<AbortController | null>(null);
   const streamLogRef = useRef<HTMLDivElement>(null);
+  const modelStreamRef = useRef<HTMLDivElement>(null);
 
   const notify = useCallback(
     (text: string, error = false) => setToast({ text, error }),
@@ -536,10 +563,20 @@ export default function App() {
   useEffect(() => {
     if (!runningRefdet) return;
     const el = streamLogRef.current;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-    if (nearBottom) {
-      el.scrollTop = el.scrollHeight;
+    if (el) {
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+      if (nearBottom) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+    const streamEl = modelStreamRef.current;
+    if (streamEl) {
+      const nearBottom =
+        streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight <
+        120;
+      if (nearBottom) {
+        streamEl.scrollTop = streamEl.scrollHeight;
+      }
     }
   }, [liveTurns, runningRefdet]);
 
@@ -902,9 +939,70 @@ export default function App() {
             turn: evt.turn,
             status: "thinking",
             assistantNote: "",
+            streamContent: "",
+            streamReasoning: "",
+            streamToolDrafts: [],
             tools: [],
           },
         ]);
+        break;
+
+      case "assistant_delta":
+        setLiveStats((prev) => {
+          if (!prev) return prev;
+          const turnTag = `Turn ${String(evt.turn).padStart(2, "0")}`;
+          const nextStatus =
+            evt.channel === "reasoning"
+              ? `${turnTag} · 模型思考推演中…`
+              : evt.channel === "content"
+                ? `${turnTag} · 模型流式输出文本中…`
+                : `${turnTag} · 生成工具调用 ${evt.tool_name || ""}…`;
+          return prev.activeStatusText === nextStatus
+            ? prev
+            : { ...prev, activeStatusText: nextStatus };
+        });
+        setLiveTurns((prev) =>
+          prev.map((t) => {
+            if (t.turn !== evt.turn) return t;
+            if (evt.channel === "content") {
+              const nextContent = t.streamContent + evt.delta;
+              return {
+                ...t,
+                streamContent: nextContent,
+                assistantNote: nextContent.trim(),
+              };
+            }
+            if (evt.channel === "reasoning") {
+              return {
+                ...t,
+                streamReasoning: t.streamReasoning + evt.delta,
+              };
+            }
+            const toolIdx = evt.tool_index ?? 0;
+            const existing = t.streamToolDrafts.find(
+              (d) => d.toolIndex === toolIdx,
+            );
+            const nextDrafts = existing
+              ? t.streamToolDrafts.map((d) =>
+                  d.toolIndex === toolIdx
+                    ? {
+                        ...d,
+                        toolName: evt.tool_name || d.toolName,
+                        argsText: d.argsText + evt.delta,
+                      }
+                    : d,
+                )
+              : [
+                  ...t.streamToolDrafts,
+                  {
+                    toolIndex: toolIdx,
+                    toolName: evt.tool_name || "tool",
+                    argsText: evt.delta,
+                  },
+                ];
+            return { ...t, streamToolDrafts: nextDrafts };
+          }),
+        );
         break;
 
       case "assistant_response":
@@ -931,7 +1029,8 @@ export default function App() {
               ? {
                   ...t,
                   status: evt.tool_count > 0 ? "running_tools" : "done",
-                  assistantNote: evt.assistant_note,
+                  assistantNote: evt.assistant_note || t.assistantNote,
+                  streamContent: t.streamContent || evt.assistant_note,
                   turnCost: evt.turn_cost,
                   cachedTokens: evt.cached_tokens,
                   promptTokens: evt.prompt_tokens,
@@ -1089,6 +1188,23 @@ export default function App() {
     }
   }
 
+  useEffect(() => {
+    let active = true;
+    fetchModelCatalog(settings)
+      .then((catalog) => {
+        if (active) setModelCatalog(catalog);
+      })
+      .catch(() => {
+        /* fallback to DEFAULT_MODEL_CATALOG when backend is offline */
+      });
+    return () => {
+      active = false;
+    };
+  }, [settings, modal]);
+
+  const effectiveModel =
+    selectedModel || settings.refdetModel || modelCatalog.default_model;
+
   async function executeRefDet() {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -1100,7 +1216,7 @@ export default function App() {
     setElapsedSec(0);
     setPreviewLightbox(null);
     setLiveStats({
-      model: settings.refdetModel || "",
+      model: effectiveModel,
       currentTurn: 0,
       maxTurns: harnessMaxTurns,
       cumulativeCost: 0,
@@ -1129,11 +1245,13 @@ export default function App() {
         settings,
         image,
         {
+          model: effectiveModel || undefined,
           queryTypes: refdetTypes,
           extraInstruction: refdetPrompt,
           maxTurns: harnessMaxTurns,
           maxCostCny: harnessMaxCost,
           enableSam2: harnessSam2,
+          enableSegmentImage: harnessSegmentImage,
           enableCodeExec: harnessCodeExec,
           enableVlmPolygon: harnessVlmPolygon,
           enableCropZoom: harnessCropZoom,
@@ -1400,11 +1518,12 @@ export default function App() {
       return liveStats.annotatedCount > 0 ? "active" : "";
     }
     if (idx === 4) {
-      if (active === "run_sam2" || active === "run_python") return "active";
+      if (active === "run_sam2" || active === "run_segment_image" || active === "run_python") return "active";
       const hasSeg = liveTurns.some((t) =>
         t.tools.some(
           (c) =>
             (c.name === "run_sam2" ||
+              c.name === "run_segment_image" ||
               c.name === "run_python" ||
               c.name === "upsert_annotation") &&
             c.status === "ok",
@@ -1421,6 +1540,110 @@ export default function App() {
       return verified ? "completed" : "";
     }
     return "";
+  }
+
+  function buildPlainModelOutput(turns: LiveTurnEntry[]): string {
+    const blocks: string[] = [];
+    for (const t of turns) {
+      const lines: string[] = [];
+      if (t.streamReasoning.trim()) {
+        lines.push(`[思考]\n${t.streamReasoning.trim()}`);
+      }
+      if (t.streamContent.trim()) {
+        lines.push(t.streamContent.trim());
+      }
+      if (showToolArgsStream && t.streamToolDrafts.length) {
+        for (const d of t.streamToolDrafts) {
+          lines.push(`▸ ${d.toolName}(${d.argsText})`);
+        }
+      }
+      if (lines.length) {
+        blocks.push(
+          `--- Turn ${String(t.turn).padStart(2, "0")} ---\n${lines.join("\n")}`,
+        );
+      }
+    }
+    return blocks.join("\n\n");
+  }
+
+  function renderModelStreamBody(turns: LiveTurnEntry[], isStreaming: boolean) {
+    const visibleTurns = turns.filter(
+      (t) =>
+        t.streamReasoning ||
+        t.streamContent ||
+        (showToolArgsStream && t.streamToolDrafts.length > 0) ||
+        (isStreaming && t.status === "thinking"),
+    );
+
+    if (!visibleTurns.length) {
+      return (
+        <div className="model-stream-placeholder">
+          <span>
+            {isStreaming ? "等待模型首个输出 Token…" : "本轮未产生模型正文输出"}
+          </span>
+          {isStreaming && <span className="stream-caret" aria-hidden="true" />}
+        </div>
+      );
+    }
+
+    return visibleTurns.map((t) => {
+      const isTurnStreaming = isStreaming && t.status === "thinking";
+      const hasDrafts = showToolArgsStream && t.streamToolDrafts.length > 0;
+      return (
+        <div key={t.turn} className="model-stream-turn">
+          <div className="model-stream-turn-tag">
+            <span>Turn {String(t.turn).padStart(2, "0")}</span>
+            {isTurnStreaming && <em>输出中</em>}
+          </div>
+          {t.streamReasoning && (
+            <div className="model-stream-reasoning">
+              <span className="stream-channel-tag">思考</span>
+              <span>{t.streamReasoning}</span>
+              {isTurnStreaming && !t.streamContent && !hasDrafts && (
+                <span className="stream-caret" aria-hidden="true" />
+              )}
+            </div>
+          )}
+          {t.streamContent && (
+            <div className="model-stream-content">
+              {t.streamContent}
+              {isTurnStreaming && !hasDrafts && (
+                <span className="stream-caret" aria-hidden="true" />
+              )}
+            </div>
+          )}
+          {hasDrafts && (
+            <div className="model-stream-tools">
+              {t.streamToolDrafts.map((draft, idx) => {
+                const isLast = idx === t.streamToolDrafts.length - 1;
+                return (
+                  <div key={draft.toolIndex} className="model-stream-tool-line">
+                    <code>▸ {draft.toolName}</code>
+                    <span>
+                      ({draft.argsText}
+                      {isTurnStreaming && isLast ? (
+                        <span className="stream-caret" aria-hidden="true" />
+                      ) : (
+                        ")"
+                      )}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {isTurnStreaming &&
+            !t.streamReasoning &&
+            !t.streamContent &&
+            !hasDrafts && (
+              <div className="model-stream-placeholder is-inline">
+                <span>正在生成回复…</span>
+                <span className="stream-caret" aria-hidden="true" />
+              </div>
+            )}
+        </div>
+      );
+    });
   }
 
   function renderLiveTurnCards(
@@ -3110,6 +3333,81 @@ export default function App() {
                 {!harnessResult && !runningRefdet && !liveStats ? (
                   <>
                     <label className="form-label">
+                      选择推理模型
+                      <span className="field-note">
+                        人民币计费展示（1 USD = ¥{modelCatalog.usd_to_cny_rate}）
+                      </span>
+                    </label>
+                    <div
+                      className="model-picker-grid"
+                      role="radiogroup"
+                      aria-label="选择自动标注模型"
+                    >
+                      {modelCatalog.models.map((preset) => {
+                        const isSelected =
+                          effectiveModel.toLowerCase() ===
+                          preset.id.toLowerCase();
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={isSelected}
+                            className={`model-option-card ${isSelected ? "selected" : ""}`}
+                            onClick={() => setSelectedModel(preset.id)}
+                          >
+                            <div className="model-card-head">
+                              <strong>{preset.label}</strong>
+                              <div className="model-card-badges">
+                                {preset.is_default && (
+                                  <span className="model-default-tag">默认</span>
+                                )}
+                                {isSelected && (
+                                  <Check
+                                    size={14}
+                                    className="model-check-icon"
+                                  />
+                                )}
+                              </div>
+                            </div>
+                            <code className="model-card-id">{preset.id}</code>
+                            <div className="model-card-specs">
+                              <span>{preset.capabilities}</span>
+                              {preset.context_window && (
+                                <span>上下文 {preset.context_window}</span>
+                              )}
+                              {preset.max_output && (
+                                <span>输出 {preset.max_output}</span>
+                              )}
+                            </div>
+                            <div className="model-card-price">
+                              <span>
+                                输入 ¥{formatRateCny(preset.pricing.input_per_m)}
+                              </span>
+                              <span>
+                                命中 ¥
+                                {formatRateCny(preset.pricing.cache_hit_per_m)}
+                              </span>
+                              <span>
+                                输出 ¥
+                                {formatRateCny(preset.pricing.output_per_m)}
+                              </span>
+                              <em>/百万tok</em>
+                            </div>
+                            {preset.native_currency === "USD" && (
+                              <div className="model-card-usd">
+                                原价 ${preset.native_input_per_m} / 命中 $
+                                {preset.native_cache_hit_per_m} / 输出 $
+                                {preset.native_output_per_m} ×{" "}
+                                {preset.usd_to_cny_rate}
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <label className="form-label">
                       启用的 Query 形式
                       <span className="field-note">
                         已选 {refdetTypes.length} / {QUERY_TYPES.length}
@@ -3182,7 +3480,7 @@ export default function App() {
 
                     <div className="harness-toggles">
                       <p className="harness-router-note">
-                        采用多轮工具调用闭环：模型自主规划、裁图放大细看、按需调用 SAM2 或写 Python 几何代码、渲染回图自查并自主返工修复。
+                        采用多轮工具调用闭环：模型自主规划、裁图放大细看，按目标选择文本分割、SAM2 或 Python 几何代码，渲染回图自查并修正。
                       </p>
                       <label className="checkbox-row">
                         <input
@@ -3234,7 +3532,20 @@ export default function App() {
                         <span>
                           允许按需调用 SAM2 工具（run_sam2）
                           <small>
-                            支持框提示与正负点提示，仅对复杂自然物体按需调用。
+                            根据已定位的目标框提取轮廓；旧版服务还可支持正负点提示。
+                          </small>
+                        </span>
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={harnessSegmentImage}
+                          onChange={(e) => setHarnessSegmentImage(e.target.checked)}
+                        />
+                        <span>
+                          允许按需调用文本分割（run_segment_image）
+                          <small>
+                            按类别或描述查找并分割多个实例，由模型自主选择和引用结果。
                           </small>
                         </span>
                       </label>
@@ -3390,6 +3701,54 @@ export default function App() {
                       </div>
                     )}
 
+                    <div className="model-stream-panel">
+                      <div className="model-stream-head">
+                        <div className="model-stream-title">
+                          <MessageSquareText size={13} />
+                          <strong>模型流式输出文本</strong>
+                          {runningRefdet &&
+                          liveTurns.some((t) => t.status === "thinking") ? (
+                            <span className="model-stream-live-pill">
+                              <i aria-hidden="true" />
+                              流式输出中
+                            </span>
+                          ) : (
+                            <span className="model-stream-count">
+                              {buildPlainModelOutput(liveTurns).length} 字
+                            </span>
+                          )}
+                        </div>
+                        <div className="model-stream-actions">
+                          <button
+                            type="button"
+                            className={showToolArgsStream ? "active" : ""}
+                            onClick={() => setShowToolArgsStream((v) => !v)}
+                            title="切换是否同步流式显示工具调用参数 JSON"
+                          >
+                            {showToolArgsStream ? "含工具参数" : "仅正文"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!buildPlainModelOutput(liveTurns)}
+                            onClick={() => {
+                              const txt = buildPlainModelOutput(liveTurns);
+                              if (!txt) return;
+                              navigator.clipboard
+                                ?.writeText(txt)
+                                .then(() => notify("已复制模型输出文本。"))
+                                .catch(() => notify("复制失败。", true));
+                            }}
+                          >
+                            <Copy size={11} />
+                            复制
+                          </button>
+                        </div>
+                      </div>
+                      <div className="model-stream-body" ref={modelStreamRef}>
+                        {renderModelStreamBody(liveTurns, runningRefdet)}
+                      </div>
+                    </div>
+
                     {liveStats.plannedQueries.length > 0 && (
                       <div className="live-query-strip">
                         <div className="live-strip-head">
@@ -3447,7 +3806,12 @@ export default function App() {
                     <div className="cost-summary-card">
                       <div className="cost-summary-top">
                         <div>
-                          <span className="cost-label">本次模型调用成本</span>
+                          <span className="cost-label">
+                            本次模型调用成本（
+                            {harnessResult.cost.calls?.[0]?.model ||
+                              effectiveModel}
+                            ）
+                          </span>
                           <strong className="cost-total-value">
                             {formatCurrency(
                               harnessResult.cost.total_cost,
@@ -3456,9 +3820,19 @@ export default function App() {
                           </strong>
                         </div>
                         <span className="cost-rate-badge">
-                          输入 ¥{harnessResult.cost.pricing.input_per_m} · 命中
-                          ¥{harnessResult.cost.pricing.cache_hit_per_m} · 输出 ¥
-                          {harnessResult.cost.pricing.output_per_m} / 百万tok
+                          输入 ¥
+                          {formatRateCny(
+                            harnessResult.cost.pricing.input_per_m,
+                          )}{" "}
+                          · 命中 ¥
+                          {formatRateCny(
+                            harnessResult.cost.pricing.cache_hit_per_m,
+                          )}{" "}
+                          · 输出 ¥
+                          {formatRateCny(
+                            harnessResult.cost.pricing.output_per_m,
+                          )}{" "}
+                          / 百万tok
                         </span>
                       </div>
                       <div className="cost-breakdown-grid">
@@ -3557,6 +3931,50 @@ export default function App() {
                         onChange={(e) => setHarnessDescDraft(e.target.value)}
                       />
                     </div>
+
+                    {liveTurns.length > 0 &&
+                      buildPlainModelOutput(liveTurns).length > 0 && (
+                        <details className="model-stream-panel is-review">
+                          <summary className="model-stream-head">
+                            <div className="model-stream-title">
+                              <MessageSquareText size={13} />
+                              <strong>
+                                模型流式输出原文回放（
+                                {buildPlainModelOutput(liveTurns).length} 字）
+                              </strong>
+                            </div>
+                            <div
+                              className="model-stream-actions"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                className={showToolArgsStream ? "active" : ""}
+                                onClick={() => setShowToolArgsStream((v) => !v)}
+                              >
+                                {showToolArgsStream ? "含工具参数" : "仅正文"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const txt = buildPlainModelOutput(liveTurns);
+                                  if (!txt) return;
+                                  navigator.clipboard
+                                    ?.writeText(txt)
+                                    .then(() => notify("已复制模型输出文本。"))
+                                    .catch(() => notify("复制失败。", true));
+                                }}
+                              >
+                                <Copy size={11} />
+                                复制
+                              </button>
+                            </div>
+                          </summary>
+                          <div className="model-stream-body">
+                            {renderModelStreamBody(liveTurns, false)}
+                          </div>
+                        </details>
+                      )}
 
                     {(liveTurns.length > 0 ||
                       (harnessResult.agent_turns &&
@@ -3971,6 +4389,37 @@ export default function App() {
                       }
                       placeholder="留空使用后端 REFDET_MODEL"
                     />
+                    <div className="settings-model-chips">
+                      {modelCatalog.models.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={
+                            settingsDraft.refdetModel === preset.id
+                              ? "selected"
+                              : ""
+                          }
+                          onClick={() =>
+                            setSettingsDraft((s) => ({
+                              ...s,
+                              refdetModel: preset.id,
+                            }))
+                          }
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                      {settingsDraft.refdetModel && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSettingsDraft((s) => ({ ...s, refdetModel: "" }))
+                          }
+                        >
+                          跟随后端默认
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div>
                     <label className="form-label" htmlFor="refdet-key">
@@ -3995,7 +4444,7 @@ export default function App() {
                 <div className="settings-section-title">
                   <Sparkles size={16} />
                   <strong>分割推理</strong>
-                  <span>SAM / SAM 2</span>
+                  <span>SAM2 / 文本分割</span>
                 </div>
                 <label className="form-label" htmlFor="sam-url">
                   SAM 服务地址 <span className="field-note">可选</span>
@@ -4007,7 +4456,17 @@ export default function App() {
                   onChange={(e) =>
                     setSettingsDraft((s) => ({ ...s, samUrl: e.target.value }))
                   }
-                  placeholder="留空使用后端 SAM_SERVICE_URL 配置"
+                  placeholder="留空使用后端配置，或填写完整 /segment/sam2 地址"
+                />
+                <label className="form-label" htmlFor="segment-image-url">
+                  文本分割服务地址 <span className="field-note">可选</span>
+                </label>
+                <input
+                  id="segment-image-url"
+                  className="text-input"
+                  value={settingsDraft.segmentImageUrl}
+                  onChange={(e) => setSettingsDraft((s) => ({ ...s, segmentImageUrl: e.target.value }))}
+                  placeholder="留空使用后端配置，或填写完整 /segment/image 地址"
                 />
                 <div className="settings-test">
                   <button
@@ -4022,7 +4481,7 @@ export default function App() {
                           "/health",
                         );
                         setTestStatus(
-                          `后端已连接 · SAM ${result.sam_configured ? "已配置" : "未配置"} · RefDet ${result.refdet_configured ? "已配置" : "未配置"}`,
+                          `后端已连接 · SAM ${result.sam_configured ? "已配置" : "未配置"} · 文本分割 ${result.segment_image_configured ? "已配置" : "未配置"} · RefDet ${result.refdet_configured ? "已配置" : "未配置"}`,
                         );
                       } catch {
                         setTestStatus("连接失败，请检查地址和后端是否启动。");
@@ -4083,11 +4542,13 @@ export default function App() {
                         ...settingsDraft,
                         apiUrl: settingsDraft.apiUrl.trim(),
                         samUrl: settingsDraft.samUrl.trim(),
+                        segmentImageUrl: settingsDraft.segmentImageUrl.trim(),
                         refdetUrl: settingsDraft.refdetUrl.trim(),
                         refdetApiKey: settingsDraft.refdetApiKey.trim(),
                         refdetModel: settingsDraft.refdetModel.trim(),
                       };
                       setSettings(value);
+                      setSelectedModel(value.refdetModel);
                       localStorage.setItem(
                         "grounding-settings",
                         JSON.stringify(value),

@@ -18,6 +18,7 @@
 - [API 与实时流式协议](#api-与实时流式协议) → 详见 [docs/api-protocol.md](docs/api-protocol.md)
 - [数据结构与导出格式](#数据结构与导出格式)
 - [验证与测试](#验证与测试)
+- [Codex 插件](#codex-插件) → [插件说明与安装](plugins/grounding-studio/README.md)
 
 ---
 
@@ -36,8 +37,8 @@
 │  • /api/project            SQLite 持久化与完整性校验                      │
 │  • /api/inference/sam      独立 SAM / SAM 2 HTTP 适配转发                │
 │  • /api/harness/auto-label & /stream   Pi-Style 闭环 Agent Harness       │
-│    └─ 8 个核心工具：save_description / plan_queries / crop_zoom /        │
-│       run_python(沙箱) / run_sam2 / upsert_annotation /                  │
+│    └─ 9 个核心工具：save_description / plan_queries / crop_zoom /        │
+│       run_python(沙箱) / run_sam2 / run_segment_image / upsert_annotation /│
 │       render_and_verify(看图自检) / finish                               │
 └───────────────┬──────────────────────────────────┬──────────────────────┘
                 │ OpenAI-Compatible API            │ Optional HTTP
@@ -78,9 +79,16 @@ REFDET_PRICE_INPUT_PER_M=4.8
 REFDET_PRICE_OUTPUT_PER_M=24.0
 REFDET_PRICE_CACHE_HIT_PER_M=1.2
 REFDET_CURRENCY=CNY
+# 美元计费模型（如 gemini-4-hydrogen）折算人民币汇率，前端统一按 ¥ 展示
+USD_TO_CNY_RATE=6.7
 
-# 可选：独立 SAM / SAM 2 服务地址
-SAM_SERVICE_URL=http://127.0.0.1:8001/predict
+# 可选：SGLang 文本分割与 SAM2 bbox 分割，由模型自主选择
+SGLANG_URL=http://10.195.0.3:45678
+SGLANG_API_KEY=your-sglang-api-key
+SGLANG_TIMEOUT=300
+# 可选：分别覆盖完整端点；旧版 SAM /predict 仍受支持
+SEGMENT_IMAGE_URL=
+SAM_SERVICE_URL=
 SAM_API_KEY=
 ```
 
@@ -138,7 +146,7 @@ npm run dev
 ### 前端实时 Agent 执行控制台
 
 点击画布顶部工具栏 **「自动标注」** 按钮：
-1. **配置参数**：选择启用的 Query 形式、单图最大迭代轮数 (`max_turns`)、单图预算上限 (`max_cost_cny`)、允许模型自主调用的工具开关（`render_and_verify` / `crop_zoom` / `run_python` / `run_sam2` / `vlm_polygon`）与补充指令。
+1. **配置参数**：选择启用的 Query 形式、单图最大迭代轮数 (`max_turns`)、单图预算上限 (`max_cost_cny`)、允许模型自主调用的工具开关（`render_and_verify` / `crop_zoom` / `run_python` / `run_sam2` / `run_segment_image` / `vlm_polygon`）与补充指令。
 2. **实时运行可视化**：点击「启动闭环 Agent 自动标注」后，通过 `POST /api/harness/auto-label/stream` 实时接收并展示：
    - 顶部 **6 阶段流水线进度条**动态点亮；
    - **深色遥测 HUD**：当前轮次与动作状态、模型名称、运行计时器、实时人民币费用与预算进度条、未命中输入 / 缓存命中（含命中率）/ 输出 Token、已标/规划数量与自检修正次数；
@@ -153,11 +161,11 @@ npm run dev
 
 平台未采用固定死板的单次流水线，而是实现了 **Pi-Style 极简闭环多轮工具调用 Agent**（[backend/harness.py](backend/harness.py)）：
 
-- **自主决策工具**：SAM2 只是可选工具之一，模型会根据每个目标的特征自主决定采用 `run_sam2`（复杂自然物体）、`run_python` 安全几何沙箱（圆形/椭圆、圆角矩形、弧线、贝塞尔曲线、交点）、`vlm_polygon`、`bbox_direct`、`vlm_point` 或 `vlm_line`。
+- **自主决策工具**：模型按目标特征自主选择 `run_segment_image`（类别/自然语言定位并分割多个实例）、`run_sam2`（已有 bbox 提取轮廓）、`run_python` 安全几何沙箱、`vlm_polygon`、`bbox_direct`、`vlm_point` 或 `vlm_line`。两个分割接口没有固定调用顺序，所有轮廓与孔洞均保留。
 - **局部放大与看图自检**：支持 `crop_zoom` 局部裁切放大看清细节，调用 `render_and_verify` 将当前标注画回原图作为视觉观察回传给模型肉眼核查，发现偏框、漏标或代码报错时在下一轮自主修复。
 - **硬护栏与高缓存命中**：多轮对话前缀高度复用，配合豆包前缀缓存机制（实测缓存命中率约 50%–65%，命中单价仅 ¥1.2/百万 Token），同时受最大轮数与单图人民币预算上限严格约束。
 
-详细架构、8 个工具定义、Python 几何沙箱 API 与调优指南请参阅 **[docs/agent-harness.md](docs/agent-harness.md)**。
+详细架构、9 个工具定义、Python 几何沙箱 API 与调优指南请参阅 **[docs/agent-harness.md](docs/agent-harness.md)**。
 
 ---
 
@@ -199,11 +207,13 @@ npm run harness -- frontend/public/images/bedroom.jpg \
 
 ## 成本统计与图片描述保存
 
-- **成本计费公式**：
-  - 未命中输入费用 = `(prompt_tokens - cached_tokens) / 1e6 × REFDET_PRICE_INPUT_PER_M`
-  - 缓存命中费用 = `cached_tokens / 1e6 × REFDET_PRICE_CACHE_HIT_PER_M`
-  - 输出费用 = `completion_tokens / 1e6 × REFDET_PRICE_OUTPUT_PER_M`
-  - 默认豆包定价：输入 `¥4.8/M`、输出 `¥24.0/M`、缓存命中 `¥1.2/M`（可在 `.env` 自定义任意单价与币种）。
+- **多模型可选与统一人民币（¥）成本统计**：
+  - 未命中输入费用 = `(prompt_tokens - cached_tokens) / 1e6 × input_per_m`
+  - 缓存命中费用 = `cached_tokens / 1e6 × cache_hit_per_m`
+  - 输出费用 = `completion_tokens / 1e6 × output_per_m`
+  - 内置可选模型（复用同一 `REFDET_BASE_URL` / `REFDET_API_KEY`，前端弹窗与批量 CLI `--model` 均可直接切换）：
+    - **`doubao-seed-2-1-pro-260915`**（豆包 Seed 2.1 Pro）：输入 `¥4.8/M`、命中 `¥1.2/M`、输出 `¥24.0/M`。
+    - **`gemini-4-hydrogen`**（Gemini 4 Hydrogen，全模态，1M 上下文 / 64K 输出）：美元原价输入 `$1.05/M`、命中 `$0.053/M`、输出 `$5.25/M`，按 `.env` 中 `USD_TO_CNY_RATE`（默认 `6.7`）自动折算为人民币（`¥7.035 / ¥0.3551 / ¥35.175 / 百万tok`）展示。
   - 费用会实时展示在运行 HUD、结果汇总卡片、右侧工作区顶部费用徽章以及「数据概览」整项目统计中，并随 `project.json` / `annotations.json` 持久化保存。
 - **图片描述文本**：
   - Agent 首步通过 `save_description` 生成包含学科/场景、画面摘要、关键对象、文本标号、空间关系的纯文本描述并持久化到 `image.description`。
@@ -213,11 +223,12 @@ npm run harness -- frontend/public/images/bedroom.jpg \
 
 ## API 与实时流式协议
 
-后端提供 8 个核心接口（交互式 Swagger 文档位于 `http://127.0.0.1:8174/docs`）：
+后端提供 9 个核心接口（交互式 Swagger 文档位于 `http://127.0.0.1:8174/docs`）：
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | `GET` | `/api/health` | 健康检查、SAM / RefDet 配置状态与当前计价配置 |
+| `GET` | `/api/models` | 获取可选多模态模型列表及按汇率折算后的人民币计价 |
 | `GET` | `/api/query-schema` | 返回 9 类显式 Query 标注规范定义 |
 | `GET` | `/api/project` | 读取 SQLite 中保存的当前项目 |
 | `PUT` | `/api/project` | 校验并保存完整项目（含图元、Query 关联、描述与成本） |
@@ -259,6 +270,28 @@ Project (project.json)
 # 前端 TypeScript 类型检查 + Vite 生产构建
 npm run build
 
-# 后端全套契约与单元测试（15 项：SQLite 持久化、9 类 Query、SAM2 转发、成本计费、几何沙箱安全、闭环 Agent 与 NDJSON 流式接口）
+# 后端全套契约与单元测试（SQLite、Query、两种分割协议、孔洞、重试、计费、闭环 Agent 与 NDJSON）
 npm run test:api
 ```
+
+## Codex 插件
+
+自动标注流程已封装为 [Grounding Studio Codex Plugin](plugins/grounding-studio/README.md)。加载 `$auto-label` 的**当前 Codex Agent 就是主模型**，直接看图、规划 Query、选择工具、修正并自检。插件提供 `check / init / tool / review / export / merge` 本地工具入口，复用后端的几何、裁剪、渲染与分割适配能力，不启动后端的大模型 Agent 循环。仓库插件目录位于 `.agents/plugins/marketplace.json`。
+
+```bash
+# 检查本地工具依赖，无需 REFDET 模型配置
+npm run plugin -- check --project-root .
+
+# 初始化供当前 Agent 操作的持久化会话，不自动推理
+npm run plugin -- init frontend/public/images/bedroom.jpg \
+  --output-dir out/plugin-session
+
+# 当前 Agent 通过 tool 逐步提交描述、Query、几何、自检与确认
+# 参数示例见插件说明；review 检查当前会话的完成状态
+npm run plugin -- review out/plugin-session
+
+# 插件入口与审查测试
+npm run test:plugin
+```
+
+安装方式、批量参数和调用示例见 [插件 README](plugins/grounding-studio/README.md)。

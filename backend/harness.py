@@ -34,6 +34,14 @@ from typing import Any, Literal, Protocol
 import httpx
 from pydantic import BaseModel, Field
 
+from segmentation import (
+    ImageSegmentationHttpAdapter,
+    SegmentationMask,
+    SglangSam2HttpAdapter,
+    is_sglang_sam2,
+    resolve_segmentation_urls,
+    segmentation_api_key,
+)
 from refdet import (
     QUERY_SPEC_BY_KEY,
     QUERY_TYPE_SPECS,
@@ -50,12 +58,13 @@ from refdet import (
     load_dotenv_files,
     load_pricing_from_env,
     normalize_query_type,
+    resolve_pricing_for_model,
 )
 
 load_dotenv_files()
 
 try:
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageOps
 except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
     ImageDraw = None  # type: ignore[assignment]
@@ -189,6 +198,22 @@ async def ingest_image(
             data_url = f"data:{mime};base64,{encoded}"
             resolved_name = name or Path(str(source).split("?")[0]).name or "remote_image.jpg"
 
+    # Match browser rendering and the segmentation server's EXIF-corrected coordinates.
+    if Image is not None:
+        try:
+            with Image.open(io.BytesIO(raw_bytes or base64.b64decode(data_url.split(",", 1)[1]))) as decoded:
+                if decoded.getexif().get(274, 1) in range(2, 9):
+                    oriented = ImageOps.exif_transpose(decoded)
+                    if oriented.mode not in ("RGB", "RGBA", "L", "LA", "P", "1", "I", "I;16"):
+                        oriented = oriented.convert("RGB")
+                    buffer = io.BytesIO()
+                    oriented.save(buffer, format="PNG")
+                    raw_bytes = buffer.getvalue()
+                    data_url = "data:image/png;base64," + base64.b64encode(raw_bytes).decode("ascii")
+                    width, height = oriented.size
+        except (ValueError, OSError, IndexError):
+            pass
+
     if width is None or height is None:
         if raw_bytes is None:
             raise ValueError("Image width and height are required when raw bytes are unavailable")
@@ -285,8 +310,8 @@ def _render_overlay_preview(
         return None
 
     scale = min(1.0, max_side / max(base.width, base.height, 1))
-    rw = max(64, int(round(base.width * scale)))
-    rh = max(64, int(round(base.height * scale)))
+    rw = max(1, int(round(base.width * scale)))
+    rh = max(1, int(round(base.height * scale)))
     if scale < 1.0:
         base = base.resize((rw, rh), Image.Resampling.LANCZOS)
 
@@ -302,14 +327,24 @@ def _render_overlay_preview(
         for t in g.targets:
             anchor: tuple[float, float] | None = None
             if t.geometry == "region" and t.polygons:
-                for poly in t.polygons:
+                # A target-local layer prevents holes from erasing other targets.
+                region = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+                region_draw = ImageDraw.Draw(region, "RGBA")
+                for idx in sorted(range(len(t.polygons)), key=lambda i: _polygon_area(t.polygons[i]), reverse=True):
+                    poly = t.polygons[idx]
                     if len(poly) < 3:
                         continue
                     pts = [(p[0] * sx, p[1] * sy) for p in poly]
-                    draw.polygon(pts, fill=(rgb[0], rgb[1], rgb[2], 64))
-                    draw.line(pts + [pts[0]], fill=(rgb[0], rgb[1], rgb[2], 240), width=3)
+                    region_draw.polygon(pts, fill=(rgb[0], rgb[1], rgb[2], 64))
+                    region_draw.line(pts + [pts[0]], fill=(rgb[0], rgb[1], rgb[2], 240), width=3)
+                    for hole in t.polygon_holes[idx] if idx < len(t.polygon_holes) else []:
+                        hole_pts = [(x * sx, y * sy) for x, y in hole]
+                        region_draw.polygon(hole_pts, fill=(0, 0, 0, 0))
+                        region_draw.line(hole_pts + [hole_pts[0]], fill=(*rgb, 240), width=2)
                     if anchor is None:
                         anchor = (min(p[0] for p in pts), min(p[1] for p in pts))
+                overlay.alpha_composite(region)
+                draw = ImageDraw.Draw(overlay, "RGBA")
             elif t.geometry == "point" and t.point is not None:
                 px, py = t.point[0] * sx, t.point[1] * sy
                 r = 9
@@ -609,6 +644,7 @@ def execute_geometry_code(
 # ---------------------------------------------------------------------------
 
 SegmentationToolName = Literal[
+    "segment_image",
     "sam2_box",
     "sam2_point",
     "vlm_polygon",
@@ -658,6 +694,7 @@ class GroundedTarget(BaseModel):
     line_kind: LineKind | None = None
     bbox: tuple[float, float, float, float] | None = None
     polygons: list[list[tuple[float, float]]] = Field(default_factory=list)
+    polygon_holes: list[list[list[tuple[float, float]]]] = Field(default_factory=list)
     chosen_tool: SegmentationToolName = "bbox_direct"
     executed_tool: SegmentationToolName = "bbox_direct"
     tool_reason: str = ""
@@ -741,12 +778,14 @@ class HarnessConfig(BaseModel):
     max_turns: int = Field(default=12, ge=2, le=30)
     max_cost_cny: float = Field(default=1.0, ge=0.01, le=50.0)
     enable_sam2: bool = True
+    enable_segment_image: bool = True
     enable_code_exec: bool = True
     enable_vlm_polygon: bool = True
     enable_crop_zoom: bool = True
     enable_visual_inspect: bool = True
     sam2_url: str | None = None
     sam2_api_key: str | None = None
+    segment_image_url: str | None = None
     fallback_to_bbox: bool = True
     enable_vlm_verify: bool = True
     drop_failed: bool = True
@@ -801,11 +840,13 @@ class SegmentationAdapter(Protocol):
         *,
         box: tuple[float, float, float, float] | None = None,
         points: list[dict[str, Any]] | None = None,
-    ) -> tuple[list[list[tuple[float, float]]], float | None]: ...
+    ) -> SegmentationMask | tuple[list[list[tuple[float, float]]], float | None]: ...
 
 
 class Sam2HttpAdapter:
     """HTTP adapter for an independent SAM2 segmentation service."""
+
+    supports_points = True
 
     def __init__(self, endpoint: str, api_key: str = "", timeout: float = 60.0):
         self.endpoint = endpoint.strip()
@@ -862,6 +903,12 @@ class Sam2HttpAdapter:
         return polygons, float(score) if isinstance(score, (int, float)) else None
 
 
+def _make_sam2_adapter(endpoint: str, api_key: str) -> SegmentationAdapter:
+    if is_sglang_sam2(endpoint):
+        return SglangSam2HttpAdapter(endpoint, api_key)
+    return Sam2HttpAdapter(endpoint, api_key)
+
+
 # ---------------------------------------------------------------------------
 # Tool Definitions (OpenAI Function Calling Schema — Pi-Style Minimal Core)
 # ---------------------------------------------------------------------------
@@ -872,6 +919,8 @@ def _build_agent_tools(
     sam2_available: bool,
     enable_code_exec: bool,
     enable_crop_zoom: bool,
+    segment_image_available: bool = False,
+    sam2_supports_points: bool = True,
 ) -> list[dict[str, Any]]:
     tools: list[dict[str, Any]] = [
         {
@@ -1011,7 +1060,7 @@ def _build_agent_tools(
                                     "properties": {
                                         "x": {"type": "integer"},
                                         "y": {"type": "integer"},
-                                        "label": {"type": "integer", "enum": [0, 1]},
+                                        "label": {"type": "integer", "description": "1 表示正点，0 表示负点"},
                                     },
                                     "required": ["x", "y", "label"],
                                 },
@@ -1023,6 +1072,36 @@ def _build_agent_tools(
             }
         )
 
+        if not sam2_supports_points:
+            fn = tools[-1]["function"]
+            fn["description"] = "根据已定位的 bbox 调用 SAM2 提取精确轮廓，返回 geometry_ref 供 upsert_annotation 引用。bbox 为原图 0-1000 归一化整数；仅支持框提示。"
+            fn["parameters"]["properties"].pop("points")
+            fn["parameters"]["required"] = ["bbox"]
+            fn["parameters"]["properties"]["bbox"]["required"] = ["xmin", "ymin", "xmax", "ymax"]
+
+    if segment_image_available:
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": "run_segment_image",
+                "description": (
+                    "用目标类别或自然语言描述定位并分割图中所有匹配实例，无需先提供 bbox。"
+                    "返回每个实例的 geometry_ref、标签与归一化 bbox；可选择匹配 Query 的实例引用到 upsert_annotation。"
+                    "适合未知位置或多个同类目标；已知准确 bbox 时也可自主选择 run_sam2。无匹配目标返回空 instances，不能把服务错误当作无目标。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "目标类别或自然语言描述（1-4096 字符）"},
+                        "mask_threshold": {"type": "number", "description": "掩码阈值，范围 (0, 1]，默认 0.5"},
+                        "polygon_epsilon": {"type": "number", "description": "多边形简化精度，范围 [0, 10]，默认 1.0"},
+                        "max_new_tokens": {"type": "integer", "description": "最大生成 token 数，范围 [1, 8192]，默认 512"},
+                    },
+                    "required": ["text"],
+                },
+            },
+        })
+
     tools.extend(
         [
             {
@@ -1032,7 +1111,7 @@ def _build_agent_tools(
                     "description": (
                         "写入或修正某条 Query 的标注结果（重复调用同一 query_id 即覆盖修复）。"
                         "所有坐标为 0-1000 归一化整数（x 水平左到右，y 垂直上到下）。"
-                        "可通过 geometry_ref 直接引用 run_sam2 或 run_python 生成的精确几何；或直接传 bbox / polygon / point / points。"
+                        "可通过 geometry_ref 引用 run_sam2、run_segment_image 或 run_python 返回的几何（文本分割每个实例一个引用）；或直接传 bbox / polygon / point / points。"
                         "对于 no_target 拒识类，传 targets=[]。"
                     ),
                     "parameters": {
@@ -1053,6 +1132,7 @@ def _build_agent_tools(
                                                 "code_exec",
                                                 "sam2_box",
                                                 "sam2_point",
+                                                "segment_image",
                                                 "vlm_point",
                                                 "vlm_line",
                                                 "none",
@@ -1061,7 +1141,7 @@ def _build_agent_tools(
                                         "tool_reason": {"type": "string"},
                                         "geometry_ref": {
                                             "type": "string",
-                                            "description": "引用 run_python 或 run_sam2 返回的 geometry_ref",
+                                            "description": "引用 run_python、run_sam2 或 run_segment_image 返回的 geometry_ref",
                                         },
                                         "bbox": {
                                             "type": "object",
@@ -1124,8 +1204,7 @@ def _build_agent_tools(
                         "properties": {
                             "visual_inspect": {
                                 "type": "boolean",
-                                "description": "是否渲染叠加图回传视觉自查（建议 true）",
-                                "default": True,
+                                "description": "是否渲染叠加图回传视觉自查（默认 true）",
                             }
                         },
                     },
@@ -1155,6 +1234,8 @@ def _build_agent_system_prompt(
     cfg: HarnessConfig,
     *,
     sam2_available: bool,
+    segment_image_available: bool = False,
+    sam2_supports_points: bool = True,
 ) -> str:
     specs = [QUERY_SPEC_BY_KEY[k] for k in active_keys if k in QUERY_SPEC_BY_KEY]
     spec_lines = [
@@ -1174,7 +1255,15 @@ def _build_agent_system_prompt(
         )
     if sam2_available:
         tool_guidance.append(
-            "- 边界复杂的自然物体 → 可按需调 `run_sam2`（支持 `bbox` 或正负点 `points`）获得 `geometry_ref`；切勿对文字/简单直线滥用 SAM2"
+            "- 已有准确目标框、需要提取边界 → 可自主选择 `run_sam2`（"
+            + ("支持 bbox 或正负点 points" if sam2_supports_points else "仅支持 bbox，不支持点提示")
+            + "）获得 geometry_ref；不要求所有目标都调用 SAM2"
+        )
+    if segment_image_available:
+        tool_guidance.append(
+            "- 需要按类别/自然语言寻找并分割目标、尚无准确框或有多个同类实例 → 自主选择 `run_segment_image(text=目标描述)`。"
+            "每个实例返回独立 geometry_ref，按 Query 语义选择一个或多个；与 run_sam2 之间没有固定调用顺序。"
+            "instances=[] 才表示无匹配目标，mask_area=0 仅表示空掩码；工具失败应修正参数、重试或选择其他工具，不可伪装成拒识。"
         )
     if cfg.enable_crop_zoom:
         tool_guidance.append(
@@ -1195,6 +1284,7 @@ def _build_agent_system_prompt(
 - `no_target`（无目标 / 拒识）传 `targets: []`。
 
 # 高效工作流程
+0. 每轮调用工具前，先在正文用 1–2 句简短中文说明你本轮的画面观察与计划调用的工具，便于前端流式展示你的思考与操作进展。
 1. 第 1 轮可并行调用 `save_description` 和 `plan_queries`（覆盖图中适用的多种形式，若允许 `no_target` 至少构造 1 条合理拒识样本）。
 2. 随后批量调用工具完成所有 Query 标注（同轮可并行发出多个工具调用节省轮次与成本）。
 3. 所有 Query 写完后，调用 `render_and_verify(visual_inspect=true)`：你会收到规则校验结果**以及把标注画回原图的预览图**。请仔细肉眼核查每个 `q1/q2/...` 标注是否偏位、漏框或部件框太大；发现问题就调用 `upsert_annotation`（或先 `crop_zoom`/`run_python`/`run_sam2`）修正。
@@ -1267,9 +1357,11 @@ class AutoLabelHarness:
         self,
         vlm: RefDetAgent,
         sam2: SegmentationAdapter | None = None,
+        segment_image: ImageSegmentationHttpAdapter | None = None,
     ):
         self.vlm = vlm
         self.sam2 = sam2
+        self.segment_image = segment_image
 
     @classmethod
     def from_env(
@@ -1280,6 +1372,7 @@ class AutoLabelHarness:
         model: str | None = None,
         sam2_url: str | None = None,
         sam2_api_key: str | None = None,
+        segment_image_url: str | None = None,
     ) -> AutoLabelHarness:
         load_dotenv_files()
         resolved_base = (base_url or os.getenv("REFDET_BASE_URL", "")).strip()
@@ -1289,10 +1382,11 @@ class AutoLabelHarness:
         resolved_model = (model or os.getenv("REFDET_MODEL", "gpt-4o")).strip() or "gpt-4o"
         vlm = RefDetAgent(base_url=resolved_base, api_key=resolved_key, model=resolved_model)
 
-        resolved_sam2 = (sam2_url if sam2_url is not None else os.getenv("SAM_SERVICE_URL", "")).strip()
-        resolved_sam2_key = (sam2_api_key if sam2_api_key is not None else os.getenv("SAM_API_KEY", "")).strip()
-        sam2 = Sam2HttpAdapter(resolved_sam2, resolved_sam2_key) if resolved_sam2 else None
-        return cls(vlm=vlm, sam2=sam2)
+        resolved_sam2, resolved_text = resolve_segmentation_urls(sam2_url, segment_image_url)
+        resolved_sam2_key = sam2_api_key if sam2_api_key is not None else segmentation_api_key(resolved_sam2)
+        sam2 = _make_sam2_adapter(resolved_sam2, resolved_sam2_key) if resolved_sam2 else None
+        segment_image = ImageSegmentationHttpAdapter(resolved_text, segmentation_api_key(resolved_text)) if resolved_text else None
+        return cls(vlm=vlm, sam2=sam2, segment_image=segment_image)
 
     async def arun(
         self,
@@ -1312,7 +1406,7 @@ class AutoLabelHarness:
                 await maybe
 
         cfg = config or HarnessConfig()
-        pricing = cfg.pricing or load_pricing_from_env()
+        pricing = cfg.pricing or resolve_pricing_for_model(self.vlm.model)
         usage_calls: list[TokenUsage] = []
         agent_turns: list[AgentTurnTrace] = []
 
@@ -1349,18 +1443,28 @@ class AutoLabelHarness:
 
         sam2_adapter: SegmentationAdapter | None = self.sam2
         if cfg.enable_sam2 and cfg.sam2_url:
-            sam2_adapter = Sam2HttpAdapter(cfg.sam2_url, cfg.sam2_api_key or "")
+            sam2_adapter = _make_sam2_adapter(cfg.sam2_url, cfg.sam2_api_key if cfg.sam2_api_key is not None else segmentation_api_key(cfg.sam2_url))
         if not cfg.enable_sam2:
             sam2_adapter = None
+        segment_image_adapter = self.segment_image
+        if cfg.enable_segment_image and cfg.segment_image_url:
+            segment_image_adapter = ImageSegmentationHttpAdapter(cfg.segment_image_url, segmentation_api_key(cfg.segment_image_url))
+        if not cfg.enable_segment_image:
+            segment_image_adapter = None
+        sam2_supports_points = getattr(sam2_adapter, "supports_points", True)
 
         state = _AgentState(image, active_keys)
         tools = _build_agent_tools(
             sam2_available=sam2_adapter is not None,
             enable_code_exec=cfg.enable_code_exec,
             enable_crop_zoom=cfg.enable_crop_zoom,
+            segment_image_available=segment_image_adapter is not None,
+            sam2_supports_points=sam2_supports_points,
         )
         system_prompt = _build_agent_system_prompt(
-            active_keys, cfg, sam2_available=sam2_adapter is not None
+            active_keys, cfg, sam2_available=sam2_adapter is not None,
+            segment_image_available=segment_image_adapter is not None,
+            sam2_supports_points=sam2_supports_points,
         )
 
         init_user_text = (
@@ -1417,12 +1521,17 @@ class AutoLabelHarness:
             )
 
             t_turn = time.perf_counter()
+
+            async def _on_model_delta(delta_evt: dict[str, Any], _turn: int = turn_idx) -> None:
+                await emit({"type": "assistant_delta", "turn": _turn, **delta_evt})
+
             assistant_msg, usage = await self.vlm.achat_tools(
                 messages,
                 tools,
                 temperature=cfg.temperature,
                 stage=f"Agent 第 {turn_idx} 轮",
                 pricing=pricing,
+                on_delta=_on_model_delta if on_event is not None else None,
             )
             usage_calls.append(usage)
             cum_cost = round(sum(u.total_cost for u in usage_calls), 6)
@@ -1440,7 +1549,7 @@ class AutoLabelHarness:
                 {
                     "type": "assistant_response",
                     "turn": turn_idx,
-                    "assistant_note": assistant_note[:240],
+                    "assistant_note": assistant_note[:800],
                     "tool_count": len(raw_tcs),
                     "turn_cost": usage.total_cost,
                     "cumulative_cost": cum_cost,
@@ -1452,13 +1561,16 @@ class AutoLabelHarness:
                 }
             )
 
-            # Preserve exact assistant message in conversation history
+            # Preserve exact assistant message in conversation history (including Gemini thought_signature / thinking_blocks)
             stored_assistant: dict[str, Any] = {
                 "role": "assistant",
                 "content": assistant_note,
             }
             if raw_tcs:
                 stored_assistant["tool_calls"] = raw_tcs
+            for extra_key in ("provider_specific_fields", "reasoning_content", "thinking_blocks"):
+                if extra_key in assistant_msg and assistant_msg[extra_key] is not None:
+                    stored_assistant[extra_key] = assistant_msg[extra_key]
             messages.append(stored_assistant)
 
             if not raw_tcs:
@@ -1536,7 +1648,7 @@ class AutoLabelHarness:
                         }
                     )
                     tool_out, visual_img = await self._dispatch_tool(
-                        fn_name, args, state, sam2_adapter, cfg
+                        fn_name, args, state, sam2_adapter, cfg, segment_image_adapter
                     )
                 tool_ms = int((time.perf_counter() - t_tool) * 1000)
 
@@ -1546,7 +1658,7 @@ class AutoLabelHarness:
                     stage_durations["query_generation"] += tool_ms
                 elif fn_name in ("upsert_annotation", "crop_zoom"):
                     stage_durations["query_grounding"] += tool_ms
-                elif fn_name in ("run_sam2", "run_python"):
+                elif fn_name in ("run_sam2", "run_segment_image", "run_python"):
                     stage_durations["tool_segmentation"] += tool_ms
                 elif fn_name in ("render_and_verify", "finish"):
                     stage_durations["verification"] += tool_ms
@@ -1776,6 +1888,7 @@ class AutoLabelHarness:
         state: _AgentState,
         sam2: SegmentationAdapter | None,
         cfg: HarnessConfig,
+        segment_image: ImageSegmentationHttpAdapter | None = None,
     ) -> tuple[dict[str, Any], tuple[str, str] | None]:
         image = state.image
 
@@ -1918,9 +2031,51 @@ class AutoLabelHarness:
                 None,
             )
 
+        if name == "run_segment_image":
+            if not cfg.enable_segment_image or segment_image is None:
+                return {"ok": False, "error": "文本分割未配置或已禁用，请选择其他标注工具"}, None
+            try:
+                masks = await segment_image.segment(
+                    image, text=args.get("text", ""),
+                    mask_threshold=args.get("mask_threshold", 0.5),
+                    polygon_epsilon=args.get("polygon_epsilon", 1.0),
+                    max_new_tokens=args.get("max_new_tokens", 512),
+                )
+            except Exception as exc:
+                return {"ok": False, "error": f"文本分割调用失败：{exc}。请修正参数、稍后重试或选择其他工具；服务错误不表示无目标。"}, None
+            instances = []
+            for mask in masks:
+                entry: dict[str, Any] = {"label": mask.label, "mask_area": mask.mask_area}
+                if mask.bbox is not None:
+                    x1, y1, x2, y2 = mask.bbox
+                    entry["bbox"] = {"xmin": round(x1 / image.width * 1000), "ymin": round(y1 / image.height * 1000),
+                                     "xmax": round(x2 / image.width * 1000), "ymax": round(y2 / image.height * 1000)}
+                if mask.polygons:
+                    entry["geometry_ref"] = state.put_geometry("seg", {
+                        "tool": "segment_image", "bbox": mask.bbox, "polygons": mask.polygons,
+                        "polygon_holes": mask.polygon_holes,
+                    })
+                instances.append(entry)
+            return {
+                "ok": True, "coordinate_system": "normalized_0_1000", "instances": instances,
+                "summary": f"文本分割返回 {len(instances)} 个实例、{sum('geometry_ref' in i for i in instances)} 个有效掩码" if instances else "文本分割成功：无匹配目标（instances=[]）",
+            }, None
+
         if name == "run_sam2":
             if sam2 is None:
                 return {"ok": False, "error": "SAM2 未配置，请改用 vlm_polygon / run_python / bbox_direct"}, None
+            if not getattr(sam2, "supports_points", True) and args.get("points"):
+                return {"ok": False, "error": "当前 SAM2 接口仅支持 bbox，请移除 points 并提供 bbox"}, None
+            if not getattr(sam2, "supports_points", True):
+                raw_box = args.get("bbox")
+                try:
+                    values = [raw_box[k] for k in ("xmin", "ymin", "xmax", "ymax")]
+                    valid = all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) for v in values)
+                    valid = valid and 0 <= values[0] < values[2] <= 1000 and 0 <= values[1] < values[3] <= 1000
+                except (TypeError, KeyError):
+                    valid = False
+                if not valid:
+                    return {"ok": False, "error": "SAM2 bbox 必须满足 0 ≤ xmin < xmax ≤ 1000、0 ≤ ymin < ymax ≤ 1000；不会自动裁剪或交换坐标"}, None
             px_box = norm_box_to_px(args.get("bbox"))
             px_pts: list[dict[str, Any]] = []
             if isinstance(args.get("points"), list):
@@ -1936,17 +2091,24 @@ class AutoLabelHarness:
             if px_box is None and not px_pts:
                 return {"ok": False, "error": "请至少提供 bbox 或 points 提示"}, None
             try:
-                polys, score = await sam2.segment(
+                result = await sam2.segment(
                     image, box=px_box, points=px_pts or None
                 )
+                if isinstance(result, SegmentationMask):
+                    polys, score, holes = result.polygons, result.score, result.polygon_holes
+                else:
+                    polys, score = result
+                    holes = []
             except Exception as exc:
                 return (
                     {
                         "ok": False,
-                        "error": f"SAM2 调用失败：{exc}。可调整正负点提示重试，或改用 vlm_polygon / run_python / bbox_direct。",
+                        "error": f"SAM2 调用失败：{exc}。可调整提示重试，或选择文本分割、vlm_polygon / run_python / bbox_direct。",
                     },
                     None,
                 )
+            if not polys:
+                return {"ok": False, "error": "SAM2 返回空掩码（mask_area=0），请调整 bbox 或选择其他工具"}, None
             used_tool: SegmentationToolName = "sam2_point" if px_pts and px_box is None else "sam2_box"
             ref = state.put_geometry(
                 "sam",
@@ -1954,6 +2116,7 @@ class AutoLabelHarness:
                     "tool": used_tool,
                     "bbox": px_box,
                     "polygons": polys,
+                    "polygon_holes": holes,
                     "sam2_score": score,
                 },
             )
@@ -2041,8 +2204,9 @@ class AutoLabelHarness:
                             GroundedTarget(
                                 label=label,
                                 geometry="region",
-                                bbox=box,
+                                bbox=stored.get("bbox") or box,
                                 polygons=polys,
+                                polygon_holes=stored.get("polygon_holes", []),
                                 chosen_tool=tool_used,
                                 executed_tool=tool_used,
                                 tool_reason=reason,
@@ -2310,7 +2474,9 @@ class AutoLabelHarness:
                         )
                     valid_targets.append(t)
                 elif spec.geometry == "region":
-                    poly_area = sum(_polygon_area(p) for p in t.polygons)
+                    poly_area = sum(_polygon_area(p) for p in t.polygons) - sum(
+                        _polygon_area(hole) for holes in t.polygon_holes for hole in holes
+                    )
                     if not t.polygons or poly_area < cfg.min_box_area_px:
                         issues.append(
                             VerificationIssue(
@@ -2389,7 +2555,8 @@ class AutoLabelHarness:
                         }
                     )
                 elif target.geometry == "region" and target.polygons:
-                    for poly in target.polygons:
+                    for idx in sorted(range(len(target.polygons)), key=lambda i: _polygon_area(target.polygons[i]), reverse=True):
+                        poly = target.polygons[idx]
                         if len(poly) >= 3:
                             shapes.append(
                                 {
@@ -2398,6 +2565,11 @@ class AutoLabelHarness:
                                     "points": [{"x": x, "y": y} for x, y in poly],
                                 }
                             )
+                            for hole in target.polygon_holes[idx] if idx < len(target.polygon_holes) else []:
+                                shapes.append({
+                                    "kind": "polygon", "operation": "subtract",
+                                    "points": [{"x": x, "y": y} for x, y in hole],
+                                })
                 if not shapes:
                     continue
 
@@ -2449,6 +2621,8 @@ def _summarize_args(name: str, args: dict[str, Any]) -> str:
         return f"{args.get('label', 'geometry')} ({len(str(args.get('code', '')))} chars)"
     if name == "run_sam2":
         return f"{args.get('label', 'sam2')} (box={'yes' if args.get('bbox') else 'no'}, pts={len(args.get('points') or [])})"
+    if name == "run_segment_image":
+        return str(args.get("text", ""))[:100]
     if name == "upsert_annotation":
         ts = args.get("targets")
         return f"{args.get('query_id', '')} ({len(ts) if isinstance(ts, list) else 0} 目标)"
@@ -2476,11 +2650,14 @@ async def _run_cli() -> None:
     parser.add_argument("--trace", default="", help="Output path for full agent trace JSON")
     parser.add_argument("--preview", default="", help="Optional path to save overlay preview JPEG")
     parser.add_argument("--project-name", default="自动标注项目")
+    parser.add_argument("--model", default=None, help="Override VLM model ID, e.g. gemini-4-hydrogen")
     parser.add_argument("--max-queries", type=int, default=10)
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--max-cost", type=float, default=1.0, help="Max RMB cost per image")
     parser.add_argument("--sam2-url", default=None)
+    parser.add_argument("--segment-image-url", default=None)
     parser.add_argument("--no-sam2", action="store_true")
+    parser.add_argument("--no-segment-image", action="store_true")
     parser.add_argument("--no-code-exec", action="store_true")
     parser.add_argument("--no-visual-inspect", action="store_true")
     parser.add_argument("--instruction", default="")
@@ -2498,15 +2675,17 @@ async def _run_cli() -> None:
     else:
         raise SystemExit(f"Input path not found: {target_path}")
 
-    harness = AutoLabelHarness.from_env(sam2_url=args.sam2_url)
+    harness = AutoLabelHarness.from_env(model=args.model, sam2_url=args.sam2_url, segment_image_url=args.segment_image_url)
     cfg = HarnessConfig(
         max_queries=args.max_queries,
         max_turns=args.max_turns,
         max_cost_cny=args.max_cost,
         enable_sam2=not args.no_sam2,
+        enable_segment_image=not args.no_segment_image,
         enable_code_exec=not args.no_code_exec,
         enable_visual_inspect=not args.no_visual_inspect,
         sam2_url=args.sam2_url,
+        segment_image_url=args.segment_image_url,
         extra_instruction=args.instruction,
     )
 

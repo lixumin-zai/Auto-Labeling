@@ -14,6 +14,7 @@ import type { SamPoint } from "./AnnotationCanvas";
 export type Settings = {
   apiUrl: string;
   samUrl: string;
+  segmentImageUrl: string;
   refdetUrl: string;
   refdetApiKey: string;
   refdetModel: string;
@@ -23,6 +24,7 @@ export type Settings = {
 export const defaultSettings: Settings = {
   apiUrl: "/api",
   samUrl: "",
+  segmentImageUrl: "",
   refdetUrl: "",
   refdetApiKey: "",
   refdetModel: "",
@@ -86,7 +88,7 @@ export async function predictMask(
       box,
       service_url: settings.samUrl || undefined,
     }),
-  });
+  }, 330000);
   if (
     !Array.isArray(body.polygons) ||
     !body.polygons.length ||
@@ -101,14 +103,22 @@ export async function predictMask(
     )
   )
     throw new Error("SAM 返回结果中没有有效的多边形，请检查服务协议。");
-  return body.polygons.map((polygon: number[][]) => ({
+  const toShape = (polygon: number[][], operation: "add" | "subtract"): Shape => ({
     kind: "polygon",
-    operation: "add",
+    operation,
     points: polygon.map(([x, y]) => ({
       x: Math.max(0, Math.min(image.width, x)),
       y: Math.max(0, Math.min(image.height, y)),
     })),
-  }));
+  });
+  const area = (p: number[][]) => Math.abs(p.reduce((sum, [x, y], i) => {
+    const [nx, ny] = p[(i + 1) % p.length];
+    return sum + x * ny - nx * y;
+  }, 0));
+  return (body.polygons as number[][][])
+    .map((polygon, i) => ({ polygon, holes: (body.polygon_holes?.[i] ?? []) as number[][][] }))
+    .sort((a, b) => area(b.polygon) - area(a.polygon))
+    .flatMap(({ polygon, holes }) => [toShape(polygon, "add"), ...holes.map(h => toShape(h, "subtract"))]);
 }
 
 export type HarnessStageTrace = {
@@ -202,6 +212,14 @@ export type HarnessStreamEvent =
       cumulative_cost: number;
     }
   | {
+      type: "assistant_delta";
+      turn: number;
+      channel: "reasoning" | "content" | "tool_args";
+      delta: string;
+      tool_index?: number;
+      tool_name?: string;
+    }
+  | {
       type: "assistant_response";
       turn: number;
       assistant_note: string;
@@ -266,13 +284,96 @@ export type HarnessStreamEvent =
       message: string;
     };
 
+export type ModelPreset = {
+  id: string;
+  label: string;
+  provider: string;
+  capabilities: string;
+  context_window: string;
+  max_output: string;
+  native_currency: "CNY" | "USD";
+  native_input_per_m: number;
+  native_output_per_m: number;
+  native_cache_hit_per_m: number;
+  usd_to_cny_rate: number;
+  pricing: CostSummary["pricing"];
+  is_default: boolean;
+};
+
+export type ModelCatalog = {
+  default_model: string;
+  usd_to_cny_rate: number;
+  currency: string;
+  models: ModelPreset[];
+};
+
+export const DEFAULT_MODEL_CATALOG: ModelCatalog = {
+  default_model: "doubao-seed-2-1-pro-260915",
+  usd_to_cny_rate: 6.7,
+  currency: "CNY",
+  models: [
+    {
+      id: "doubao-seed-2-1-pro-260915",
+      label: "豆包 Seed 2.1 Pro",
+      provider: "火山引擎 / Doubao",
+      capabilities: "全模态 · 视觉工具调用",
+      context_window: "256K",
+      max_output: "32K",
+      native_currency: "CNY",
+      native_input_per_m: 4.8,
+      native_output_per_m: 24.0,
+      native_cache_hit_per_m: 1.2,
+      usd_to_cny_rate: 6.7,
+      pricing: {
+        input_per_m: 4.8,
+        output_per_m: 24.0,
+        cache_hit_per_m: 1.2,
+        currency: "CNY",
+      },
+      is_default: true,
+    },
+    {
+      id: "gemini-4-hydrogen",
+      label: "Gemini 4 Hydrogen",
+      provider: "Google / Gemini",
+      capabilities: "全模态",
+      context_window: "1M",
+      max_output: "64K",
+      native_currency: "USD",
+      native_input_per_m: 1.05,
+      native_output_per_m: 5.25,
+      native_cache_hit_per_m: 0.053,
+      usd_to_cny_rate: 6.7,
+      pricing: {
+        input_per_m: 7.035,
+        output_per_m: 35.175,
+        cache_hit_per_m: 0.3551,
+        currency: "CNY",
+      },
+      is_default: false,
+    },
+  ],
+};
+
+export async function fetchModelCatalog(
+  settings: Settings,
+): Promise<ModelCatalog> {
+  const body = await requestAPI(settings, "/models", undefined, 10000);
+  if (!Array.isArray(body.models) || !body.models.length) {
+    return DEFAULT_MODEL_CATALOG;
+  }
+  return body as ModelCatalog;
+}
+
 export type HarnessRunOptions = {
+  model?: string;
   queryTypes?: QueryTypeKey[];
   extraInstruction?: string;
   maxQueries?: number;
   maxTurns?: number;
   maxCostCny?: number;
   enableSam2?: boolean;
+  enableSegmentImage?: boolean;
   enableCodeExec?: boolean;
   enableVlmPolygon?: boolean;
   enableCropZoom?: boolean;
@@ -299,14 +400,16 @@ function buildHarnessPayload(
     max_turns: options.maxTurns ?? 12,
     max_cost_cny: options.maxCostCny ?? 1.0,
     enable_sam2: options.enableSam2 ?? true,
+    enable_segment_image: options.enableSegmentImage ?? true,
     enable_code_exec: options.enableCodeExec ?? true,
     enable_vlm_polygon: options.enableVlmPolygon ?? true,
     enable_crop_zoom: options.enableCropZoom ?? true,
     enable_visual_inspect: options.enableVisualInspect ?? true,
     base_url: settings.refdetUrl || undefined,
     api_key: settings.refdetApiKey || undefined,
-    model: settings.refdetModel || undefined,
+    model: options.model || settings.refdetModel || undefined,
     sam2_url: settings.samUrl || undefined,
+    segment_image_url: settings.segmentImageUrl || undefined,
     color_offset: image.elements.length,
   };
 }

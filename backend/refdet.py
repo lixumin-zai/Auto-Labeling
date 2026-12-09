@@ -21,6 +21,7 @@ import mimetypes
 import os
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -310,24 +311,152 @@ class PricingConfig(BaseModel):
     currency: str = Field(default="CNY")
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return default
+
+
+def load_usd_to_cny_rate() -> float:
+    load_dotenv_files()
+    rate = _env_float("USD_TO_CNY_RATE", 6.7)
+    return rate if rate > 0 else 6.7
+
+
 def load_pricing_from_env() -> PricingConfig:
     load_dotenv_files()
-
-    def _f(name: str, default: float) -> float:
-        raw = os.getenv(name, "").strip()
-        if not raw:
-            return default
-        try:
-            return max(0.0, float(raw))
-        except ValueError:
-            return default
-
     return PricingConfig(
-        input_per_m=_f("REFDET_PRICE_INPUT_PER_M", 4.8),
-        output_per_m=_f("REFDET_PRICE_OUTPUT_PER_M", 24.0),
-        cache_hit_per_m=_f("REFDET_PRICE_CACHE_HIT_PER_M", 1.2),
+        input_per_m=_env_float("REFDET_PRICE_INPUT_PER_M", 4.8),
+        output_per_m=_env_float("REFDET_PRICE_OUTPUT_PER_M", 24.0),
+        cache_hit_per_m=_env_float("REFDET_PRICE_CACHE_HIT_PER_M", 1.2),
         currency=os.getenv("REFDET_CURRENCY", "CNY").strip() or "CNY",
     )
+
+
+class ModelPreset(BaseModel):
+    id: str
+    label: str
+    provider: str = ""
+    capabilities: str = ""
+    context_window: str = ""
+    max_output: str = ""
+    native_currency: Literal["CNY", "USD"] = "CNY"
+    native_input_per_m: float
+    native_output_per_m: float
+    native_cache_hit_per_m: float
+    usd_to_cny_rate: float = 6.7
+    pricing: PricingConfig
+    is_default: bool = False
+
+
+def get_model_presets() -> list[ModelPreset]:
+    """Return selectable multimodal model presets with all billing normalized to CNY."""
+    load_dotenv_files()
+    rate = load_usd_to_cny_rate()
+    default_model = (
+        os.getenv("REFDET_MODEL", "doubao-seed-2-1-pro-260915").strip()
+        or "doubao-seed-2-1-pro-260915"
+    )
+
+    doubao_in = _env_float("REFDET_PRICE_INPUT_PER_M", 4.8)
+    doubao_out = _env_float("REFDET_PRICE_OUTPUT_PER_M", 24.0)
+    doubao_hit = _env_float("REFDET_PRICE_CACHE_HIT_PER_M", 1.2)
+
+    gem_in_usd = _env_float("GEMINI_HYDROGEN_PRICE_INPUT_USD", 1.05)
+    gem_out_usd = _env_float("GEMINI_HYDROGEN_PRICE_OUTPUT_USD", 5.25)
+    gem_hit_usd = _env_float("GEMINI_HYDROGEN_PRICE_CACHE_HIT_USD", 0.053)
+
+    presets: list[ModelPreset] = [
+        ModelPreset(
+            id="doubao-seed-2-1-pro-260915",
+            label="豆包 Seed 2.1 Pro",
+            provider="火山引擎 / Doubao",
+            capabilities="全模态 · 视觉工具调用",
+            context_window="256K",
+            max_output="32K",
+            native_currency="CNY",
+            native_input_per_m=doubao_in,
+            native_output_per_m=doubao_out,
+            native_cache_hit_per_m=doubao_hit,
+            usd_to_cny_rate=rate,
+            pricing=PricingConfig(
+                input_per_m=round(doubao_in, 6),
+                output_per_m=round(doubao_out, 6),
+                cache_hit_per_m=round(doubao_hit, 6),
+                currency="CNY",
+            ),
+        ),
+        ModelPreset(
+            id="gemini-4-hydrogen",
+            label="Gemini 4 Hydrogen",
+            provider="Google / Gemini",
+            capabilities="全模态",
+            context_window="1M",
+            max_output="64K",
+            native_currency="USD",
+            native_input_per_m=gem_in_usd,
+            native_output_per_m=gem_out_usd,
+            native_cache_hit_per_m=gem_hit_usd,
+            usd_to_cny_rate=rate,
+            pricing=PricingConfig(
+                input_per_m=round(gem_in_usd * rate, 6),
+                output_per_m=round(gem_out_usd * rate, 6),
+                cache_hit_per_m=round(gem_hit_usd * rate, 6),
+                currency="CNY",
+            ),
+        ),
+    ]
+
+    if not any(p.id.lower() == default_model.lower() for p in presets):
+        env_pricing = load_pricing_from_env()
+        presets.insert(
+            0,
+            ModelPreset(
+                id=default_model,
+                label=default_model,
+                provider="自定义配置",
+                capabilities="全模态",
+                native_currency="USD" if env_pricing.currency.upper() == "USD" else "CNY",
+                native_input_per_m=env_pricing.input_per_m,
+                native_output_per_m=env_pricing.output_per_m,
+                native_cache_hit_per_m=env_pricing.cache_hit_per_m,
+                usd_to_cny_rate=rate,
+                pricing=PricingConfig(
+                    input_per_m=round(
+                        env_pricing.input_per_m * (rate if env_pricing.currency.upper() == "USD" else 1.0),
+                        6,
+                    ),
+                    output_per_m=round(
+                        env_pricing.output_per_m * (rate if env_pricing.currency.upper() == "USD" else 1.0),
+                        6,
+                    ),
+                    cache_hit_per_m=round(
+                        env_pricing.cache_hit_per_m * (rate if env_pricing.currency.upper() == "USD" else 1.0),
+                        6,
+                    ),
+                    currency="CNY",
+                ),
+            ),
+        )
+
+    for p in presets:
+        p.is_default = p.id.lower() == default_model.lower()
+
+    return presets
+
+
+def resolve_pricing_for_model(model: str | None) -> PricingConfig:
+    """Resolve CNY pricing for a selected model ID, automatically converting USD presets via USD_TO_CNY_RATE."""
+    target = (model or "").strip().lower()
+    if target:
+        for preset in get_model_presets():
+            if preset.id.lower() == target:
+                return preset.pricing
+    return load_pricing_from_env()
 
 
 class TokenUsage(BaseModel):
@@ -699,6 +828,50 @@ def _to_image_url(image: str | Path) -> str:
     return image
 
 
+_VERTEX_UNSUPPORTED_SCHEMA_KEYS = {
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "additionalProperties",
+    "$schema",
+    "default",
+    "const",
+    "examples",
+}
+
+
+def _sanitize_schema_node(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_sanitize_schema_node(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    cleaned: dict[str, Any] = {}
+    for k, v in node.items():
+        if k in _VERTEX_UNSUPPORTED_SCHEMA_KEYS:
+            continue
+        if k == "enum" and isinstance(v, list) and not all(isinstance(x, str) for x in v):
+            continue
+        cleaned[k] = _sanitize_schema_node(v)
+    return cleaned
+
+
+def _sanitize_tools_for_vertex(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip JSON Schema fields rejected by Vertex AI / Gemini function_declarations."""
+    sanitized: list[dict[str, Any]] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            sanitized.append(tool)
+            continue
+        copy_tool = dict(tool)
+        fn = copy_tool.get("function")
+        if isinstance(fn, dict):
+            copy_fn = dict(fn)
+            if "parameters" in copy_fn:
+                copy_fn["parameters"] = _sanitize_schema_node(copy_fn["parameters"])
+            copy_tool["function"] = copy_fn
+        sanitized.append(copy_tool)
+    return sanitized
+
+
 class RefDetAgent:
     """OpenAI-compatible multimodal RefDet agent supporting all 9 query forms."""
 
@@ -720,9 +893,10 @@ class RefDetAgent:
         )
         env_effort = os.getenv("REFDET_REASONING_EFFORT", "").strip()
         if reasoning_effort is not None:
-            self.reasoning_effort = reasoning_effort.strip() or None
+            cleaned = reasoning_effort.strip()
+            self.reasoning_effort = None if cleaned.lower() in ("", "off", "none") else cleaned
         elif env_effort:
-            self.reasoning_effort = env_effort
+            self.reasoning_effort = None if env_effort.lower() in ("off", "none") else env_effort
         elif any(tok in model.lower() for tok in ("seed-2", "seed-1-6", "thinking")):
             self.reasoning_effort = "minimal"
         else:
@@ -819,35 +993,194 @@ class RefDetAgent:
         stage: str = "agent_turn",
         pricing: PricingConfig | None = None,
         tool_choice: str | dict[str, Any] = "auto",
+        on_delta: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> tuple[dict[str, Any], TokenUsage]:
-        """Single turn of OpenAI-compatible function/tool calling with token & cost accounting."""
-        resolved_pricing = pricing or load_pricing_from_env()
+        """Single turn of OpenAI-compatible function/tool calling with optional SSE streaming & cost accounting."""
+        resolved_pricing = pricing or resolve_pricing_for_model(self.model)
+        safe_tools = (
+            _sanitize_tools_for_vertex(tools)
+            if "gemini" in self.model.lower()
+            else tools
+        )
         payload: dict[str, Any] = {
             "model": self.model,
             "temperature": temperature,
             "messages": messages,
-            "tools": tools,
+            "tools": safe_tools,
             "tool_choice": tool_choice,
         }
         if self.reasoning_effort:
             payload["reasoning_effort"] = self.reasoning_effort
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(
-                self._endpoint(), json=payload, headers=self._headers()
-            )
-            self._raise_for_status(response)
-            body = response.json()
+        if on_delta is None:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    self._endpoint(), json=payload, headers=self._headers()
+                )
+                self._raise_for_status(response)
+                body = response.json()
 
-        choices = body.get("choices")
-        if not isinstance(choices, list) or not choices:
-            raise ValueError("Upstream response missing 'choices'")
-        message = choices[0].get("message") or {}
+            choices = body.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise ValueError("Upstream response missing 'choices'")
+            message = choices[0].get("message") or {}
+            usage = compute_token_usage(
+                body.get("usage"),
+                resolved_pricing,
+                stage=stage,
+                model=str(body.get("model") or self.model),
+            )
+            return message, usage
+
+        async def _emit_delta(item: dict[str, Any]) -> None:
+            maybe = on_delta(item)
+            if maybe is not None:
+                await maybe
+
+        payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+        thinking_blocks: list[Any] = []
+        top_provider_fields: dict[str, Any] = {}
+        raw_usage: dict[str, Any] | None = None
+        resp_model = self.model
+
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with client.stream(
+                "POST", self._endpoint(), json=payload, headers=self._headers()
+            ) as response:
+                if not response.is_success:
+                    await response.aread()
+                    self._raise_for_status(response)
+
+                content_type = (response.headers.get("content-type") or "").lower()
+                if "text/event-stream" not in content_type:
+                    await response.aread()
+                    body = response.json()
+                    choices = body.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        raise ValueError("Upstream response missing 'choices'")
+                    message = choices[0].get("message") or {}
+                    raw_c = message.get("content") or ""
+                    if isinstance(raw_c, str) and raw_c:
+                        await _emit_delta({"channel": "content", "delta": raw_c})
+                    usage = compute_token_usage(
+                        body.get("usage"),
+                        resolved_pricing,
+                        stage=stage,
+                        model=str(body.get("model") or self.model),
+                    )
+                    return message, usage
+
+                async for raw_line in response.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or line.startswith(":") or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("model"):
+                        resp_model = str(chunk["model"])
+                    if isinstance(chunk.get("usage"), dict):
+                        raw_usage = chunk["usage"]
+                    choices = chunk.get("choices") or []
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    if not isinstance(delta, dict):
+                        continue
+
+                    if isinstance(delta.get("provider_specific_fields"), dict):
+                        top_provider_fields.update(delta["provider_specific_fields"])
+                    if isinstance(delta.get("thinking_blocks"), list):
+                        thinking_blocks.extend(delta["thinking_blocks"])
+
+                    reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(reasoning_delta, str) and reasoning_delta:
+                        reasoning_parts.append(reasoning_delta)
+                        await _emit_delta({"channel": "reasoning", "delta": reasoning_delta})
+
+                    content_delta = delta.get("content")
+                    c_text = ""
+                    if isinstance(content_delta, str):
+                        c_text = content_delta
+                    elif isinstance(content_delta, list):
+                        c_text = "".join(
+                            str(part.get("text", ""))
+                            for part in content_delta
+                            if isinstance(part, dict) and part.get("text")
+                        )
+                    if c_text:
+                        content_parts.append(c_text)
+                        await _emit_delta({"channel": "content", "delta": c_text})
+
+                    tc_deltas = delta.get("tool_calls")
+                    if isinstance(tc_deltas, list):
+                        for tc_delta in tc_deltas:
+                            if not isinstance(tc_delta, dict):
+                                continue
+                            idx = int(tc_delta.get("index", len(tool_calls_by_idx)))
+                            entry = tool_calls_by_idx.get(idx)
+                            if entry is None:
+                                entry = {
+                                    "id": "",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                }
+                                tool_calls_by_idx[idx] = entry
+                            if tc_delta.get("id"):
+                                entry["id"] = str(tc_delta["id"])
+                            if tc_delta.get("type"):
+                                entry["type"] = str(tc_delta["type"])
+                            if isinstance(tc_delta.get("provider_specific_fields"), dict):
+                                entry.setdefault("provider_specific_fields", {}).update(
+                                    tc_delta["provider_specific_fields"]
+                                )
+                            fn_delta = tc_delta.get("function") or {}
+                            if isinstance(fn_delta, dict):
+                                name_part = str(fn_delta.get("name") or "")
+                                args_part = str(fn_delta.get("arguments") or "")
+                                if name_part:
+                                    entry["function"]["name"] += name_part
+                                if args_part:
+                                    entry["function"]["arguments"] += args_part
+                                if name_part or args_part:
+                                    await _emit_delta(
+                                        {
+                                            "channel": "tool_args",
+                                            "tool_index": idx,
+                                            "tool_name": entry["function"]["name"],
+                                            "delta": args_part,
+                                        }
+                                    )
+
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(content_parts),
+        }
+        if tool_calls_by_idx:
+            message["tool_calls"] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+        if reasoning_parts:
+            message["reasoning_content"] = "".join(reasoning_parts)
+        if thinking_blocks:
+            message["thinking_blocks"] = thinking_blocks
+        if top_provider_fields:
+            message["provider_specific_fields"] = top_provider_fields
+
         usage = compute_token_usage(
-            body.get("usage"),
+            raw_usage,
             resolved_pricing,
             stage=stage,
-            model=str(body.get("model") or self.model),
+            model=resp_model,
         )
         return message, usage
 
@@ -863,7 +1196,7 @@ class RefDetAgent:
         max_retries: int = 2,
     ) -> tuple[dict[str, Any], str, list[TokenUsage]]:
         """Send a chat completion request, parse JSON (with retry on format error), and return token usage."""
-        resolved_pricing = pricing or load_pricing_from_env()
+        resolved_pricing = pricing or resolve_pricing_for_model(self.model)
         user_content: Any
         if image is not None:
             image_url = _to_image_url(image)
@@ -959,7 +1292,7 @@ class RefDetAgent:
         extra_instruction: str = "",
         temperature: float = 0.2,
     ) -> RefDetResult:
-        pricing = load_pricing_from_env()
+        pricing = resolve_pricing_for_model(self.model)
         payload = self._build_payload(image, query_types, extra_instruction, temperature)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(self._endpoint(), json=payload, headers=self._headers())
