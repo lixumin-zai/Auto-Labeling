@@ -48,6 +48,11 @@ class AgentToolIntegrationTests(unittest.TestCase):
         # Copy only implementation sources, never .env, credentials or sample assets.
         for name in ("harness.py", "refdet.py", "segmentation.py", "main.py"):
             shutil.copyfile(REPOSITORY / "backend" / name, self.backend / name)
+        shutil.copytree(
+            REPOSITORY / "backend" / "services",
+            self.backend / "services",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         self.caller = self.base / "caller"
         self.caller.mkdir()
         self.image = self.caller / "drawing $(literal).png"
@@ -71,17 +76,18 @@ class AgentToolIntegrationTests(unittest.TestCase):
         with (self.backend / "harness.py").open("a", encoding="utf-8") as target:
             target.write(tripwire + "AutoLabelHarness.from_env = classmethod(_forbidden_model_call)\n"
                          + "AutoLabelHarness.arun = _forbidden_model_call\n")
-        with (self.backend / "segmentation.py").open("a", encoding="utf-8") as target:
+        with (self.backend / "services" / "segment_image.py").open("a", encoding="utf-8") as target:
             target.write(
-                "\nif os.environ.get('GROUNDING_TEST_SEGMENT_FAIL') == '1':\n"
+                "\nimport os as _os\n"
+                "if _os.environ.get('GROUNDING_TEST_SEGMENT_FAIL') == '1':\n"
                 "    async def _failed_segmentation(*args, **kwargs):\n"
                 "        raise RuntimeError('Synthetic segmentation service failure')\n"
                 "    ImageSegmentationHttpAdapter.segment = _failed_segmentation\n"
-                "elif os.environ.get('GROUNDING_TEST_SEGMENT_MOCK'):\n"
+                "elif _os.environ.get('GROUNDING_TEST_SEGMENT_MOCK'):\n"
                 "    async def _mock_segmentation(self, image, *, text, mask_threshold=0.5, polygon_epsilon=1.0, max_new_tokens=512):\n"
                 "        import json as _json\n"
                 "        from pathlib import Path as _Path\n"
-                "        log_path = _Path(os.environ['GROUNDING_TEST_SEGMENT_MOCK'])\n"
+                "        log_path = _Path(_os.environ['GROUNDING_TEST_SEGMENT_MOCK'])\n"
                 "        records = _json.loads(log_path.read_text()) if log_path.exists() else []\n"
                 "        records.append({'endpoint': self.endpoint, 'api_key': self.api_key, 'timeout': self.timeout, 'text': text})\n"
                 "        log_path.write_text(_json.dumps(records, ensure_ascii=False))\n"
@@ -96,17 +102,17 @@ class AgentToolIntegrationTests(unittest.TestCase):
             "socket.socket.connect = refuse_network\n"
             "socket.socket.connect_ex = refuse_network\n"
             "socket.create_connection = refuse_network\n"
-            "if os.environ.get('GROUNDING_TEST_UPLOAD_LOG'):\n"
+            "if os.environ.get('GROUNDING_TEST_UPLOAD_LOG') or os.environ.get('GROUNDING_TEST_SERVICE_MOCK'):\n"
             "    import httpx, json\n"
-            "    capture = Path(os.environ['GROUNDING_TEST_UPLOAD_LOG'])\n"
-            "    class LocalUploadClient:\n"
+            "    capture = Path(os.environ.get('GROUNDING_TEST_UPLOAD_LOG') or os.environ['GROUNDING_TEST_SERVICE_MOCK'])\n"
+            "    class LocalMockHttpClient:\n"
             "        def __init__(self, *args, **kwargs): pass\n"
             "        async def __aenter__(self): return self\n"
             "        async def __aexit__(self, *args): return False\n"
             "        def record(self, method, url, payload=None):\n"
             "            records = json.loads(capture.read_text()) if capture.exists() else []\n"
             "            records.append({'method': method, 'url': str(url), 'payload': payload})\n"
-            "            capture.write_text(json.dumps(records))\n"
+            "            capture.write_text(json.dumps(records, ensure_ascii=False))\n"
             "        async def get(self, url, **kwargs):\n"
             "            self.record('GET', url)\n"
             "            remote = Path(os.environ['GROUNDING_TEST_REMOTE_PROJECT'])\n"
@@ -114,7 +120,14 @@ class AgentToolIntegrationTests(unittest.TestCase):
             "        async def put(self, url, json=None, **kwargs):\n"
             "            self.record('PUT', url, json)\n"
             "            return httpx.Response(200, json={'saved': True, 'images': len(json['images'])}, request=httpx.Request('PUT', url))\n"
-            "    httpx.AsyncClient = LocalUploadClient\n", encoding="utf-8")
+            "        async def post(self, url, json=None, **kwargs):\n"
+            "            self.record('POST', url, json)\n"
+            "            mock_resp = Path(os.environ['GROUNDING_TEST_SERVICE_RESPONSE'])\n"
+            "            return httpx.Response(200, json=json_loads_path(mock_resp), request=httpx.Request('POST', url))\n"
+            "    def json_loads_path(p):\n"
+            "        import json as _j\n"
+            "        return _j.loads(p.read_text(encoding='utf-8'))\n"
+            "    httpx.AsyncClient = LocalMockHttpClient\n", encoding="utf-8")
 
     def tearDown(self) -> None:
         self.assertFalse(self.forbidden.exists(), "A model or network tripwire was invoked")
@@ -614,6 +627,58 @@ class AgentToolIntegrationTests(unittest.TestCase):
         exported = self.invoke("export", str(self.output), "--status", "done")
         project = json.loads(Path(exported["project_json"]).read_text(encoding="utf-8"))
         self.assertEqual([ex["category"] for ex in project["images"][0]["expressions"]], ["基础类别", "文本"])
+
+    def test_plugin_doubao_grounding_calls_fastapi_service_registers_refs_and_preview(self) -> None:
+        self.initialize("basic_category,text")
+        self.tool("save_description", {"domain": "合成测试", "summary": "验证通过主 FastAPI 调用豆包多物体 label:caption:[x1,y1,x2,y2] 一次性 Grounding 服务。"})
+        self.tool("plan_queries", {"queries": [
+            {"query_id": "q1", "query_type": "basic_category", "query": "电流表"},
+            {"query_id": "q2", "query_type": "text", "query": '文本"A"'},
+        ]})
+        preview_b64 = "data:image/png;base64," + base64.b64encode(self.image.read_bytes()).decode("ascii")
+        mock_response = {
+            "model": "doubao-seed-2-1-pro-260915",
+            "width": 200,
+            "height": 100,
+            "prompt": "电流表、文本\"A\"",
+            "raw_text": "电流表:左下角的电流表:[100,100,500,800]\n文本:字母A:[600,200,700,400]",
+            "lines": [
+                "电流表:左下角的电流表:[100,100,500,800]",
+                "文本:字母A:[600,200,700,400]",
+            ],
+            "detections": [
+                {"index": 0, "label": "电流表", "caption": "左下角的电流表", "bbox_norm": [100, 100, 500, 800], "bbox_px": [20.0, 10.0, 100.0, 80.0], "line": "电流表:左下角的电流表:[100,100,500,800]"},
+                {"index": 1, "label": "文本", "caption": "字母A", "bbox_norm": [600, 200, 700, 400], "bbox_px": [120.0, 20.0, 140.0, 40.0], "line": "文本:字母A:[600,200,700,400]"},
+            ],
+            "elements": [],
+            "cost": {"currency": "CNY", "total_cost": 0.012, "total_tokens": 1200},
+            "preview_image": preview_b64,
+        }
+        resp_file = self.caller / "doubao-resp.json"
+        resp_file.write_text(json.dumps(mock_response, ensure_ascii=False), encoding="utf-8")
+        call_log = self.caller / "doubao-log.json"
+        out = self.invoke(
+            "tool", str(self.output), "--name", "run_doubao_grounding",
+            "--api-url", "http://synthetic.invalid:8174/api",
+            "--args", json.dumps({"queries": ["电流表", '文本"A"']}, ensure_ascii=False),
+            extra_env={"GROUNDING_TEST_SERVICE_MOCK": str(call_log), "GROUNDING_TEST_SERVICE_RESPONSE": str(resp_file)},
+        )
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["result"]["has_visual_preview"])
+        self.assertIn("电流表:左下角的电流表:[100,100,500,800]", out["result"]["raw_text"])
+        self.assertTrue(Path(out["visual_path"]).is_file())
+        self.assertIn("doubao-", Path(out["visual_path"]).name)
+        calls = json.loads(call_log.read_text(encoding="utf-8"))
+        self.assertEqual(calls[0]["url"], "http://synthetic.invalid:8174/api/services/doubao-grounding")
+        self.assertTrue(calls[0]["payload"]["include_preview"])
+        refs = [det["geometry_ref"] for det in out["result"]["detections"]]
+        self.assertEqual(len(refs), 2)
+        self.tool("upsert_annotation", {"query_id": "q1", "targets": [{"label": "电流表", "geometry_ref": refs[0]}]})
+        self.tool("upsert_annotation", {"query_id": "q2", "targets": [{"label": '文本"A"', "geometry_ref": refs[1]}]})
+        self.acknowledge_preview()
+        self.tool("finish")
+        exported = self.invoke("export", str(self.output), "--status", "done")
+        self.assertTrue(exported["ok"])
 
     def test_richness_warning_counts_shared_geometry_and_respects_scope(self) -> None:
         self.initialize("basic_category,spatial,ordinal")

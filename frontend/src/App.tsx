@@ -189,6 +189,7 @@ const toolDisplayLabels: Record<string, string> = {
   sam2_box: "SAM2 框分割",
   sam2_point: "SAM2 点分割",
   segment_image: "文本分割",
+  doubao_grounding: "豆包一次性 Grounding",
   vlm_polygon: "VLM 轮廓描边",
   code_exec: "Python 几何代码",
   bbox_direct: "紧致 BBox",

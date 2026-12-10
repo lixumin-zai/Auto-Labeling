@@ -163,7 +163,23 @@ npm run plugin -- tool out/circuit --name run_segment_image \
 2. 当前 Agent **先用 `view_image` 打开 `visual_path` 肉眼判断分割质量**：
    - **效果好**（轮廓贴合准确、无多切/漏切/粘连、未包含周围文字标号）→ **直接保留**，将对应 `geometry_ref` 写入 `upsert_annotation`（并可用 `also_query_ids` 一次性绑定该元素的多维表达）；
    - **效果不好**（偏位、粘连、切错、漏掉细小内部部件如接线柱）→ **不要直接采用**，可调整 `text` / `mask_threshold` / `polygon_epsilon` 重新调用 `run_segment_image`，或改用 `run_python`（可从 `geometries[ref]` 读取初版轮廓进行裁切修补，或自写像素/多边形代码）或手动 `vlm_polygon` / `bbox_direct` 精确修正！
-3. `instances=[]` 表示服务成功但无匹配目标；配置缺失或 HTTP/服务报错会保留错误，不能替换成 `no_target`。
+3. `instances=[]` 表示服务成功但无匹配目标；配置缺失或 HTTP/服务报错会保留错误，不能替换成 `no_target`。如需通过主 FastAPI 网关（`POST /api/services/segment-image`）转发，可加 `--via-api --api-url http://127.0.0.1:8174/api`。
+
+## 豆包一次性 Grounding 服务（通过主 FastAPI `/api/services/doubao-grounding`）
+
+主 FastAPI（默认 `http://127.0.0.1:8174/api`，可在本地 `.env` 配置 `GROUNDING_API_URL` 或通过 `--api-url` 覆盖）统一提供 `POST /api/services/doubao-grounding`，采用简洁的**多物体行式协议**（`label:caption:[x1,y1,x2,y2]`，找不到目标返回 `NONE`，1000×1000 归一化整数坐标）：
+
+```bash
+# 单句多目标（如“电流表的所有接线柱”）或一次传入多个物体描述
+npm run plugin -- tool out/circuit --name run_doubao_grounding \
+  --args '{"queries":["电流表","电流表的所有接线柱","两个灯泡","开关S₁的刀片"]}'
+
+# 也可直接传 prompt 字符串
+npm run plugin -- tool out/circuit --name run_doubao_grounding \
+  --args '{"prompt":"所有的接线柱"}'
+```
+
+调用后，插件返回原始 `raw_text`（逐行 `label:caption:[x1,y1,x2,y2]` 或 `NONE`）、带 `geometry_ref`（`doubao_1`、`doubao_2`...）的 `detections[]`，并把叠加预览图保存到 `visuals/doubao-*.jpg`（返回 `visual_path`）供当前 Agent 肉眼验收：**定位准确可直接保留对应 `geometry_ref` 写入 `upsert_annotation`；偏位或不够精细时，改用 `run_segment_image`、`run_python` 或手动几何修正**。
 
 ## 看图、自检与完成
 

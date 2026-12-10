@@ -935,6 +935,147 @@ class APITests(unittest.TestCase):
 
         asyncio.run(check_fine_grained())
 
+    def test_external_services_fastapi_endpoints(self) -> None:
+        from PIL import Image
+        import base64, io
+
+        im = Image.new("RGB", (200, 100), (245, 245, 245))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        # 1) GET /api/services/status never leaks secret keys
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_URL": "http://10.195.0.3:45678",
+                "SGLANG_API_KEY": "super-secret-seg-key",
+                "REFDET_BASE_URL": "http://vlm.local/v1",
+                "REFDET_API_KEY": "super-secret-llm-key",
+                "DOUBAO_GROUNDING_MODEL": "doubao-seed-2-1-pro-260915",
+            },
+            clear=False,
+        ):
+            status_res = self.client.get("/api/services/status")
+            self.assertEqual(status_res.status_code, 200)
+            body = status_res.json()["services"]
+            raw_dump = json.dumps(body, ensure_ascii=False)
+            self.assertTrue(body["segment_image"]["configured"])
+            self.assertEqual(body["segment_image"]["endpoint"], "http://10.195.0.3:45678/segment/image")
+            self.assertTrue(body["sam"]["configured"])
+            self.assertEqual(body["sam"]["endpoint"], "http://10.195.0.3:45678/segment/sam2")
+            self.assertTrue(body["doubao_grounding"]["configured"])
+            self.assertEqual(body["doubao_grounding"]["model"], "doubao-seed-2-1-pro-260915")
+            self.assertNotIn("super-secret-seg-key", raw_dump)
+            self.assertNotIn("super-secret-llm-key", raw_dump)
+
+        # 2) POST /api/services/segment-image forwards to external /segment/image & returns preview
+        seg_payload = {
+            "code": 0,
+            "msg": "ok",
+            "data": {
+                "width": 200,
+                "height": 100,
+                "coordinate_system": "pixel_xy",
+                "bbox_format": "xyxy",
+                "instances": [
+                    {
+                        "label": "电流表",
+                        "bbox": [20, 10, 120, 80],
+                        "mask_area": 7000,
+                        "polygons": [{"exterior": [[20, 10], [120, 10], [120, 80], [20, 80]], "holes": []}],
+                    }
+                ],
+            },
+        }
+        seg_resp = httpx.Response(200, json=seg_payload, request=httpx.Request("POST", "http://10.195.0.3:45678/segment/image"))
+        seg_client = AsyncMock()
+        seg_client.post.return_value = seg_resp
+        with patch.dict(os.environ, {"SGLANG_URL": "http://10.195.0.3:45678"}, clear=False), patch("services.base.httpx.AsyncClient") as fac:
+            fac.return_value.__aenter__.return_value = seg_client
+            r_seg = self.client.post(
+                "/api/services/segment-image",
+                json={"image": data_url, "text": "电流表", "include_preview": True},
+            )
+        self.assertEqual(r_seg.status_code, 200, r_seg.text)
+        seg_body = r_seg.json()
+        self.assertEqual(seg_body["width"], 200)
+        self.assertEqual(len(seg_body["instances"]), 1)
+        self.assertEqual(seg_body["instances"][0]["bbox_norm"], {"xmin": 100, "ymin": 100, "xmax": 600, "ymax": 800})
+        self.assertTrue(str(seg_body["preview_image"]).startswith("data:image/jpeg;base64,"))
+
+        # 3) POST /api/services/doubao-grounding: multi-object `label:caption:[x1,y1,x2,y2]` + text format + NONE
+        doubao_text = (
+            "小车:左边的小车:[100,200,400,800]\n"
+            "小车:右边的小车:[600,200,900,800]\n"
+            "接线柱:电流表中间的0.6接线柱:[160,740,190,780]"
+        )
+        doubao_resp = httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": doubao_text}}],
+                "usage": {"prompt_tokens": 900, "completion_tokens": 120, "total_tokens": 1020},
+            },
+            request=httpx.Request("POST", "http://vlm.local/v1/chat/completions"),
+        )
+        vlm_client = AsyncMock()
+        vlm_client.post.return_value = doubao_resp
+        with patch.dict(
+            os.environ,
+            {"REFDET_BASE_URL": "http://vlm.local/v1", "REFDET_API_KEY": "sk-test", "DOUBAO_GROUNDING_MODEL": "doubao-seed-2-1-pro-260915"},
+            clear=False,
+        ), patch("services.doubao_grounding.httpx.AsyncClient") as vlm_fac:
+            vlm_fac.return_value.__aenter__.return_value = vlm_client
+            r_db = self.client.post(
+                "/api/services/doubao-grounding",
+                json={
+                    "image": data_url,
+                    "queries": ["所有的小车", "电流表的0.6接线柱"],
+                    "include_preview": True,
+                },
+            )
+            r_db_txt = self.client.post(
+                "/api/services/doubao-grounding",
+                json={
+                    "image": data_url,
+                    "prompt": "所有的小车和0.6接线柱",
+                    "response_format": "text",
+                },
+            )
+        self.assertEqual(r_db.status_code, 200, r_db.text)
+        db_body = r_db.json()
+        self.assertEqual(db_body["model"], "doubao-seed-2-1-pro-260915")
+        self.assertEqual(len(db_body["detections"]), 3)
+        self.assertEqual(db_body["lines"][0], "小车:左边的小车:[100,200,400,800]")
+        self.assertEqual(db_body["detections"][0]["bbox_px"], [20.0, 20.0, 80.0, 80.0])
+        self.assertEqual(len(db_body["elements"]), 3)
+        self.assertGreater(db_body["cost"]["total_cost"], 0)
+        self.assertTrue(str(db_body["preview_image"]).startswith("data:image/jpeg;base64,"))
+        self.assertEqual(r_db_txt.status_code, 200)
+        self.assertEqual(r_db_txt.text, doubao_text)
+
+        # 4) NONE when no matching object exists
+        none_resp = httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "NONE"}}], "usage": {"prompt_tokens": 500, "completion_tokens": 4, "total_tokens": 504}},
+            request=httpx.Request("POST", "http://vlm.local/v1/chat/completions"),
+        )
+        vlm_client_none = AsyncMock()
+        vlm_client_none.post.return_value = none_resp
+        with patch.dict(
+            os.environ,
+            {"REFDET_BASE_URL": "http://vlm.local/v1", "REFDET_API_KEY": "sk-test"},
+            clear=False,
+        ), patch("services.doubao_grounding.httpx.AsyncClient") as vlm_fac:
+            vlm_fac.return_value.__aenter__.return_value = vlm_client_none
+            r_none = self.client.post(
+                "/api/services/doubao-grounding",
+                json={"image": data_url, "prompt": "显微镜"},
+            )
+        self.assertEqual(r_none.status_code, 200)
+        self.assertEqual(r_none.json()["raw_text"], "NONE")
+        self.assertEqual(r_none.json()["detections"], [])
+
 
 if __name__ == '__main__':
     unittest.main()

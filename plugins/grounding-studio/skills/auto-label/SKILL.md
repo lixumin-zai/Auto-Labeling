@@ -26,9 +26,10 @@ description: 由当前 Codex Agent 直接看图、完成点/线/文本/面多粒
    - **物体内部细粒度关键子件（主动下钻）**：逐一排查每个主体内部具有连接、交互、读数、开关或结构意义的细小部件（如电路图中的**接线柱** `-`/`0.6`/`3`/左右接线柱、电池正负极、表盘、指针、开关刀片、玻璃泡等），既做**细粒度同类集合召回**（如 `图中的所有接线柱`、`电流表的接线柱`），也对重点子件做**多维度单指代一物多表**（如 `电流表的0.6接线柱` + `电流表从左数第二个接线柱` + `电流表表盘正下方的中间接线柱`）；
    - 默认总上限 `36`（允许 `1..80`），覆盖 **10 类显式 Query（点 / 线 / 文本 / 面级指代 / 拒识）**：图中需召回文字/标号区域本身时使用独立的 `text`（文本）类别；点、线和拒识在启用且适用时补充。
 3. **自主决定处理方法（文本分割先验验收 + Python 视觉工作台）**：
-   - **文本分割（`run_segment_image`，自动读本地 `.env`，不含 SAM）**：若 `check` 报告 `text_segmentation_configured=true`，对需要精细轮廓的目标可先调用 `run_segment_image(text=目标描述)`；工具会自动生成叠加预览图并返回 `visual_path`。**务必打开 `visual_path` 肉眼验收**：
+   - **文本分割（`run_segment_image`，自动读本地 `.env` 或走 FastAPI `--via-api`，不含 SAM）**：若 `check` 报告 `text_segmentation_configured=true`，对需要精细轮廓的目标可先调用 `run_segment_image(text=目标描述)`；工具会自动生成叠加预览图并返回 `visual_path`。**务必打开 `visual_path` 肉眼验收**：
      - **效果好**（轮廓贴合、无粘连、未误含文字标号）→ **直接保留**，将对应 `geometry_ref` 写入 `upsert_annotation`（并配合 `also_query_ids` 一次绑定多维表达）；
      - **效果不好**（偏位、漏切、粘连、多切或漏掉细小内部部件）→ **不要勉强采用**，改为调整 `text` / `mask_threshold` / `polygon_epsilon` 重试，或改用 `run_python`（读取 `geometries[ref]` 精修或自写像素/阈值代码）或手动 `vlm_polygon` / `bbox_direct` 修改！
+   - **豆包一次性 Grounding（`run_doubao_grounding`，调用主 FastAPI `/api/services/doubao-grounding`）**：当主 FastAPI 服务已启动时，可按需调用 `run_doubao_grounding` 对一组 Query 或整图做一次快速定位并生成叠加预览图（`visual_path`），同样遵循「看图验收 → 准确则保留 `geometry_ref`，偏位则用 `run_python` / `run_segment_image` / 手动几何修正」。
    - **Python 视觉工作台（`run_python`）**：对细小内部部件（如十几像素宽的接线柱）或文字区域，可灵活编写 `run_python` 用 `crop_norm(..., scale=3.0, grid=True)` 放大加坐标尺或像素分析精确定位，逐张打开 `visual_paths` 检查；也可按需用快捷裁剪 `crop_zoom`。
    - **批量绑定**：对目标集合完全相同的已规划表达，优先在 `upsert_annotation` 中用 `also_query_ids` 一次绑定；只选来源中的一个实例时用 `reuse_query_id` + `target_index`。拒识显式提交 `targets: []`。
 4. `render_and_verify`：读取诊断并打开叠加图（细粒度小部件会自动渲染在宏观母体上层），检查偏位、漏标、**物体内部细粒度子件覆盖（`LOW_FINE_GRAINED_COVERAGE`）**、孔洞、文本指代边界和多表达覆盖。结合 `review` 的 `richness`（含 `nested_child_count` / `part_query_count`）核查；发现问题就修正或补充，再渲染并看图。

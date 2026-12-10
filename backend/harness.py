@@ -42,11 +42,13 @@ from typing import Any, Literal, Protocol
 import httpx
 from pydantic import BaseModel, Field
 
-from segmentation import (
+from services import (
     ImageSegmentationHttpAdapter,
+    Sam2HttpAdapter,
     SegmentationMask,
     SglangSam2HttpAdapter,
     is_sglang_sam2,
+    make_sam2_adapter,
     resolve_segmentation_urls,
     segmentation_api_key,
 )
@@ -1308,6 +1310,7 @@ def export_studio_dataset_bundle(
 
 SegmentationToolName = Literal[
     "segment_image",
+    "doubao_grounding",
     "sam2_box",
     "sam2_point",
     "vlm_polygon",
@@ -1509,70 +1512,8 @@ class SegmentationAdapter(Protocol):
     ) -> SegmentationMask | tuple[list[list[tuple[float, float]]], float | None]: ...
 
 
-class Sam2HttpAdapter:
-    """HTTP adapter for an independent SAM2 segmentation service."""
-
-    supports_points = True
-
-    def __init__(self, endpoint: str, api_key: str = "", timeout: float = 60.0):
-        self.endpoint = endpoint.strip()
-        self.api_key = api_key.strip()
-        self.timeout = timeout
-
-    async def segment(
-        self,
-        image: ImageInput,
-        *,
-        box: tuple[float, float, float, float] | None = None,
-        points: list[dict[str, Any]] | None = None,
-    ) -> tuple[list[list[tuple[float, float]]], float | None]:
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        payload = {
-            "image": image.data_url,
-            "image_width": image.width,
-            "image_height": image.height,
-            "points": points or [],
-            "box": [box[0], box[1], box[2], box[3]] if box is not None else None,
-        }
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(self.endpoint, json=payload, headers=headers)
-            resp.raise_for_status()
-            body = resp.json()
-
-        raw_polys = body.get("polygons")
-        if not isinstance(raw_polys, list) or not raw_polys:
-            raise ValueError("SAM2 returned no polygons")
-        polygons: list[list[tuple[float, float]]] = []
-        for poly in raw_polys:
-            if not isinstance(poly, list) or len(poly) < 3:
-                continue
-            pts: list[tuple[float, float]] = []
-            for pt in poly:
-                if (
-                    isinstance(pt, (list, tuple))
-                    and len(pt) == 2
-                    and all(isinstance(v, (int, float)) and math.isfinite(v) for v in pt)
-                ):
-                    pts.append(
-                        (
-                            max(0.0, min(float(image.width), float(pt[0]))),
-                            max(0.0, min(float(image.height), float(pt[1]))),
-                        )
-                    )
-            if len(pts) >= 3:
-                polygons.append(pts)
-        if not polygons:
-            raise ValueError("SAM2 returned invalid polygon vertices")
-        score = body.get("score")
-        return polygons, float(score) if isinstance(score, (int, float)) else None
-
-
 def _make_sam2_adapter(endpoint: str, api_key: str) -> SegmentationAdapter:
-    if is_sglang_sam2(endpoint):
-        return SglangSam2HttpAdapter(endpoint, api_key)
-    return Sam2HttpAdapter(endpoint, api_key)
+    return make_sam2_adapter(endpoint, api_key)
 
 
 # ---------------------------------------------------------------------------

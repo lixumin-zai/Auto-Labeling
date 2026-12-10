@@ -8,3 +8,5 @@ backend/data/
 .env
 .DS_Store
 test/
+.codex/
+.DS_Store

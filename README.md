@@ -224,13 +224,17 @@ npm run harness -- frontend/public/images/bedroom.jpg \
 
 ## API 与实时流式协议
 
-后端提供 9 个核心接口（交互式 Swagger 文档位于 `http://127.0.0.1:8174/docs`）：
+后端提供 13 个核心接口（交互式 Swagger 文档位于 `http://127.0.0.1:8174/docs`）：
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | `GET` | `/api/health` | 健康检查、SAM / RefDet 配置状态与当前计价配置 |
 | `GET` | `/api/models` | 获取可选多模态模型列表及按汇率折算后的人民币计价 |
 | `GET` | `/api/query-schema` | 返回 10 类显式 Query 标注规范定义 |
+| `GET` | `/api/services/status` | 返回 `backend/services/` 下外部服务（文本分割 / SAM / 豆包一次性 Grounding）状态 |
+| `POST` | `/api/services/segment-image` | 外部文本分割服务网关（`/segment/image`），返回像素+归一化多边形与可选预览图 |
+| `POST` | `/api/services/sam` | 外部 SAM / SAM 2 分割服务网关（与 `/api/inference/sam` 兼容） |
+| `POST` | `/api/services/doubao-grounding` | **豆包一次性多目标 Grounding 服务**（输入 `prompt` / `queries`，按 `label:caption:[x1,y1,x2,y2]` 或 `NONE` 输出，支持 JSON/纯文本及可视化预览） |
 | `GET` | `/api/project` | 读取 SQLite 中保存的当前项目 |
 | `PUT` | `/api/project` | 校验并保存完整项目（含图元、Query 关联、描述与成本） |
 | `POST` | `/api/inference/sam` | 转发点 / 框提示至独立 SAM / SAM 2 服务并返回可编辑多边形 |

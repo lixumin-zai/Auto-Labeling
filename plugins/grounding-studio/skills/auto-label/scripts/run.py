@@ -28,9 +28,9 @@ from urllib.parse import urlsplit, urlunsplit
 PLUGIN_VERSION = "0.5.0"
 REQUIRED_BACKEND_HELPERS = ("execute_vision_python", "export_studio_dataset_bundle")
 QUERY_TYPES = {"point", "line", "text", "basic_category", "text_ref", "state", "spatial", "ordinal", "part", "no_target"}
-TOOLS = ("save_description", "plan_queries", "crop_zoom", "run_python", "run_segment_image", "upsert_annotation", "render_and_verify", "confirm_visual_review", "finish")
+TOOLS = ("save_description", "plan_queries", "crop_zoom", "run_python", "run_segment_image", "run_doubao_grounding", "upsert_annotation", "render_and_verify", "confirm_visual_review", "finish")
 ROOT_MARKERS = ("backend/harness.py", "backend/refdet.py", "backend/segmentation.py")
-SEGMENTATION_ENV_KEYS = ("SEGMENT_IMAGE_URL", "SGLANG_URL", "SGLANG_API_KEY", "SGLANG_TIMEOUT")
+SEGMENTATION_ENV_KEYS = ("SEGMENT_IMAGE_URL", "SGLANG_URL", "SGLANG_API_KEY", "SGLANG_TIMEOUT", "GROUNDING_API_URL", "SERVER_PORT")
 
 
 def _read_segmentation_dotenv(root: Path) -> tuple[dict[str, str], list[str]]:
@@ -122,6 +122,27 @@ def resolve_text_segmentation_config(root: Path, explicit_url: str | None = None
         "dotenv_files": loaded_files,
     }
 
+
+def resolve_fastapi_api_base(root: Path, explicit_api_url: str | None = None) -> str:
+    """Resolve FastAPI base URL (explicit --api-url > GROUNDING_API_URL env/.env > http://127.0.0.1:<SERVER_PORT>/api)."""
+    if explicit_api_url and explicit_api_url.strip():
+        return explicit_api_url.strip()
+    proc = os.environ.get("GROUNDING_API_URL", "").strip()
+    if proc:
+        return proc
+    dotenv_vals, _ = _read_segmentation_dotenv(root)
+    if dotenv_vals.get("GROUNDING_API_URL"):
+        return dotenv_vals["GROUNDING_API_URL"]
+    port = os.environ.get("SERVER_PORT", "").strip() or dotenv_vals.get("SERVER_PORT", "").strip() or "8174"
+    return f"http://127.0.0.1:{port}/api"
+
+
+def platform_service_url(raw: str, service_name: str) -> str:
+    """Resolve <origin|/api> to <origin|/prefix>/api/services/<service_name>."""
+    project_endpoint = platform_project_url(raw)
+    base_api = project_endpoint[: -len("/project")]
+    return f"{base_api}/services/{service_name.lstrip('/')}"
+
 def resolve_path(raw):
     return Path(raw).expanduser().resolve()
 
@@ -175,6 +196,8 @@ def make_parser():
     group.add_argument("--args-file")
     group.add_argument("--args", help="Literal JSON object; prefer --args-file for code/multiline content")
     tool.add_argument("--segment-image-url", help="Override text-segmentation /segment/image endpoint (defaults to local .env SEGMENT_IMAGE_URL / SGLANG_URL)")
+    tool.add_argument("--api-url", default=None, help="Main FastAPI API base URL for /api/services/* (default: GROUNDING_API_URL or http://127.0.0.1:8174/api)")
+    tool.add_argument("--via-api", action="store_true", help="Route run_segment_image through main FastAPI POST /api/services/segment-image")
     review = subs.add_parser("review", parents=[common])
     review.add_argument("session")
     export = subs.add_parser("export", parents=[common])
@@ -479,6 +502,26 @@ def validate_args(name, args, state, cfg):
         raise ValueError("This workflow requires visual_inspect=true")
     elif name == "run_segment_image" and (not isinstance(args.get("text"), str) or not 1 <= len(args["text"].strip()) <= 4096):
         raise ValueError("run_segment_image requires text of 1..4096 characters")
+    elif name == "run_doubao_grounding":
+        has_prompt = isinstance(args.get("prompt"), str) and bool(args["prompt"].strip())
+        has_queries = False
+        if "prompt" in args and args["prompt"] is not None:
+            if not isinstance(args["prompt"], str) or not args["prompt"].strip() or len(args["prompt"]) > 4000:
+                raise ValueError("run_doubao_grounding prompt must be a nonempty string <= 4000 chars")
+        if "queries" in args and args["queries"] is not None:
+            if not isinstance(args["queries"], list) or not args["queries"]:
+                raise ValueError("run_doubao_grounding queries must be a nonempty string array when provided")
+            for item in args["queries"]:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError("run_doubao_grounding queries entries must be nonempty strings")
+            has_queries = True
+        if not has_prompt and not has_queries:
+            raise ValueError("run_doubao_grounding requires prompt or queries")
+        if "extra_instruction" in args and args["extra_instruction"] is not None:
+            if not isinstance(args["extra_instruction"], str) or len(args["extra_instruction"]) > 2000:
+                raise ValueError("run_doubao_grounding extra_instruction must be a string <= 2000 chars")
+        if "model" in args and args["model"] is not None and (not isinstance(args["model"], str) or not args["model"].strip()):
+            raise ValueError("run_doubao_grounding model must be a nonempty string")
 
 def local_asset(folder, relative):
     if not relative:
@@ -603,6 +646,139 @@ async def execute_tool(args, path, session, backend, runtime, root):
                 result = {"ok": False, "error": "Verification changed geometry; render and inspect again", "reasons": pending}
             elif pending: raise ValueError("Cannot finish: " + ", ".join(pending))
             else: result, _ = await runtime._dispatch_tool(name, values, state, None, cfg, None)
+        elif name == "run_doubao_grounding":
+            import httpx
+            api_base = resolve_fastapi_api_base(root, args.api_url)
+            endpoint = platform_service_url(api_base, "doubao-grounding")
+            payload = {
+                "image": state.image.data_url,
+                "image_width": state.image.width,
+                "image_height": state.image.height,
+                "include_preview": True,
+            }
+            for field in ("prompt", "queries", "extra_instruction", "model", "temperature"):
+                if field in values and values[field] is not None:
+                    payload[field] = values[field]
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                resp = await client.post(endpoint, json=payload)
+                resp.raise_for_status()
+                body = resp.json()
+            if not isinstance(body, dict) or not isinstance(body.get("detections"), list):
+                raise ValueError("FastAPI /api/services/doubao-grounding returned invalid response")
+            detections_out = []
+            for idx, det in enumerate(body["detections"]):
+                bbox_px = det.get("bbox_px")
+                bbox_norm = det.get("bbox_norm")
+                if not isinstance(bbox_px, list) or len(bbox_px) != 4:
+                    continue
+                x1, y1, x2, y2 = [float(v) for v in bbox_px]
+                poly = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+                ref = state.put_geometry(
+                    "doubao",
+                    {
+                        "tool": "doubao_grounding",
+                        "bbox": (x1, y1, x2, y2),
+                        "polygons": [poly],
+                        "polygon_holes": [[]],
+                    },
+                )
+                detections_out.append({
+                    "index": det.get("index", idx),
+                    "geometry_ref": ref,
+                    "label": det.get("label", ""),
+                    "caption": det.get("caption", ""),
+                    "bbox_norm": bbox_norm,
+                    "line": det.get("line", ""),
+                })
+            preview_url = body.get("preview_image")
+            visual = (
+                f"[豆包一次性 Grounding 预览: {len(detections_out)} 个目标] 定位准确可直接保留 geometry_ref，偏位请改用 run_python / run_segment_image / 手动几何修正。",
+                preview_url,
+            ) if isinstance(preview_url, str) and preview_url.startswith("data:image/") else None
+            raw_text = str(body.get("raw_text") or "NONE")
+            result = {
+                "ok": True,
+                "service_endpoint": _redact_url_userinfo(endpoint),
+                "model": body.get("model"),
+                "raw_text": raw_text,
+                "lines": body.get("lines") or [],
+                "detections": detections_out,
+                "cost": body.get("cost"),
+                "has_visual_preview": visual is not None,
+                "summary": (
+                    f"豆包一次性 Grounding ({body.get('model')}) 返回 {len(detections_out)} 个目标；请打开 visual_path 验收：准确则保留 geometry_ref，不好请修改。"
+                    if detections_out
+                    else f"豆包一次性 Grounding ({body.get('model')}) 返回 NONE（未找到匹配目标）"
+                ),
+            }
+            if visual is not None:
+                visuals = path.parent / "visuals"
+                visuals.mkdir(exist_ok=True)
+                saved_path = visuals / f"doubao-r{session['content_revision']}-e{len(session['events']) + 1}.jpg"
+                saved_path.write_bytes(base64.b64decode(visual[1].split(",", 1)[1]))
+                visual_paths.append((visual[0], saved_path))
+                visual_path = saved_path
+        elif name == "run_segment_image" and (getattr(args, "via_api", False) or (args.api_url and not args.segment_image_url and not resolve_text_segmentation_config(root).get("configured"))):
+            import httpx
+            api_base = resolve_fastapi_api_base(root, args.api_url)
+            endpoint = platform_service_url(api_base, "segment-image")
+            payload = {
+                "image": state.image.data_url,
+                "image_width": state.image.width,
+                "image_height": state.image.height,
+                "text": values["text"],
+                "mask_threshold": values.get("mask_threshold", 0.5),
+                "polygon_epsilon": values.get("polygon_epsilon", 1.0),
+                "max_new_tokens": values.get("max_new_tokens", 512),
+                "include_preview": True,
+            }
+            if args.segment_image_url:
+                payload["service_url"] = args.segment_image_url
+            async with httpx.AsyncClient(timeout=300.0) as client:
+                resp = await client.post(endpoint, json=payload)
+                resp.raise_for_status()
+                body = resp.json()
+            if not isinstance(body, dict) or not isinstance(body.get("instances"), list):
+                raise ValueError("FastAPI /api/services/segment-image returned invalid response")
+            instances_out = []
+            for idx, inst in enumerate(body["instances"]):
+                polys = [[(float(pt[0]), float(pt[1])) for pt in poly] for poly in (inst.get("polygons") or [])]
+                holes = [[[(float(pt[0]), float(pt[1])) for pt in h] for h in group] for group in (inst.get("polygon_holes") or [])]
+                entry = {
+                    "instance_index": inst.get("instance_index", idx),
+                    "label": inst.get("label", ""),
+                    "mask_area": inst.get("mask_area", 0),
+                    "polygon_count": len(polys),
+                    "hole_count": sum(len(h) for h in holes),
+                }
+                if inst.get("bbox_norm") is not None:
+                    entry["bbox"] = inst["bbox_norm"]
+                if polys:
+                    px_box = tuple(inst["bbox_px"]) if isinstance(inst.get("bbox_px"), list) and len(inst["bbox_px"]) == 4 else None
+                    entry["geometry_ref"] = state.put_geometry("seg", {
+                        "tool": "segment_image", "bbox": px_box, "polygons": polys, "polygon_holes": holes,
+                    })
+                instances_out.append(entry)
+            preview_url = body.get("preview_image")
+            visual = (
+                f"[文本分割预览: {values['text'][:40]}，共 {sum('geometry_ref' in i for i in instances_out)} 个有效掩码]",
+                preview_url,
+            ) if isinstance(preview_url, str) and preview_url.startswith("data:image/") else None
+            result = {
+                "ok": True,
+                "service_endpoint": _redact_url_userinfo(endpoint),
+                "coordinate_system": "normalized_0_1000",
+                "instances": instances_out,
+                "has_visual_preview": visual is not None,
+                "summary": f"通过 FastAPI 文本分割返回 {len(instances_out)} 个实例、{sum('geometry_ref' in i for i in instances_out)} 个有效掩码",
+            }
+            if visual is not None:
+                visuals = path.parent / "visuals"
+                visuals.mkdir(exist_ok=True)
+                saved_path = visuals / f"seg-r{session['content_revision']}-e{len(session['events']) + 1}.jpg"
+                saved_path.write_bytes(base64.b64decode(visual[1].split(",", 1)[1]))
+                visual_paths.append((visual[0], saved_path))
+                visual_path = saved_path
         else:
             text_adapter = None
             if name == "run_segment_image":
@@ -850,7 +1026,8 @@ async def execute(args, root):
                 "text_segmentation_endpoint": seg_cfg["display_endpoint"],
                 "text_segmentation_api_key_set": seg_cfg["api_key_set"],
                 "text_segmentation_timeout": seg_cfg["timeout"],
-                "text_segmentation_config_error": seg_config_error}, 0 if ready else 2
+                "text_segmentation_config_error": seg_config_error,
+                "fastapi_services_url": _redact_url_userinfo(resolve_fastapi_api_base(root))}, 0 if ready else 2
     backend, runtime = load_backend(root)
     if args.command == "init": return await initialize(args, backend), 0
     if args.command == "upload": return await upload_to_platform(args, backend, runtime)

@@ -19,7 +19,7 @@ from typing import Literal
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
 from harness import (
@@ -27,13 +27,18 @@ from harness import (
     HarnessConfig,
     HarnessRunResult,
     _make_sam2_adapter,
+    _render_segmentation_preview,
     ingest_image,
 )
-from segmentation import (
+from services import (
+    DoubaoGroundingResult,
+    DoubaoGroundingService,
     ImageSegmentationHttpAdapter,
     SglangSam2HttpAdapter,
+    get_external_services_status,
     is_sglang_sam2,
     resolve_segmentation_urls,
+    run_text_segmentation,
     segmentation_api_key,
 )
 from refdet import (
@@ -213,6 +218,42 @@ class RefDetAPIResponse(BaseModel):
     cost: CostSummary | None = None
 
 
+class SegmentImageServiceRequest(BaseModel):
+    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image_width: int | None = Field(default=None, gt=0)
+    image_height: int | None = Field(default=None, gt=0)
+    text: str = Field(min_length=1, max_length=4096)
+    mask_threshold: float = Field(default=0.5, gt=0, le=1.0)
+    polygon_epsilon: float = Field(default=1.0, ge=0, le=10.0)
+    max_new_tokens: int = Field(default=512, ge=1, le=8192)
+    service_url: str | None = None
+    include_preview: bool = False
+
+
+class DoubaoGroundingRequest(BaseModel):
+    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image_width: int | None = Field(default=None, gt=0)
+    image_height: int | None = Field(default=None, gt=0)
+    prompt: str | None = Field(default=None, max_length=4000)
+    queries: list[str] | None = None
+    extra_instruction: str = Field(default="", max_length=2000)
+    model: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    color_offset: int = Field(default=0, ge=0)
+    include_preview: bool = False
+    response_format: Literal["json", "text"] = "json"
+    temperature: float = Field(default=0.1, ge=0.0, le=1.5)
+
+    @model_validator(mode="after")
+    def validate_query_input(self):
+        has_prompt = bool(self.prompt and self.prompt.strip())
+        has_queries = bool(self.queries and any(isinstance(q, str) and q.strip() for q in self.queries))
+        if not has_prompt and not has_queries:
+            raise ValueError("请提供 prompt 或 queries（至少一条元素描述）")
+        return self
+
+
 class HarnessRequest(BaseModel):
     image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
     image_width: int = Field(gt=0)
@@ -266,17 +307,25 @@ def health():
         os.getenv("REFDET_MODEL", "doubao-seed-2-1-pro-260915").strip()
         or "doubao-seed-2-1-pro-260915"
     )
+    services_status = get_external_services_status()
     return {
         "status": "ok",
         "version": "1.0.0",
-        "sam_configured": bool(os.getenv("SAM_SERVICE_URL") or os.getenv("SGLANG_URL") or os.getenv("SEGMENT_IMAGE_URL")),
-        "segment_image_configured": bool(os.getenv("SEGMENT_IMAGE_URL") or os.getenv("SGLANG_URL") or is_sglang_sam2(os.getenv("SAM_SERVICE_URL", ""))),
+        "sam_configured": bool(services_status["sam"]["configured"]),
+        "segment_image_configured": bool(services_status["segment_image"]["configured"]),
+        "doubao_grounding_configured": bool(services_status["doubao_grounding"]["configured"]),
         "refdet_configured": bool(os.getenv("REFDET_BASE_URL")),
         "default_model": default_model,
         "usd_to_cny_rate": load_usd_to_cny_rate(),
         "pricing": resolve_pricing_for_model(default_model).model_dump(),
         "storage": "sqlite",
     }
+
+
+@app.get("/api/services/status")
+def external_services_status():
+    """List sanitized status for all external services (segment_image, sam, doubao_grounding)."""
+    return {"services": get_external_services_status()}
 
 
 @app.get("/api/models")
@@ -314,6 +363,7 @@ def put_project(project: Project):
     return {"saved": True, "updated_at": now, "images": len(project.images)}
 
 
+@app.post("/api/services/sam", response_model=SamResponse)
 @app.post("/api/inference/sam", response_model=SamResponse)
 async def segment(request: SamRequest):
     """Replace this adapter to integrate a SAM service with another wire format.
@@ -359,6 +409,116 @@ async def segment(request: SamRequest):
         raise HTTPException(502, "SAM 服务连接失败，请检查服务地址与运行状态。") from exc
     except (ValueError, TypeError) as exc:
         raise HTTPException(502, "SAM 返回格式无效，需要 polygons: [[[x,y],...],...]。") from exc
+
+
+@app.post("/api/services/segment-image")
+async def service_segment_image(request: SegmentImageServiceRequest):
+    """Unified FastAPI gateway to external text-guided image segmentation (/segment/image)."""
+    try:
+        image = await ingest_image(request.image, width=request.image_width, height=request.image_height)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if image.width * image.height > 20_000_000:
+        raise HTTPException(422, "图像超过 2000 万像素上限。")
+    try:
+        masks = await run_text_segmentation(
+            image,
+            text=request.text,
+            mask_threshold=request.mask_threshold,
+            polygon_epsilon=request.polygon_epsilon,
+            max_new_tokens=request.max_new_tokens,
+            service_url=request.service_url,
+        )
+    except LookupError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "文本分割服务响应超时，请稍后重试。") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"文本分割服务连接失败：{exc}") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(502, f"文本分割失败：{exc}") from exc
+
+    instances = []
+    refs: list[str | None] = []
+    for idx, mask in enumerate(masks):
+        bbox_px = list(mask.bbox) if mask.bbox is not None else None
+        bbox_norm = None
+        if mask.bbox is not None:
+            x1, y1, x2, y2 = mask.bbox
+            bbox_norm = {
+                "xmin": round(x1 / image.width * 1000),
+                "ymin": round(y1 / image.height * 1000),
+                "xmax": round(x2 / image.width * 1000),
+                "ymax": round(y2 / image.height * 1000),
+            }
+        instances.append(
+            {
+                "instance_index": idx,
+                "label": mask.label,
+                "mask_area": mask.mask_area,
+                "bbox_px": bbox_px,
+                "bbox_norm": bbox_norm,
+                "polygons": mask.polygons,
+                "polygon_holes": mask.polygon_holes,
+            }
+        )
+        refs.append(f"inst_{idx}")
+
+    preview_image = None
+    if request.include_preview:
+        rendered = _render_segmentation_preview(image, masks, refs, request.text)
+        if rendered is not None:
+            preview_image = rendered[1]
+
+    return {
+        "width": image.width,
+        "height": image.height,
+        "coordinate_system": "pixel_xy",
+        "instances": instances,
+        "preview_image": preview_image,
+    }
+
+
+@app.post("/api/services/doubao-grounding", response_model=DoubaoGroundingResult)
+async def service_doubao_grounding(request: DoubaoGroundingRequest):
+    """One-shot multi-object Doubao Grounding service (`label:caption:[x1,y1,x2,y2]` or `NONE`)."""
+    try:
+        image = await ingest_image(request.image, width=request.image_width, height=request.image_height)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if image.width * image.height > 48_000_000:
+        raise HTTPException(422, "图像超过 4800 万像素上限。")
+    try:
+        service = DoubaoGroundingService.from_env(
+            base_url=request.base_url,
+            api_key=request.api_key,
+            model=request.model,
+        )
+    except LookupError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    try:
+        result = await service.ground(
+            image,
+            prompt=request.prompt,
+            queries=request.queries,
+            extra_instruction=request.extra_instruction,
+            color_offset=request.color_offset,
+            include_preview=request.include_preview,
+            temperature=request.temperature,
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "豆包一次性 Grounding 服务响应超时，请稍后重试。") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"豆包一次性 Grounding 服务连接失败：{exc}") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(502, f"豆包一次性 Grounding 解析失败：{exc}") from exc
+
+    if request.response_format == "text":
+        return PlainTextResponse(result.raw_text, media_type="text/plain; charset=utf-8")
+    return result
 
 
 @app.post("/api/inference/refdet", response_model=RefDetAPIResponse)

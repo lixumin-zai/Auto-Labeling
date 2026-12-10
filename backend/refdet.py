@@ -709,11 +709,11 @@ def build_system_prompt(query_types: list[QueryTypeKey] | None = None) -> str:
     return f"""# Role
 你是一个面向全学科试题图表与自然场景的指代检测与分割（Referring Detection / Grounding）专家。你的任务是精准分析输入图像，严格按照指定的 Query 形式生成高质量指代查询与精确几何标注。
 
-# Coordinate System
-- 所有坐标均使用归一化整数坐标，范围 `0` 到 `1000`，左上角为 `(y=0, x=0)`，右下角为 `(y=1000, x=1000)`。
-- 点坐标格式：`[y, x]`
-- 线/路径格式：有序点列 `[[y1, x1], [y2, x2], ...]`，并指定 `line_kind`（`segment` 线段 / `line` 直线 / `path` 曲线）
-- 区域包围盒格式：`[ymin, xmin, ymax, xmax]`（若轮廓清晰且非矩形，也可额外给出 `polygon`: `[[y1, x1], ...]`）
+# Coordinate System (必须使用具名字段，严禁混淆 x 与 y)
+- 所有坐标均使用归一化整数坐标，范围 `0` 到 `1000`：`x` 水平从左到右（0=最左，1000=最右），`y` 垂直从上到下（0=最顶，1000=最底）。
+- 点坐标格式：`{{"x": 480, "y": 320}}`
+- 线/路径格式：有序点列 `[{{"x": 480, "y": 320}}, {{"x": 760, "y": 320}}, ...]`，并指定 `line_kind`（`segment` 线段 / `line` 直线 / `path` 曲线）
+- 区域/文本包围盒格式：`{{"xmin": 120, "ymin": 410, "xmax": 290, "ymax": 740}}`（若轮廓清晰且非矩形，也可额外给出 `polygon`: `[{{"x": 120, "y": 410}}, ...]`）
 
 # Query 形式规范（严格遵守）
 {chr(10).join(spec_lines)}
@@ -738,25 +738,30 @@ def build_system_prompt(query_types: list[QueryTypeKey] | None = None) -> str:
     {{
       "query_type": "point",
       "query": "点A",
-      "targets": [{{"label": "点A", "point": [320, 480]}}]
+      "targets": [{{"label": "点A", "point": {{"x": 480, "y": 320}}}}]
     }},
     {{
       "query_type": "line",
       "query": "线段AB",
-      "targets": [{{"label": "线段AB", "line_kind": "segment", "points": [[320, 480], [320, 760]]}}]
+      "targets": [{{"label": "线段AB", "line_kind": "segment", "points": [{{"x": 480, "y": 320}}, {{"x": 760, "y": 320}}]}}]
+    }},
+    {{
+      "query_type": "text",
+      "query": "文本\"A\"",
+      "targets": [{{"label": "文本\"A\"", "bbox": {{"xmin": 460, "ymin": 270, "xmax": 500, "ymax": 310}}}}]
     }},
     {{
       "query_type": "basic_category",
       "query": "酒精灯",
       "targets": [
-        {{"label": "酒精灯 1", "bbox": [410, 120, 740, 290]}},
-        {{"label": "酒精灯 2", "bbox": [415, 520, 745, 690]}}
+        {{"label": "酒精灯 1", "bbox": {{"xmin": 120, "ymin": 410, "xmax": 290, "ymax": 740}}}},
+        {{"label": "酒精灯 2", "bbox": {{"xmin": 520, "ymin": 415, "xmax": 690, "ymax": 745}}}}
       ]
     }},
     {{
       "query_type": "part",
       "query": "酒精灯的灯芯",
-      "targets": [{{"label": "酒精灯灯芯", "bbox": [410, 195, 470, 220]}}]
+      "targets": [{{"label": "酒精灯灯芯", "bbox": {{"xmin": 195, "ymin": 410, "xmax": 220, "ymax": 470}}}}]
     }},
     {{
       "query_type": "no_target",

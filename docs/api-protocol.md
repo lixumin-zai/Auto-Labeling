@@ -10,7 +10,11 @@
 
 | 方法 | 路径 | Content-Type | 用途 |
 | --- | --- | --- | --- |
-| `GET` | `/api/health` | `application/json` | 返回服务状态、`sam_configured`、`segment_image_configured`、`refdet_configured`、`default_model`、`usd_to_cny_rate` 与当前 `pricing` |
+| `GET` | `/api/health` | `application/json` | 返回服务状态、`sam_configured`、`segment_image_configured`、`doubao_grounding_configured`、`refdet_configured`、`default_model`、`usd_to_cny_rate` 与当前 `pricing` |
+| `GET` | `/api/services/status` | `application/json` | 统一返回 `backend/services/` 下全部外部服务（`segment_image`、`sam`、`doubao_grounding`）的配置状态与脱敏地址 |
+| `POST` | `/api/services/segment-image` | `application/json` | 调用外部文本分割服务（`/segment/image`），返回原图像素/归一化坐标轮廓、孔洞与可选叠加预览图 |
+| `POST` | `/api/services/sam` | `application/json` | 统一外部 SAM / SAM 2 分割网关（与 `/api/inference/sam` 共享实现） |
+| `POST` | `/api/services/doubao-grounding` | `application/json` 或 `text/plain` | **豆包一次性多物体 Grounding 服务**：入参 `prompt` / `queries`，按 `label:caption:[x1,y1,x2,y2]`（找不到返回 `NONE`）输出；默认返回含 `raw_text`/`lines`/`detections`/`elements`/`cost`/`preview_image` 的 JSON，传 `response_format="text"` 直接返回纯文本 |
 | `GET` | `/api/models` | `application/json` | 返回可选模型预设列表（`doubao-seed-2-1-pro-260915`、`gemini-4-hydrogen` 等）及按 `USD_TO_CNY_RATE` 折算后的人民币单价 |
 | `GET` | `/api/query-schema` | `application/json` | 返回 10 类显式 Query 标注规范（点 / 线 / 文本 / 面级指代 / 拒识，`query_types[]`） |
 | `GET` | `/api/project` | `application/json` | 读取 SQLite 持久化项目（尚无项目时返回 `404`） |
@@ -34,9 +38,9 @@
   "image_width": 1600,
   "image_height": 1067,
   "image_name": "bedroom.jpg",
-  "query_types": ["point", "line", "basic_category", "text_ref", "state", "spatial", "ordinal", "part", "no_target"],
+  "query_types": ["point", "line", "text", "basic_category", "text_ref", "state", "spatial", "ordinal", "part", "no_target"],
   "extra_instruction": "",
-  "max_queries": 10,
+  "max_queries": 36,
   "max_turns": 12,
   "max_cost_cny": 1.0,
   "enable_sam2": true,
