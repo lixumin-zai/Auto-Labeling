@@ -369,7 +369,7 @@ export default function App() {
   const [harnessVlmPolygon, setHarnessVlmPolygon] = useState(true);
   const [harnessCropZoom, setHarnessCropZoom] = useState(true);
   const [harnessVisualInspect, setHarnessVisualInspect] = useState(true);
-  const [harnessMaxQueries, setHarnessMaxQueries] = useState(24);
+  const [harnessMaxQueries, setHarnessMaxQueries] = useState(36);
   const [harnessMaxTurns, setHarnessMaxTurns] = useState(12);
   const [harnessMaxCost, setHarnessMaxCost] = useState(1.0);
   const [modelCatalog, setModelCatalog] = useState<ModelCatalog>(
@@ -3454,13 +3454,13 @@ export default function App() {
                         <input
                           type="number"
                           min={1}
-                          max={60}
+                          max={80}
                           value={harnessMaxQueries}
                           onChange={(e) =>
                             setHarnessMaxQueries(
                               Math.max(
                                 1,
-                                Math.min(60, Number(e.target.value) || 24),
+                                Math.min(80, Number(e.target.value) || 36),
                               ),
                             )
                           }
@@ -3505,7 +3505,7 @@ export default function App() {
 
                     <div className="harness-toggles">
                       <p className="harness-router-note">
-                        先选核心元素，再围绕每个元素穷举多种表述（基础/空间/序数/状态/文本指代等一物多表，文本指代标实体本身、仅「文本&quot;xxx&quot;」召回文字）；模型自主编写 Python 处理图像与几何、按需调用分割并自检修复。
+                        双层多粒度召回：覆盖宏观核心主体并下钻物体内部关键细粒度子件（如接线柱、表盘、指针、正负极、刀片、拉手等），支持细粒度集合召回与一物多表；文本指代标实体/子件本身、仅「文本&quot;xxx&quot;」召回文字；模型自主写 Python 放大分析与分割自检。
                       </p>
                       <label className="checkbox-row">
                         <input

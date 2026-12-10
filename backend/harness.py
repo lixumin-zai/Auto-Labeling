@@ -341,52 +341,67 @@ def _render_overlay_preview(
     overlay = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay, "RGBA")
 
+    # Draw larger regions first and smaller nested fine-grained parts on top,
+    # followed by lines and points, so internal parts (e.g. binding posts) stay visible.
+    draw_items: list[tuple[int, float, int, tuple[int, int, int], GroundedQuery, GroundedTarget]] = []
     color_idx = 0
+    order_seq = 0
     for g in queries:
         rgb = _hex_to_rgb(STUDIO_COLORS[color_idx % len(STUDIO_COLORS)])
         color_idx += 1
         for t in g.targets:
-            anchor: tuple[float, float] | None = None
+            order_seq += 1
             if t.geometry == "region" and t.polygons:
-                # A target-local layer prevents holes from erasing other targets.
-                region = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
-                region_draw = ImageDraw.Draw(region, "RGBA")
-                for idx in sorted(range(len(t.polygons)), key=lambda i: _polygon_area(t.polygons[i]), reverse=True):
-                    poly = t.polygons[idx]
-                    if len(poly) < 3:
-                        continue
-                    pts = [(p[0] * sx, p[1] * sy) for p in poly]
-                    region_draw.polygon(pts, fill=(rgb[0], rgb[1], rgb[2], 64))
-                    region_draw.line(pts + [pts[0]], fill=(rgb[0], rgb[1], rgb[2], 240), width=3)
-                    for hole in t.polygon_holes[idx] if idx < len(t.polygon_holes) else []:
-                        hole_pts = [(x * sx, y * sy) for x, y in hole]
-                        region_draw.polygon(hole_pts, fill=(0, 0, 0, 0))
-                        region_draw.line(hole_pts + [hole_pts[0]], fill=(*rgb, 240), width=2)
-                    if anchor is None:
-                        anchor = (min(p[0] for p in pts), min(p[1] for p in pts))
-                overlay.alpha_composite(region)
-                draw = ImageDraw.Draw(overlay, "RGBA")
-            elif t.geometry == "point" and t.point is not None:
-                px, py = t.point[0] * sx, t.point[1] * sy
-                r = 9
-                draw.ellipse((px - r, py - r, px + r, py + r), fill=(rgb[0], rgb[1], rgb[2], 95), outline=(rgb[0], rgb[1], rgb[2], 255), width=2)
-                draw.line((px - 13, py, px + 13, py), fill=(255, 255, 255, 230), width=2)
-                draw.line((px, py - 13, px, py + 13), fill=(255, 255, 255, 230), width=2)
-                anchor = (px + 10, max(4, py - 18))
+                area = sum(_polygon_area(p) for p in t.polygons)
+                draw_items.append((0, -area, order_seq, rgb, g, t))
             elif t.geometry == "line" and t.points and len(t.points) >= 2:
-                pts = [(p[0] * sx, p[1] * sy) for p in t.points]
-                draw.line(pts, fill=(0, 0, 0, 170), width=6)
-                draw.line(pts, fill=(rgb[0], rgb[1], rgb[2], 255), width=3)
-                for end_pt in (pts[0], pts[-1]):
-                    draw.ellipse((end_pt[0] - 4, end_pt[1] - 4, end_pt[0] + 4, end_pt[1] + 4), fill=(255, 255, 255, 255), outline=(rgb[0], rgb[1], rgb[2], 255), width=2)
-                anchor = (pts[0][0], max(4, pts[0][1] - 18))
+                draw_items.append((1, 0.0, order_seq, rgb, g, t))
+            elif t.geometry == "point" and t.point is not None:
+                draw_items.append((2, 0.0, order_seq, rgb, g, t))
+    draw_items.sort(key=lambda item: (item[0], item[1], item[2]))
 
-            if anchor is not None:
-                tag = g.query_id
-                tx = max(2, min(rw - 46, int(anchor[0])))
-                ty = max(2, min(rh - 20, int(anchor[1]) - 18))
-                draw.rectangle((tx, ty, tx + max(28, len(tag) * 9 + 10), ty + 18), fill=(rgb[0], rgb[1], rgb[2], 235))
-                draw.text((tx + 5, ty + 3), tag, fill=(255, 255, 255, 255))
+    for _, _, _, rgb, g, t in draw_items:
+        anchor: tuple[float, float] | None = None
+        if t.geometry == "region" and t.polygons:
+            # A target-local layer prevents holes from erasing other targets.
+            region = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+            region_draw = ImageDraw.Draw(region, "RGBA")
+            for idx in sorted(range(len(t.polygons)), key=lambda i: _polygon_area(t.polygons[i]), reverse=True):
+                poly = t.polygons[idx]
+                if len(poly) < 3:
+                    continue
+                pts = [(p[0] * sx, p[1] * sy) for p in poly]
+                region_draw.polygon(pts, fill=(rgb[0], rgb[1], rgb[2], 64))
+                region_draw.line(pts + [pts[0]], fill=(rgb[0], rgb[1], rgb[2], 240), width=3)
+                for hole in t.polygon_holes[idx] if idx < len(t.polygon_holes) else []:
+                    hole_pts = [(x * sx, y * sy) for x, y in hole]
+                    region_draw.polygon(hole_pts, fill=(0, 0, 0, 0))
+                    region_draw.line(hole_pts + [hole_pts[0]], fill=(*rgb, 240), width=2)
+                if anchor is None:
+                    anchor = (min(p[0] for p in pts), min(p[1] for p in pts))
+            overlay.alpha_composite(region)
+            draw = ImageDraw.Draw(overlay, "RGBA")
+        elif t.geometry == "point" and t.point is not None:
+            px, py = t.point[0] * sx, t.point[1] * sy
+            r = 9
+            draw.ellipse((px - r, py - r, px + r, py + r), fill=(rgb[0], rgb[1], rgb[2], 95), outline=(rgb[0], rgb[1], rgb[2], 255), width=2)
+            draw.line((px - 13, py, px + 13, py), fill=(255, 255, 255, 230), width=2)
+            draw.line((px, py - 13, px, py + 13), fill=(255, 255, 255, 230), width=2)
+            anchor = (px + 10, max(4, py - 18))
+        elif t.geometry == "line" and t.points and len(t.points) >= 2:
+            pts = [(p[0] * sx, p[1] * sy) for p in t.points]
+            draw.line(pts, fill=(0, 0, 0, 170), width=6)
+            draw.line(pts, fill=(rgb[0], rgb[1], rgb[2], 255), width=3)
+            for end_pt in (pts[0], pts[-1]):
+                draw.ellipse((end_pt[0] - 4, end_pt[1] - 4, end_pt[0] + 4, end_pt[1] + 4), fill=(255, 255, 255, 255), outline=(rgb[0], rgb[1], rgb[2], 255), width=2)
+            anchor = (pts[0][0], max(4, pts[0][1] - 18))
+
+        if anchor is not None:
+            tag = g.query_id
+            tx = max(2, min(rw - 46, int(anchor[0])))
+            ty = max(2, min(rh - 20, int(anchor[1]) - 18))
+            draw.rectangle((tx, ty, tx + max(28, len(tag) * 9 + 10), ty + 18), fill=(rgb[0], rgb[1], rgb[2], 235))
+            draw.text((tx + 5, ty + 3), tag, fill=(255, 255, 255, 255))
 
     combined = Image.alpha_composite(base, overlay).convert("RGB")
     buf = io.BytesIO()
@@ -664,13 +679,15 @@ def _vision_mask_to_polygons(
     threshold: int = 128,
     min_area: float = 16.0,
     simplify_eps: float = 2.0,
+    max_contours: int = 40,
+    max_trace: int = 640,
 ) -> list[list[tuple[float, float]]]:
     """Trace closed foreground polygon contours from a PIL mask image or 2D array in pure Python."""
     if Image is not None and isinstance(mask_img, Image.Image):
         gray = mask_img.convert("L")
         mw, mh = gray.size
-        max_trace = 320
-        scale = min(1.0, max_trace / max(mw, mh, 1))
+        trace_cap = max(64, min(1024, int(max_trace)))
+        scale = min(1.0, trace_cap / max(mw, mh, 1))
         if scale < 1.0:
             tw = max(8, int(round(mw * scale)))
             th = max(8, int(round(mh * scale)))
@@ -764,7 +781,8 @@ def _vision_mask_to_polygons(
             polys.append((area, simplified))
 
     polys.sort(key=lambda item: item[0], reverse=True)
-    return [poly for _, poly in polys[:12]]
+    limit = max(1, min(100, int(max_contours)))
+    return [poly for _, poly in polys[:limit]]
 
 
 def _clean_geometry_dict(raw: dict[str, Any], width: int, height: int) -> dict[str, Any]:
@@ -852,7 +870,7 @@ def execute_vision_python(
         if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
             raise ValueError("Private/dunder attribute access is disallowed")
         if isinstance(node, ast.Name) and (
-            node.id.startswith("_") or node.id in _FORBIDDEN_NAMES
+            (len(node.id) > 1 and node.id.startswith("_")) or node.id in _FORBIDDEN_NAMES
         ):
             raise ValueError(f"Disallowed identifier in sandbox: {node.id}")
 
@@ -870,8 +888,8 @@ def execute_vision_python(
         return importlib.import_module(name) if not fromlist else __import__(name, globals_dict, locals_dict, fromlist, 0)
 
     def show_image(img_obj: Any, caption: str = "") -> str:
-        if len(visual_outputs) >= 6:
-            raise ValueError("单次 run_python 最多调用 6 次 show_image")
+        if len(visual_outputs) >= 8:
+            raise ValueError("单次 run_python 最多调用 8 次 show_image（多图请用 PIL 拼成网格图后展示）")
         data_url = _vision_encode_preview(img_obj)
         cap = str(caption).strip() or f"[Python 视觉输出 #{len(visual_outputs) + 1}]"
         visual_outputs.append((cap, data_url))
@@ -978,8 +996,15 @@ def execute_vision_python(
         ),
         "to_px": lambda xn, yn: (round(float(xn) / 1000.0 * width, 1), round(float(yn) / 1000.0 * height, 1)),
         "to_norm": lambda xp, yp: (round(float(xp) / max(1, width) * 1000.0, 1), round(float(yp) / max(1, height) * 1000.0, 1)),
-        "mask_to_polygons": lambda mask_obj, threshold=128, min_area=16.0, simplify_eps=2.0: _vision_mask_to_polygons(
-            mask_obj, width, height, threshold=threshold, min_area=min_area, simplify_eps=simplify_eps
+        "mask_to_polygons": lambda mask_obj, threshold=128, min_area=16.0, simplify_eps=2.0, max_contours=40, max_trace=640: _vision_mask_to_polygons(
+            mask_obj,
+            width,
+            height,
+            threshold=threshold,
+            min_area=min_area,
+            simplify_eps=simplify_eps,
+            max_contours=max_contours,
+            max_trace=max_trace,
         ),
         "ellipse_polygon": _geom_ellipse_polygon,
         "rounded_rect_polygon": _geom_rounded_rect_polygon,
@@ -1219,6 +1244,7 @@ class ImageDescription(BaseModel):
     summary: str = ""
     domain: str = "通用图像"
     key_objects: list[str] = Field(default_factory=list)
+    fine_grained_parts: list[str] = Field(default_factory=list)
     text_labels: list[str] = Field(default_factory=list)
     spatial_relations: list[str] = Field(default_factory=list)
 
@@ -1230,6 +1256,8 @@ class ImageDescription(BaseModel):
             lines.append(self.summary)
         if self.key_objects:
             lines.append("关键对象：" + "、".join(self.key_objects))
+        if self.fine_grained_parts:
+            lines.append("内部细粒度部件：" + "、".join(self.fine_grained_parts))
         if self.text_labels:
             lines.append("文本标号：" + "、".join(self.text_labels))
         if self.spatial_relations:
@@ -1333,7 +1361,7 @@ class StageTrace(BaseModel):
 class HarnessConfig(BaseModel):
     query_types: list[QueryTypeKey] | None = None
     extra_instruction: str = ""
-    max_queries: int = Field(default=24, ge=1, le=60)
+    max_queries: int = Field(default=36, ge=1, le=80)
     max_turns: int = Field(default=12, ge=2, le=30)
     max_cost_cny: float = Field(default=1.0, ge=0.01, le=50.0)
     enable_sam2: bool = True
@@ -1486,13 +1514,22 @@ def _build_agent_tools(
             "type": "function",
             "function": {
                 "name": "save_description",
-                "description": "保存当前图像的结构化描述文本（第 1 步必须调用）。",
+                "description": "保存当前图像的结构化描述文本（第 1 步必须调用；需同时盘点宏观主体与物体内部的关键细粒度子部件）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "domain": {"type": "string", "description": "学科或场景类型"},
                         "summary": {"type": "string", "description": "2-4 句客观画面描述"},
-                        "key_objects": {"type": "array", "items": {"type": "string"}},
+                        "key_objects": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "宏观核心对象清单（如电流表、灯泡L1/L2、开关S1/S2、电池组等）",
+                        },
+                        "fine_grained_parts": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "物体内部的关键细粒度功能子件清单（如电流表的'-'/0.6/3接线柱、表盘、红色指针、各灯泡/开关的左右接线柱、电池组正负极接线柱、开关刀片、玻璃泡、按钮/拉手/灯芯等）",
+                        },
                         "text_labels": {"type": "array", "items": {"type": "string"}},
                         "spatial_relations": {"type": "array", "items": {"type": "string"}},
                     },
@@ -1570,10 +1607,10 @@ def _build_agent_tools(
                         "【坐标系注意】image/width/height 与 result 中所有几何坐标均为原图像素坐标 (0..width, 0..height)，切勿直接把 0-1000 归一化坐标写入 result；"
                         "若需把 0-1000 归一化坐标转为像素，请调用 to_px(xn, yn)。"
                         "内置变量：image(当前原图 PIL RGB 对象), width, height, bbox(可选像素tuple), annotations(已写标注只读快照), geometries(已有几何快照), "
-                        "Image/ImageDraw/ImageFilter/ImageOps/ImageEnhance/ImageStat/ImageChops, math, statistics, colorsys, json, re。"
-                        "内置函数：show_image(pil_img, caption) 可直接回传任意自定义裁图/坐标网格图/增强图/掩码叠加图供你肉眼检查；"
+                        "Image/ImageDraw/ImageFilter/ImageOps/ImageEnhance/ImageStat/ImageChops, math, statistics, colorsys, json, re（注意：仅保证内置 PIL 与标准库，请勿假设安装 numpy/cv2，优先使用 PIL image.load()/crop()/point() 与 mask_to_polygons()）。"
+                        "内置函数：show_image(pil_img, caption)（单次最多 8 张，多图可用 PIL 拼接）可直接回传任意自定义裁图/坐标网格图/增强图/掩码叠加图供你肉眼检查；"
                         "crop_norm(xmin, ymin, xmax, ymax, scale=2.0, grid=True), draw_grid(img, step=100), to_px(xn, yn), to_norm(xp, yp), "
-                        "mask_to_polygons(mask_img, threshold=128, min_area=16, simplify_eps=2.0) 可从二值掩码提取多边形轮廓；"
+                        "mask_to_polygons(mask_img, threshold=128, min_area=16, simplify_eps=2.0, max_contours=40, max_trace=640) 可从二值掩码提取多边形轮廓；"
                         "以及 ellipse_polygon, rounded_rect_polygon, regular_polygon, arc_points, bezier_curve, line_intersection, bbox_poly。"
                         "输出：可仅调用 print()/show_image() 做探索分析，或给 result 赋单个几何（{'polygon'|'polygons'|'points'|'point'}）或批量几何（{'geometries': {'name1': {...}, 'name2': {...}}}）自动注册 geometry_ref。"
                     ),
@@ -1859,7 +1896,7 @@ def _build_agent_system_prompt(
             "- 若只需快速裁切放大，也可调 `crop_zoom`；需要坐标网格、图像增强或像素分析时优先直接写 `run_python`"
         )
 
-    rich_target = min(cfg.max_queries, max(12, int(cfg.max_queries * 0.75)))
+    rich_target = min(cfg.max_queries, max(16, int(cfg.max_queries * 0.72)))
     return f"""你是一个自主闭环视觉标注 Agent（Referring Detection & Segmentation）。你拥有一组原子工具和完整的 Python 视觉代码工作台，可以在多轮循环中自主规划、编写代码分析与处理图像、调用分割工具、看图自查并修正错误。
 
 # 坐标系
@@ -1868,25 +1905,33 @@ def _build_agent_system_prompt(
 # 允许的 Query 形式（总数上限 {cfg.max_queries} 条；严禁生成废弃的「外观属性」与「功能与常识推理」）
 {chr(10).join(spec_lines)}
 
-# 核心原则一：先定核心元素，再围绕每个元素穷举多种表述（一物多表，不是盲目多找元素！）
-- **严禁把额度浪费在找几十个互不相关的碎物体且每个只写 1 条表述！**
-- 正确做法是 **「少量核心元素 × 高密度多维表述」**：
-  1. 先精选画面中 **3–7 个最有代表性的核心实体/关键部件**（以及适用的关键几何点/线）；
-  2. **围绕每一个核心元素，尽可能穷举该元素的 3–6 条不同表述**指向这**同一个图元**！例如同一个核心元素可以同时拥有：
-     - `basic_category`（如 `"台灯"`，覆盖全部同类实例，包含该元素）
-     - 多条不同参照物的 `spatial`（如 `"床左侧床头柜上的台灯"`、`"挂画墙左下方的台灯"`）
-     - `ordinal`（如 `"从左数第一盏台灯"`、`"最高的那盏台灯"`）
-     - `state`（如 `"正在亮着灯光的台灯"` / `"放在桌面上的烧杯"`）
-     - `text_ref`（若图中有标号，如 `"小车A"` / `"试管①"`）
-  3. 再对关键物体补充 1–2 个局部 `part`（仅局部部件）与 1–2 条合理 `no_target` 拒识样本。
-- **目标密度**：总体规划约 **{rich_target}–{cfg.max_queries} 条** Query，但总图元数保持精炼，使得**核心图元平均每个对应 3 条以上不同表述（`expressions` 数量显著大于 `elements` 数量）**！
-- **零重复分割绑定**：精标一个核心元素后，直接在 `upsert_annotation` 中传 `also_query_ids=["q2", "q3", "q4"]` 一次性把它的多条表述全部绑定到**同一个图元**；若某条基础类别 Query 包含多个同类实例，单实例表述可用 `reuse_query_id="q1", target_index=0` 直接复用其中第 0 个实例。
+# 核心原则一：多粒度分层召回（宏观主体 + 物体内部细粒度子件）× 一物多表
+- **严禁只停留在宏观整物层级，遗漏物体内部的关键细粒度子元素；也严禁把额度浪费在互不相关的背景杂物上！**
+- 正确做法是 **「双层核心元素（宏观整物 + 内部细粒度关键子件）× 高密度多维表述」**：
+  1. **L1 宏观核心主体**（约 3–6 个主要器件/实体）：
+     - 先覆盖宏观主体的同类集合（`basic_category`）及每个核心主体的 **2–4 条自然多维表述**（`text_ref` / `spatial` / `ordinal` / `state`），避免反复机械堆砌同质长词（例如不要每条都僵硬重复“及其底座”）。
+  2. **L2 物体内部细粒度关键子件（必须主动往物体内部下钻，严禁遗漏！）**：
+     - 逐一检查每个核心物体**内部或附着的功能性、交互性、连接性、读数性细小元素**：
+       - 电路/仪器图：**接线柱**（如电流表的 `-` / `0.6` / `3` 接线柱、灯泡/开关的左右接线柱、电池组正负极接线柱）、表盘/刻度区、指针、刀片/绝缘手柄、灯泡玻璃泡/灯座、滑片等；
+       - 实验/机械/图表：灯芯、液面、刻度线、支点/挂钩、轮子、活塞、导管口、图例/局部网格等；
+       - UI/自然场景：按钮、旋钮、插口、抽屉拉手、门把手、屏幕区域等。
+     - **细粒度子件同样要做到「集合召回 + 一物多表」**：
+       - **细粒度同类集合召回**：用 `basic_category` 或 `part` 一次召回全部同类细件（例如 `"图中的所有接线柱"`、`"电流表的接线柱"`、`"开关S₁的接线柱"`）；
+       - **重点细粒度单件的多维指代**：对最关键的内部小部件（如电流表中间接线柱、电池组正负极接线柱、灯泡左/右接线柱、开关刀片、表盘），同样围绕**同一细粒度图元**绑定多条不同维度表述！例如电流表中间接线柱可同时拥有：
+         - `part`：`"电流表的中间接线柱"`
+         - `text_ref`：`"电流表的0.6接线柱"` / `"电流表标有0.6的接线柱"`（标的是接线柱实体本身！）
+         - `ordinal`：`"电流表从左数第二个接线柱"`
+         - `spatial`：`"电流表表盘正下方的中间接线柱"`
+     - 细粒度小目标（如十几像素宽的接线柱）务必用 `run_python` 的 `crop_norm(..., scale=3.0, grid=True)` 放大加坐标尺或像素分析精确定位，切勿粗估偏位！
+  3. **L3 关键几何与拒识**：按需补充精确的 `point`（铰接点/交点/端点）、`line`（指针中心线/连线/经纬线）和 1–2 条合理的 `no_target` 拒识样本。
+- **目标密度**：总体规划约 **{rich_target}–{cfg.max_queries} 条** Query，兼顾宏观整物与物体内部细粒度子件，让**核心整物与重点细粒度部件都具备多维度共享表述（`expressions` 数量显著大于 `elements` 数量）**。
+- **零重复分割绑定**：精标一个元素（无论是宏观主体还是内部细粒度子件）后，直接在 `upsert_annotation` 中传 `also_query_ids=["q2", "q3", "q4"]` 一次性把目标集合完全相同的多条表述绑定到**同一个图元**；从多实例集合中取单个实例时用 `reuse_query_id="q1", target_index=0` 直接复用！
 
 # 核心原则二：严格区分「文本指代 (`text_ref`)」与「召回文字 (`文本"xxx"`)」
-- **`text_ref`（文本指代）标注的是实体本身，不是文字！**
-  - 例如 `"小车A"`、`"小球B"`、`"试管①"`、`"开关S1"`：其中的 `A`、`B`、`①`、`S1` 只是用来定位具体哪一个物体的标号，**必须分割/框选整辆小车 / 整个小球 / 整支试管本身，严禁只框字符 `A` 或标号文字！**
+- **`text_ref`（文本指代）标注的是实体或内部子件本身，绝不是文字！**
+  - 例如 `"小车A"`、`"开关S₁"`、`"电流表的0.6接线柱"`、`"电池组的正极接线柱"`：其中的 `A`、`S₁`、`0.6`、`+` 只是用来定位具体物体或具体接线柱的标号，**必须分割/框选小车 / 开关 / 接线柱实体本身，严禁只框字母、数字或正负号文字！**
 - **只有 Query 明确加上 `文本"xxx"` 时，才是召回文字本身！**
-  - 例如 `文本"A"`、`电压表的文本"U"`、`文本"100mL"`（归入 `basic_category`），此时才框选该文字区域的最小包围盒。只要 Query 中没有写 `文本"xxx"`，就绝不能只框文字本身！
+  - 例如 `文本"A"`、`电流表的文本"0.6"`、`文本"乙"`（归入 `basic_category`），此时才框选该文字区域的最小包围盒。只要 Query 中没有写 `文本"xxx"`，就绝不能只框文字本身！
 
 # 工具选择原则（由你自主判断，不要千篇一律）
 {chr(10).join(tool_guidance)}
@@ -1895,9 +1940,9 @@ def _build_agent_system_prompt(
 
 # 高效工作流程
 0. 每轮调用工具前，先在正文用 1–2 句简短中文说明你本轮的画面观察与计划调用的工具，便于前端流式展示你的思考与操作进展。
-1. 第 1 轮并行调用 `save_description` 和 `plan_queries`：**先在心里锁定 3–7 个核心元素，再按「每个核心元素 3–6 条不同维度表述」规划丰富的 Query 清单**（复杂细节可先用 `run_python` 画坐标网格或放大检查）。
-2. 按需自主写 `run_python` 代码（裁图+坐标网格、像素颜色/阈值轮廓提取、几何计算、排序测量）或调用 `run_segment_image` / `run_sam2` 精标核心元素；调用 `upsert_annotation` 时积极使用 `also_query_ids` / `reuse_query_id`，一次精标即绑定该元素的全部多维表述！
-3. 所有 Query 写完后，调用 `render_and_verify(visual_inspect=true)`：检查校验结果与叠加预览图，同时核查是否满足「一物多表」与 `text_ref` 边界规则；发现偏位或表述单一就补充/修正。
+1. 第 1 轮调用 `save_description`（同时完整盘点 `key_objects` 宏观主体与 `fine_grained_parts` 物体内部细粒度子件）并可结合 `run_python` 放大检查内部小部件后再 `plan_queries`（或同步规划涵盖宏观 + 内部细粒度 + 一物多表的丰富 Query 清单）。
+2. 按需自主写 `run_python` 代码（局部放大+坐标网格、像素颜色/阈值轮廓提取、批量几何 `result={{'geometries': {{...}}}}`）或调用 `run_segment_image` / `run_sam2` 精标宏观主体与内部细粒度子件；调用 `upsert_annotation` 时积极使用 `also_query_ids` / `reuse_query_id`，一次精标即绑定该元素的全部多维表述！
+3. 所有 Query 写完后，调用 `render_and_verify(visual_inspect=true)`：检查校验结果与叠加预览图（细粒度小部件会渲染在宏观母体上层），核查是否漏掉物体内部关键细粒度子件、是否满足一物多表与 `text_ref` 边界规则；发现偏位或遗漏就补充/修正。
 4. 确认无误后调用 `finish` 结束。最多 {cfg.max_turns} 轮，预算上限 ¥{cfg.max_cost_cny:.2f}。"""
 
 
@@ -2338,7 +2383,7 @@ class AutoLabelHarness:
                     }
                 )
                 for vis_item in visual_list:
-                    if len(visual_attachments) < 6:
+                    if len(visual_attachments) < 8:
                         visual_attachments.append(vis_item)
 
             # Deliver cropped zoom or rendered overlay preview as multimodal user observation
@@ -2530,6 +2575,7 @@ class AutoLabelHarness:
                 domain=str(args.get("domain") or "通用图像").strip(),
                 summary=str(args.get("summary") or "").strip(),
                 key_objects=[str(x).strip() for x in args.get("key_objects", []) if str(x).strip()],
+                fine_grained_parts=[str(x).strip() for x in args.get("fine_grained_parts", []) if str(x).strip()],
                 text_labels=[str(x).strip() for x in args.get("text_labels", []) if str(x).strip()],
                 spatial_relations=[str(x).strip() for x in args.get("spatial_relations", []) if str(x).strip()],
             )
@@ -2537,7 +2583,7 @@ class AutoLabelHarness:
             return (
                 {
                     "ok": True,
-                    "summary": f"已保存描述 [{desc.domain}]，{len(desc.key_objects)} 个对象、{len(desc.text_labels)} 个标号",
+                    "summary": f"已保存描述 [{desc.domain}]，{len(desc.key_objects)} 个对象、{len(desc.fine_grained_parts)} 个细粒度部件、{len(desc.text_labels)} 个标号",
                 },
                 None,
             )
@@ -3332,12 +3378,14 @@ class AutoLabelHarness:
             pos_exprs = [ex for ex in preview_exprs if ex.get("elementIds")]
             el_expr_counts: dict[str, int] = {}
             for ex in pos_exprs:
-                for eid in ex["elementIds"]:
+                for eid in set(ex["elementIds"]):
                     el_expr_counts[eid] = el_expr_counts.get(eid, 0) + 1
             n_el = len(preview_elements)
             n_pos = len(pos_exprs)
+            total_links = sum(el_expr_counts.values())
             multi_el = sum(1 for c in el_expr_counts.values() if c >= 2)
-            if n_el >= 1 and (n_pos / n_el < 1.8 or multi_el == 0):
+            avg_links = (total_links / n_el) if n_el else 0.0
+            if n_el >= 1 and (avg_links < 1.8 or multi_el == 0):
                 issues.append(
                     VerificationIssue(
                         query_id="global",
@@ -3345,11 +3393,59 @@ class AutoLabelHarness:
                         severity="warning",
                         code="LOW_EXPRESSIONS_PER_ELEMENT",
                         message=(
-                            f"当前 {n_el} 个图元仅对应 {n_pos} 条正向表述（仅 {multi_el}/{n_el} 个图元拥有≥2条表述，平均 {n_pos / n_el:.1f} 条/元素）。"
-                            "请勿盲目寻找更多碎元素，应围绕已有核心图元补充多维度表述（不同参照物的空间与方位、序数、状态、文本指代、基础类别等），并用 also_query_ids 或 reuse_query_id 绑定到同一图元"
+                            f"当前 {n_el} 个图元仅对应 {n_pos} 条正向表述 / {total_links} 次关联（仅 {multi_el}/{n_el} 个图元拥有≥2条表述，平均 {avg_links:.1f} 条/图元）。"
+                            "请围绕已有核心图元及重点内部子件补充多维度表述（不同参照物的空间与方位、序数、状态、文本指代、基础类别等），并用 also_query_ids 或 reuse_query_id 绑定到同一图元"
                         ),
                     )
                 )
+
+            # Non-blocking fine-grained internal-part recall check:
+            # Verify whether nested sub-elements inside macro objects (e.g., 接线柱/表盘/指针/正负极/刀片/按钮) were inspected.
+            if "part" in state.active_keys and cfg.max_queries >= 16 and len(kept) >= 8:
+                region_boxes: list[tuple[str, float, float, float, float, float]] = []
+                for el in preview_elements:
+                    xs: list[float] = []
+                    ys: list[float] = []
+                    has_poly = False
+                    for s in el.get("shapes") or []:
+                        if s.get("kind") == "polygon":
+                            has_poly = True
+                            for p in s.get("points") or []:
+                                xs.append(float(p["x"]))
+                                ys.append(float(p["y"]))
+                    if has_poly and xs and ys:
+                        x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+                        area = max(1.0, (x2 - x1) * (y2 - y1))
+                        region_boxes.append((el["id"], x1, y1, x2, y2, area))
+
+                nested_children: set[str] = set()
+                for cid, cx1, cy1, cx2, cy2, carea in region_boxes:
+                    for pid, px1, py1, px2, py2, parea in region_boxes:
+                        if cid == pid or carea > parea * 0.45:
+                            continue
+                        ix1, iy1 = max(cx1, px1), max(cy1, py1)
+                        ix2, iy2 = min(cx2, px2), min(cy2, py2)
+                        if ix2 > ix1 and iy2 > iy1:
+                            inter = (ix2 - ix1) * (iy2 - iy1)
+                            if inter / carea >= 0.75:
+                                nested_children.add(cid)
+                                break
+
+                part_q_count = sum(1 for g in kept if g.query_type == "part")
+                if len(region_boxes) >= 2 and part_q_count < 2 and len(nested_children) < 2:
+                    issues.append(
+                        VerificationIssue(
+                            query_id="global",
+                            query="细粒度内部子件覆盖检查",
+                            severity="warning",
+                            code="LOW_FINE_GRAINED_COVERAGE",
+                            message=(
+                                f"当前标注主要停留在宏观整物层级（仅 {len(nested_children)} 个物体内部嵌套子图元、{part_q_count} 条部件级 Query）。"
+                                "请向核心物体内部下钻检查是否存在接线柱、正负极、表盘、指针、开关刀片、玻璃泡、按钮/拉手、灯芯、滑片等关键细粒度子元素，"
+                                "并补充细粒度同类集合召回（如“图中的所有接线柱”“电流表的接线柱”）及重点子件的多维度表述。"
+                            ),
+                        )
+                    )
         error_count = sum(1 for i in issues if i.severity == "error")
         warning_count = sum(1 for i in issues if i.severity == "warning")
         valid_count = len([g for g in grounded if g.query_id not in failed_ids])

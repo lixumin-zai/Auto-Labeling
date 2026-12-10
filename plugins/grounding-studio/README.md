@@ -2,7 +2,7 @@
 
 **当前 Codex Agent 是主模型。** 加载 `$auto-label` 后，由当前 Agent 直接看图、写图像描述、规划 Query、定位目标、选择工具、查看叠加结果并修正。插件把这套流程及本地工具带到当前会话，不另行启动语言模型代理。
 
-流程先选择少量核心元素，再围绕每个元素规划多种表述，通过 `also_query_ids` 一次绑定共享几何。本地工具支持 Python 图像处理、多图预览、规则校验、叠加自检和数据集导出。默认 Query 上限为 24；SAM2 / 文本分割是可选辅助能力。
+流程采用**双层多粒度（宏观核心主体 + 物体内部细粒度关键子件，如接线柱、表盘、指针、正负极、刀片等）× 一物多表**，通过 `also_query_ids` 一次绑定共享几何。本地工具支持 Python 图像处理、多图预览、规则校验、叠加自检和数据集导出。默认 Query 上限为 36（范围 `1..80`）；SAM2 / 文本分割是可选辅助能力。
 
 ## 结构与运行方式
 
@@ -81,7 +81,7 @@ npm run plugin -- upload out/combined --api-url http://127.0.0.1:8174/api --merg
 
 详细参数见 [commands.md](skills/auto-label/references/commands.md)，流程规范见 [workflow.md](skills/auto-label/references/workflow.md)。Python 视觉输出、裁剪 mask 坐标、孔洞限制及 `reuse_query_id` 的快照语义见 [vision-python.md](skills/auto-label/references/vision-python.md)。
 
-常规复杂场景可参考 3–7 个核心元素、每个 3–6 条表述；按用户范围和总上限取舍，不强凑数量。`text_ref` 如“小车A”指小车本身，`basic_category` 的 `文本"A"` 才指字母区域。`also_query_ids` 绑定完整目标集合；多实例类别与单实例表达应通过 `target_index` 分开关联。
+常规复杂场景可覆盖 3–6 个宏观核心主体并主动下钻到物体内部关键细粒度子件（如接线柱、正负极、表盘、指针、刀片、按钮/拉手等），兼顾细粒度同类集合召回与重点目标一物多表；按用户范围和总上限取舍，不强凑数量。`text_ref` 如“小车A”“电流表的0.6接线柱”指实体/子件本身，`basic_category` 的 `文本"A"` / `文本"0.6"` 才指文字区域。`also_query_ids` 绑定完整目标集合；多实例类别与单实例表达应通过 `target_index` 分开关联。
 
 每次修改标注会使旧预览确认失效，必须重新渲染和看图。工具只能记录当前 Agent 的确认，不能自动证明语义正确。`export` / `merge` 输出 `project.json`、`annotations.json`、原分辨率二值 PNG masks、描述和数据集 ZIP；平台界面导入使用 `project.json`，ZIP 用于数据集交付。单图目录保留轨迹与预览，合并目录的 `review.json` 引用原会话；ZIP 不包含轨迹或叠加图。
 

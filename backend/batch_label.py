@@ -260,7 +260,7 @@ def main() -> None:
     parser.add_argument("--concurrency", "-c", type=int, default=2, help="Parallel images to process")
     parser.add_argument("--limit", type=int, default=0, help="Process only the first N images (0 = all)")
     parser.add_argument("--resume", action="store_true", help="Skip already-completed images via checkpoint")
-    parser.add_argument("--max-queries", type=int, default=24, help="Max queries per image")
+    parser.add_argument("--max-queries", type=int, default=36, help="Max queries per image")
     parser.add_argument("--max-turns", type=int, default=12, help="Max agent turns per image")
     parser.add_argument("--max-cost-per-image", type=float, default=1.0, help="Max RMB cost per image")
     parser.add_argument("--max-total-cost", type=float, default=20.0, help="Max total RMB cost for whole batch")

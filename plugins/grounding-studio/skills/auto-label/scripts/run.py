@@ -75,7 +75,7 @@ def make_parser():
     init.add_argument("input")
     init.add_argument("--output-dir", required=True)
     init.add_argument("--query-types", type=query_types, default=sorted(QUERY_TYPES))
-    init.add_argument("--max-queries", type=integer_range(1, 60), default=24)
+    init.add_argument("--max-queries", type=integer_range(1, 80), default=36)
     init.add_argument("--project-name", default="Codex 自动标注项目")
     tool = subs.add_parser("tool", parents=[common])
     tool.add_argument("session")
@@ -286,7 +286,7 @@ def validate_args(name, args, state, cfg):
     if name == "save_description":
         if not isinstance(args.get("summary"), str) or not args["summary"].strip():
             raise ValueError("save_description requires a nonempty summary")
-        for field in ("key_objects", "text_labels", "spatial_relations"):
+        for field in ("key_objects", "fine_grained_parts", "text_labels", "spatial_relations"):
             if field in args and (not isinstance(args[field], list) or any(not isinstance(item, str) for item in args[field])):
                 raise ValueError(field + " must be an array of strings")
     elif name == "plan_queries":
@@ -424,10 +424,33 @@ def assess(session, state, runtime, cfg, folder):
     for expression in positives:
         for eid in set(expression["elementIds"]):
             counts[eid] += 1
+    region_boxes = []
+    for element in elements:
+        xs, ys, has_poly = [], [], False
+        for shape in element.get("shapes") or []:
+            if shape.get("kind") == "polygon":
+                has_poly = True
+                for pt in shape.get("points") or []:
+                    xs.append(float(pt["x"]))
+                    ys.append(float(pt["y"]))
+        if has_poly and xs and ys:
+            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+            region_boxes.append((element["id"], x1, y1, x2, y2, max(1.0, (x2 - x1) * (y2 - y1))))
+    nested_children = set()
+    for cid, cx1, cy1, cx2, cy2, carea in region_boxes:
+        for pid, px1, py1, px2, py2, parea in region_boxes:
+            if cid == pid or carea > parea * 0.45:
+                continue
+            ix1, iy1, ix2, iy2 = max(cx1, px1), max(cy1, py1), min(cx2, px2), min(cy2, py2)
+            if ix2 > ix1 and iy2 > iy1 and ((ix2 - ix1) * (iy2 - iy1)) / carea >= 0.75:
+                nested_children.add(cid)
+                break
     richness = {"element_count": len(elements), "positive_expression_count": len(positives),
                 "shared_element_count": sum(count >= 2 for count in counts.values()),
                 "expressions_per_element": round(sum(counts.values()) / len(elements), 3) if elements else 0.0,
-                "expression_counts": sorted(counts.values(), reverse=True)}
+                "expression_counts": sorted(counts.values(), reverse=True),
+                "nested_child_count": len(nested_children),
+                "part_query_count": sum(1 for query in explicit if query.query_type == "part")}
     return {"primary_model": "current_agent", "external_llm_required": False, "classification": "complete" if complete else "needs_review",
             "complete": complete, "semantic_review_required": not complete, "finished": state.finished,
             "content_revision": revision, "preview_revision": session.get("preview_revision"), "visual_review_acknowledged": acknowledged,

@@ -220,7 +220,7 @@ class HarnessRequest(BaseModel):
     image_name: str = Field(default="image.jpg", max_length=200)
     query_types: list[QueryTypeKey] | None = None
     extra_instruction: str = Field(default="", max_length=1000)
-    max_queries: int = Field(default=24, ge=1, le=60)
+    max_queries: int = Field(default=36, ge=1, le=80)
     max_turns: int = Field(default=12, ge=2, le=30)
     max_cost_cny: float = Field(default=1.0, ge=0.01, le=50.0)
     enable_sam2: bool = True

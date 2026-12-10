@@ -276,7 +276,7 @@ npm run test:api
 
 ## Codex 插件
 
-自动标注流程已封装为 [Grounding Studio Codex Plugin](plugins/grounding-studio/README.md)。加载 `$auto-label` 的**当前 Codex Agent 就是主模型**，直接看图、选择核心元素、为每个元素规划多种表达、编写 Python 视觉代码并自检。0.4.0 支持 `also_query_ids` 一次绑定同一目标集合，明确区分标号实体与 `文本"xxx"` 文字区域，并核对后端批量绑定能力。默认新会话 Query 上限为 24，保留 masks/ZIP 导出与按需上传。仓库插件目录位于 `.agents/plugins/marketplace.json`。
+自动标注流程已封装为 [Grounding Studio Codex Plugin](plugins/grounding-studio/README.md)。加载 `$auto-label` 的**当前 Codex Agent 就是主模型**，直接看图、执行**双层多粒度召回（宏观主体 + 物体内部细粒度关键子件，如接线柱、表盘、指针、正负极、刀片等）× 一物多表**、编写 Python 视觉代码并自检。支持 `also_query_ids` 一次绑定同一目标集合，明确区分借文字定位实体/子件与 `文本"xxx"` 文字区域，默认新会话 Query 上限为 `36`（`1..80`），保留 masks/ZIP 导出与按需上传。仓库插件目录位于 `.agents/plugins/marketplace.json`。
 
 ```bash
 # 检查本地工具依赖，无需 REFDET 模型配置

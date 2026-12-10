@@ -176,7 +176,7 @@ npm run batch-label -- ./image_list.txt \
 | `--concurrency`, `-c` | `2` | 并发处理图像数 |
 | `--limit` | `0` | 仅处理前 N 张图像（`0` 表示全部，适合先小样本试跑） |
 | `--resume` | `false` | 开启断点续跑：跳过 `records/` 中已成功落盘的图像，不重复付费 |
-| `--max-queries` | `10` | 单图最大规划 Query 数 |
+| `--max-queries` | `36` | 单图最大规划 Query 数（范围 `1..80`，兼顾宏观主体与物体内部细粒度子件） |
 | `--max-turns` | `12` | 单图最大 Agent 迭代轮数 |
 | `--max-cost-per-image` | `1.0` | 单图人民币预算上限（¥） |
 | `--max-total-cost` | `20.0` | 整批人民币总预算上限（¥），触顶后自动停止调度新图像 |

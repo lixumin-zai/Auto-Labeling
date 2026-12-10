@@ -725,9 +725,11 @@ class APITests(unittest.TestCase):
         self.assertEqual(seg_out["geometries"]["pt"]["point"], (100.0, 50.0))
         self.assertGreaterEqual(len(seg_out["geometries"]["sq"]["polygons"]), 1)
 
-        # 3) Disallowed imports remain blocked, and out-of-bounds 0-1000 confusion is rejected clearly
+        # 3) Disallowed imports remain blocked, single _ discard works, and out-of-bounds 0-1000 confusion is rejected clearly
         with self.assertRaises(ValueError):
             execute_vision_python("from pathlib import Path\nprint(Path('.'))", width=200, height=100, pil_image=im)
+        underscore_ok = execute_vision_python("total = sum(1 for _ in range(3))\nprint('ok', total)", width=200, height=100, pil_image=im)
+        self.assertIn("ok 3", underscore_ok["stdout"])
         with self.assertRaises(ValueError) as ctx_oob:
             execute_vision_python("result = {'polygon': bbox_poly(100, 400, 300, 700)}", width=200, height=100, pil_image=im)
         self.assertIn("to_px", str(ctx_oob.exception))
@@ -807,6 +809,126 @@ class APITests(unittest.TestCase):
             self.assertTrue(any(i.code == "TEXT_REF_MISUSED_FOR_LITERAL_TEXT" for i in report_warn.issues))
 
         asyncio.run(check_reuse())
+
+    def test_fine_grained_nested_recall_diagnostics_and_high_contour_mask(self) -> None:
+        import asyncio
+        from PIL import Image, ImageDraw
+        from harness import AutoLabelHarness, HarnessConfig, ImageInput, _AgentState, _vision_mask_to_polygons
+
+        # 1) mask_to_polygons supports >12 small fine-grained contours (e.g. 15 binding posts)
+        mask = Image.new("L", (400, 300), 0)
+        draw = ImageDraw.Draw(mask)
+        for idx in range(15):
+            cx = 30 + (idx % 5) * 75
+            cy = 40 + (idx // 5) * 90
+            draw.rectangle([cx - 8, cy - 8, cx + 8, cy + 8], fill=255)
+        polys = _vision_mask_to_polygons(mask, 400, 300, min_area=16.0, simplify_eps=1.0)
+        self.assertEqual(len(polys), 15)
+
+        # 2) save_description fine_grained_parts + LOW_FINE_GRAINED_COVERAGE triggers when macro-only and clears when nested parts are added
+        async def check_fine_grained():
+            img = Image.new("RGB", (400, 300), (255, 255, 255))
+            buf = __import__("io").BytesIO()
+            img.save(buf, format="PNG")
+            import base64
+            data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            img_in = ImageInput(image_id="im_fg", name="circuit.png", data_url=data_url, width=400, height=300)
+            state = _AgentState(img_in, ["basic_category", "text_ref", "spatial", "ordinal", "part"])
+            harness = AutoLabelHarness(vlm=None)  # type: ignore[arg-type]
+            cfg = HarnessConfig(max_queries=36)
+
+            await harness._dispatch_tool(
+                "save_description",
+                {
+                    "domain": "物理电路图",
+                    "summary": "两台器材示意图",
+                    "key_objects": ["电流表", "开关S1"],
+                    "fine_grained_parts": ["电流表-接线柱", "电流表0.6接线柱", "电流表3接线柱"],
+                },
+                state,
+                None,
+                cfg,
+            )
+            self.assertIn("内部细粒度部件：电流表-接线柱", state.description.to_plain_text("circuit.png"))
+
+            # Macro-only 8 queries (2 macro elements x 4 expressions each) -> should warn LOW_FINE_GRAINED_COVERAGE
+            await harness._dispatch_tool(
+                "plan_queries",
+                {
+                    "queries": [
+                        {"query_id": "q1", "query_type": "basic_category", "query": "电流表"},
+                        {"query_id": "q2", "query_type": "spatial", "query": "左侧的电流表"},
+                        {"query_id": "q3", "query_type": "ordinal", "query": "从左数第一个器件"},
+                        {"query_id": "q4", "query_type": "text_ref", "query": "表盘标有A的电流表"},
+                        {"query_id": "q5", "query_type": "basic_category", "query": "刀开关"},
+                        {"query_id": "q6", "query_type": "spatial", "query": "右侧的刀开关"},
+                        {"query_id": "q7", "query_type": "ordinal", "query": "从左数第二个器件"},
+                        {"query_id": "q8", "query_type": "text_ref", "query": "开关S1"},
+                    ]
+                },
+                state,
+                None,
+                cfg,
+            )
+            await harness._dispatch_tool(
+                "upsert_annotation",
+                {
+                    "query_id": "q1",
+                    "also_query_ids": ["q2", "q3", "q4"],
+                    "targets": [{"label": "电流表", "bbox": {"xmin": 50, "ymin": 200, "xmax": 400, "ymax": 850}}],
+                },
+                state,
+                None,
+                cfg,
+            )
+            await harness._dispatch_tool(
+                "upsert_annotation",
+                {
+                    "query_id": "q5",
+                    "also_query_ids": ["q6", "q7", "q8"],
+                    "targets": [{"label": "开关S1", "bbox": {"xmin": 550, "ymin": 200, "xmax": 900, "ymax": 850}}],
+                },
+                state,
+                None,
+                cfg,
+            )
+            _, report_macro = harness._verify_deterministic(state, cfg, apply_drop=False)
+            self.assertTrue(any(i.code == "LOW_FINE_GRAINED_COVERAGE" for i in report_macro.issues))
+
+            # Add nested internal binding posts (inside ammeter) with collective + multi-expression queries
+            await harness._dispatch_tool(
+                "plan_queries",
+                {
+                    "queries": [
+                        {"query_id": "q9", "query_type": "basic_category", "query": "电流表的接线柱"},
+                        {"query_id": "q10", "query_type": "part", "query": "电流表的负接线柱"},
+                        {"query_id": "q11", "query_type": "text_ref", "query": "电流表的0.6接线柱"},
+                        {"query_id": "q12", "query_type": "ordinal", "query": "电流表从左数第二个接线柱"},
+                        {"query_id": "q13", "query_type": "part", "query": "电流表的中间接线柱"},
+                    ]
+                },
+                state,
+                None,
+                cfg,
+            )
+            post1 = {"label": "负接线柱", "bbox": {"xmin": 90, "ymin": 680, "xmax": 140, "ymax": 760}}
+            post2 = {"label": "0.6接线柱", "bbox": {"xmin": 200, "ymin": 680, "xmax": 250, "ymax": 760}}
+            post3 = {"label": "3接线柱", "bbox": {"xmin": 310, "ymin": 680, "xmax": 360, "ymax": 760}}
+            await harness._dispatch_tool("upsert_annotation", {"query_id": "q9", "targets": [post1, post2, post3]}, state, None, cfg)
+            await harness._dispatch_tool("upsert_annotation", {"query_id": "q10", "reuse_query_id": "q9", "target_index": 0}, state, None, cfg)
+            await harness._dispatch_tool(
+                "upsert_annotation",
+                {"query_id": "q11", "also_query_ids": ["q12", "q13"], "reuse_query_id": "q9", "target_index": 1},
+                state,
+                None,
+                cfg,
+            )
+            _, report_nested = harness._verify_deterministic(state, cfg, apply_drop=False)
+            codes_nested = {i.code for i in report_nested.issues}
+            self.assertNotIn("LOW_FINE_GRAINED_COVERAGE", codes_nested)
+            self.assertNotIn("LOW_EXPRESSIONS_PER_ELEMENT", codes_nested)
+
+        asyncio.run(check_fine_grained())
 
 
 if __name__ == '__main__':

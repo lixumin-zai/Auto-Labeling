@@ -356,7 +356,7 @@ class AgentToolIntegrationTests(unittest.TestCase):
         for args in (("single", self.image.name), ("batch", self.image.name),
                      ("init", self.image.name, "--model", "external-model"),
                      ("init", self.image.name, "--max-queries", "0"),
-                     ("init", self.image.name, "--max-queries", "61"),
+                     ("init", self.image.name, "--max-queries", "81"),
                      ("init", self.image.name, "--query-types", "appearance")):
             process = subprocess.run([str(BACKEND_PYTHON), str(RUNNER), *args], cwd=self.caller,
                                      env=self.env, capture_output=True, text=True, timeout=15)
@@ -369,10 +369,15 @@ class AgentToolIntegrationTests(unittest.TestCase):
     def test_plugin_vision_python_many_to_many_and_platform_dataset_export(self) -> None:
         import zipfile
 
-        # Default max_queries should be 24
+        # Default max_queries should be 36
         self.initialize("basic_category,spatial,ordinal,text_ref,no_target")
-        self.assertEqual(self.state()["config"]["max_queries"], 24)
-        self.tool("save_description", {"domain": "合成测试", "summary": "用于验证自主 Python 视觉代码、一物多表（also_query_ids + reuse_query_id）、text_ref 语义与平台终稿 ZIP 导出。"})
+        self.assertEqual(self.state()["config"]["max_queries"], 36)
+        self.tool("save_description", {
+            "domain": "合成测试",
+            "summary": "用于验证自主 Python 视觉代码、一物多表（also_query_ids + reuse_query_id）、text_ref 语义与平台终稿 ZIP 导出。",
+            "key_objects": ["方块"],
+            "fine_grained_parts": ["方块中心标记"],
+        })
         self.tool("plan_queries", {"queries": [
             {"query_id": "q1", "query_type": "basic_category", "query": "方块"},
             {"query_id": "q2", "query_type": "spatial", "query": "画面中部的方块"},
@@ -557,6 +562,8 @@ class AgentToolIntegrationTests(unittest.TestCase):
         self.assertEqual(report["richness"]["positive_expression_count"], 3)
         self.assertEqual(report["richness"]["shared_element_count"], 1)
         self.assertEqual(report["richness"]["expressions_per_element"], 3.0)
+        self.assertEqual(report["richness"]["nested_child_count"], 0)
+        self.assertEqual(report["richness"]["part_query_count"], 0)
         self.output = self.caller / "restricted richness"
         self.invoke("init", self.image.name, "--output-dir", self.output.name,
                     "--query-types", "basic_category,spatial,ordinal", "--max-queries", "11")

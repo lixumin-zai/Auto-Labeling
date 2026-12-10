@@ -13,30 +13,31 @@ npm run plugin -- init frontend/public/images/bedroom.jpg \
 
 `check` 只检查本地依赖和工具项目，不请求模型，不要求 `REFDET_*`。可选分割配置仅报告当前进程环境的存在性，不检查 `.env`；选择分割工具时才加载文件配置。需要项目 Python 依赖，默认使用 `backend/.venv/bin/python`（Windows 为 `backend/.venv/Scripts/python.exe`），不存在时使用启动脚本的 Python；可用 `--python` 指定解释器。`--project-root` 或 `GROUNDING_STUDIO_ROOT` 指定项目，源码工作区可自动发现。依赖安装见项目 README。
 
-`init` 只载入一张图片，保存 `session.json` 并返回图片路径，不产生任何语义标注。当前 Agent 应先用 `view_image` 或可用的视觉工具打开原图。默认 `max_queries=24`，允许 `1..60`，默认启用全部 9 类；可用 `--project-name` 命名。已有会话不会被覆盖。
+`init` 只载入一张图片，保存 `session.json` 并返回图片路径，不产生任何语义标注。当前 Agent 应先用 `view_image` 或可用的视觉工具打开原图。默认 `max_queries=36`，允许 `1..80`，默认启用全部 9 类；可用 `--project-name` 命名。已有会话不会被覆盖。
 
-`check` 还会核对视觉执行、数据集导出和 `upsert_annotation.also_query_ids` 能力。旧后端即使支持图像处理和导出，也可能忽略新增绑定参数，因此不通过此能力检查时先更新项目。旧会话保留其已保存的 Query 上限，不会因升级自动改成 24。
+`check` 还会核对视觉执行、数据集导出和 `upsert_annotation.also_query_ids` 能力。旧后端即使支持图像处理和导出，也可能忽略新增绑定参数，因此不通过此能力检查时先更新项目。旧会话保留其已保存的 Query 上限，不会因升级自动改动。
 
 ## 参数文件
 
 每次 `tool` 从 JSON 文件读取当前 Agent 写好的参数，也支持 `--args '<JSON>'`。复杂对象、几何代码和多行说明优先用文件，避免 shell 转义问题。以下 `description.json`、`queries.json` 等由当前 Agent 根据看图结果生成，不能未经检查套用示例内容。
 
-规划先选核心元素，再为每个元素写多种表述。常规复杂场景可参考 3–7 个元素、每个 3–6 条表达，在总 Query 上限内分配；小图、限制类别或用户指定数量时按实际范围缩减。
+规划采用**双层多粒度（宏观核心主体 + 物体内部细粒度关键子件）× 一物多表**：先盘点 3–6 个核心主体，再主动往物体内部钻取关键细粒度部件（如接线柱、正负极、表盘、指针、刀片、玻璃泡、按钮/拉手等），兼顾细粒度同类集合召回与重点单件的多维表达；小图、限制类别或用户指定数量时按实际范围缩减。
 
 ```bash
-npm run plugin -- tool out/bedroom --name save_description --args-file description.json
-npm run plugin -- tool out/bedroom --name plan_queries --args-file queries.json
+npm run plugin -- tool out/circuit --name save_description --args-file description.json
+npm run plugin -- tool out/circuit --name plan_queries --args-file queries.json
 ```
 
 `description.json` 示例：
 
 ```json
 {
-  "domain": "室内场景",
+  "domain": "初中物理电路器材示意图",
   "summary": "根据实际所见填写画面摘要",
-  "key_objects": ["床", "床头柜"],
-  "text_labels": [],
-  "spatial_relations": ["床头柜位于床的一侧"]
+  "key_objects": ["电流表", "灯泡L₂", "灯泡L₁", "开关S₁", "开关S₂", "电池组"],
+  "fine_grained_parts": ["电流表-、0.6、3接线柱", "电流表表盘与红色指针", "灯泡L₁/L₂左右接线柱与玻璃泡", "开关S₁/S₂刀片与左右接线柱", "电池组正负极接线柱"],
+  "text_labels": ["L₂", "L₁", "S₁", "S₂", "A", "-", "0.6", "3", "+", "-"],
+  "spatial_relations": ["电流表位于左下，开关S₁位于电流表与电池组之间"]
 }
 ```
 
@@ -45,9 +46,12 @@ npm run plugin -- tool out/bedroom --name plan_queries --args-file queries.json
 ```json
 {
   "queries": [
-    {"query_id": "q1", "query_type": "basic_category", "query": "床"},
-    {"query_id": "q2", "query_type": "part", "query": "床的靠背"},
-    {"query_id": "q3", "query_type": "no_target", "query": "图中不存在的目标，按原图构造"}
+    {"query_id": "q1", "query_type": "basic_category", "query": "电流表"},
+    {"query_id": "q2", "query_type": "basic_category", "query": "图中的所有接线柱"},
+    {"query_id": "q3", "query_type": "part", "query": "电流表的中间接线柱"},
+    {"query_id": "q4", "query_type": "text_ref", "query": "电流表的0.6接线柱"},
+    {"query_id": "q5", "query_type": "ordinal", "query": "电流表从左数第二个接线柱"},
+    {"query_id": "q6", "query_type": "no_target", "query": "图中不存在的目标，按原图构造"}
   ]
 }
 ```

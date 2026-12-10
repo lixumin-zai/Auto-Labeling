@@ -12,7 +12,7 @@ print('原图像素尺寸:', width, height)
 
 不赋值 `result` 也可以成功，但代码至少要产生几何、日志或视觉输出。返回 `result.stdout`、`result.visual_count` 和顶层 `visual_paths: [{caption,path}, ...]`；`visual_path` 是最后一张的兼容字段。逐张打开与判断有关的输出，不只看最后一张。这里的辅助图不能替代最终 `render_and_verify` 的叠加图确认。
 
-单次最多展示 6 张图，JPEG 预览最长边 1024；stdout 最多保留 4000 字符，AST 最多 2500 节点。原图与导出 mask 仍保留原始分辨率。代码可用 `Image/ImageDraw/ImageFilter/ImageOps/ImageEnhance/ImageStat/ImageChops`、`math/statistics/colorsys/json/re` 等已有上下文；`np/cv2` 仅在目标 Python 已安装时可用，不默认假设存在。
+单次最多展示 8 张图（多图可用 PIL 拼成网格图后展示），JPEG 预览最长边 1024；stdout 最多保留 4000 字符，AST 最多 2500 节点。原图与导出 mask 仍保留原始分辨率。代码可用 `Image/ImageDraw/ImageFilter/ImageOps/ImageEnhance/ImageStat/ImageChops`、`math/statistics/colorsys/json/re` 等已有上下文；`np/cv2` 仅在目标 Python 已安装时可用，不默认假设存在。
 
 批量生成命名几何，坐标为原图像素：
 
@@ -34,7 +34,7 @@ result = {
 
 `run_python` 输出明显越出原图像素范围时会报错，常见原因是把归一化数值直接写入 `result`。先用 `to_px(xn, yn)` 转换；执行器对很小的边界溢出会截回边缘，不能借此代替正确坐标计算。
 
-`mask_to_polygons(mask, threshold=128, min_area=16, simplify_eps=2.0)` 将输入 mask 的整个范围映射到原图宽高，**不携带裁剪原点**。处理裁剪区域时，应把未缩放、未加网格的局部 mask 放回原图大小的黑底 mask，再提取轮廓，例如：
+`mask_to_polygons(mask, threshold=128, min_area=16, simplify_eps=2.0, max_contours=40, max_trace=640)` 将输入 mask 的整个范围映射到原图宽高，**不携带裁剪原点**。处理裁剪区域时，应把未缩放、未加网格的局部 mask 放回原图大小的黑底 mask，再提取轮廓，例如：
 
 ```python
 # 示例像素位置需根据实际原图调整。
@@ -46,7 +46,7 @@ show_image(full_mask, '放回原图坐标后的阈值掩码')
 result = {'polygons': mask_to_polygons(full_mask, min_area=50)}
 ```
 
-该助手接受 PIL 图像或二维 list/tuple，NumPy 数组需先 `.tolist()`；PIL mask 最长边超过 320 时会降采样描边，结果最多保留面积最大的 12 个外轮廓。它适合辅助定位，不保证保留细小实例或精细边缘。检查全部返回轮廓，不能无依据地只取 `polys[:1]`。
+该助手接受 PIL 图像或二维 list/tuple，NumPy 数组需先 `.tolist()`；PIL mask 最长边超过 `max_trace`（默认 640，最大 1024）时会降采样描边，结果默认最多保留面积最大的 `max_contours`（默认 40，上限 100）个外轮廓，可覆盖电路图十余个接线柱等细小同类多实例。对极小内部子件（如十几像素宽的接线柱），建议先用 `crop_norm(..., scale=3.0, grid=True)` 放大核对位置。检查全部返回轮廓，不能无依据地只取 `polys[:1]`。
 
 ## 孔洞
 
@@ -87,9 +87,10 @@ result = {
 
 两种复用都是提交时的几何快照。修正或重新规划来源 Query 不会自动更新其他表达；修正调用再次带上相关 `also_query_ids`，或重新逐条复用，再渲染、查看和确认。几何完全相同的 Query 导出为共享 Studio 图元，不能仅因以前复用过就假设当前仍一致。
 
-默认 `max_queries=24` 是上限，不要求每张图写满。非阻断诊断提示包括：
+默认 `max_queries=36`（范围 `1..80`）是上限，不要求每张图写满。非阻断诊断提示包括：
 
-- `LOW_EXPRESSIONS_PER_ELEMENT`：上限至少 12、启用类型至少 3，且至少有一个图元时，正向 Query 数 / 去重图元数 < 1.8 或完全没有共享图元会触发；只在查看当前状态和显式自检时提示。围绕已有元素补充表达，避免继续散找仅有一条表达的碎元素。
-- `TEXT_REF_MISUSED_FOR_LITERAL_TEXT`：`text_ref` 文本出现 `文本"xxx"` 或以“文本/文字/字符”开头时可能触发。这是措辞检查，不能识别实际是否误框字符；当前 Agent 仍需看图区分实体与字形。
+- `LOW_EXPRESSIONS_PER_ELEMENT`：上限至少 12、启用类型至少 3，且至少有一个图元时，图元平均关联表达数 < 1.8 或完全没有共享图元会触发；只在查看当前状态和显式自检时提示。围绕已有核心图元及重点内部子件补充多维表达。
+- `LOW_FINE_GRAINED_COVERAGE`：启用 `part`、上限至少 16 且已标 ≥ 8 条时，若几乎全为宏观整物（物体内部嵌套子图元 < 2 且 `part` 条目 < 2）会触发；提示向核心物体内部下钻排查接线柱、正负极、表盘、指针、刀片、玻璃泡、按钮/拉手等细粒度关键部件。
+- `TEXT_REF_MISUSED_FOR_LITERAL_TEXT`：`text_ref` 文本出现 `文本"xxx"` 或以“文本/文字/字符”开头时可能触发。这是措辞检查，不能识别实际是否误框字符；当前 Agent 仍需看图区分实体/子件与字形。
 
-按图像依据和用户范围补充表达，不为消除提示编造点、线、状态或标号。
+按图像依据和用户范围补充表达，不为消除提示编造点、线、状态、部件或标号。
