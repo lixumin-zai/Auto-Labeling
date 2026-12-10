@@ -1,15 +1,16 @@
 """Universal Diagram & Referring Detection (RefDet) Agent.
 
-Supports nine explicit query forms for referring grounding / segmentation:
+Supports ten explicit query forms across four top-level tiers (点 / 线 / 文本 / 面 + 拒识):
 1. 点 (point)
 2. 线 (line: segment / line / path)
-3. 基础类别 (basic_category)
-4. 文本指代 (text_ref)
-5. 状态 (state)
-6. 空间与方位 (spatial)
-7. 序数 (ordinal)
-8. 部件级指代 (part)
-9. 无目标 / 拒识 (no_target)
+3. 文本 (text: literal text / label / formula regions)
+4. 基础类别 (basic_category)
+5. 文本指代 (text_ref)
+6. 状态 (state)
+7. 空间与方位 (spatial)
+8. 序数 (ordinal)
+9. 部件级指代 (part)
+10. 无目标 / 拒识 (no_target)
 
 Deprecated categories (excluded from generation): 外观属性 (pure attribute modifier), 功能与常识推理.
 """
@@ -48,6 +49,7 @@ def load_dotenv_files() -> None:
 QueryTypeKey = Literal[
     "point",
     "line",
+    "text",
     "basic_category",
     "text_ref",
     "state",
@@ -63,7 +65,7 @@ LineKind = Literal["segment", "line", "path"]
 class QueryTypeSpec(BaseModel):
     key: QueryTypeKey
     label: str
-    group: Literal["geometry", "region", "negative"]
+    group: Literal["geometry", "text", "region", "negative"]
     geometry: QueryGeometry
     description: str
     examples: list[str]
@@ -90,22 +92,31 @@ QUERY_TYPE_SPECS: tuple[QueryTypeSpec, ...] = (
         expected_output="标明 line_kind（segment/line/path）并输出有序点列 [[y1, x1], [y2, x2], ...]",
     ),
     QueryTypeSpec(
+        key="text",
+        label="文本",
+        group="text",
+        geometry="region",
+        description="图中的文字、字母、数字、标号、刻度值、符号或公式区域本身（与点、线、面同级，专门用于召回文字区域）",
+        examples=['文本"A"', '电流表的文本"0.6"', '电压表的文本"U"', '文本"乙"'],
+        expected_output="仅框选指定文字/标号区域本身的最小紧致包围盒，严禁包含周围物理器件或无关背景",
+    ),
+    QueryTypeSpec(
         key="basic_category",
         label="基础类别",
         group="region",
         geometry="region",
-        description="物体或内部细粒度同类子件的通用名称（召回全部同类实例，如整件器具或物体内的全部接线柱）；或 Query 显式加了 文本\"xxx\" 时召回该文字区域本身",
-        examples=["酒精灯", "接线柱", "电流表的接线柱", "电压表的文本\"U\"", "文本\"A\""],
-        expected_output="覆盖图中（或指定母体内）全部同类实例；只有 Query 明确写出 文本\"xxx\" 时才框选该文字本身的最小包围盒",
+        description="物体或内部细粒度同类子件的通用名称（召回全部同类实例，如整件器具或物体内的全部接线柱；召回文字区域本身请使用独立的「文本」类别）",
+        examples=["酒精灯", "电流表", "接线柱", "电流表的接线柱"],
+        expected_output="覆盖图中（或指定母体内）全部同类物理实体或细粒度子件实例",
     ),
     QueryTypeSpec(
         key="text_ref",
         label="文本指代",
         group="region",
         geometry="region",
-        description="通过图中附带的文字/字母/数字/正负号来定位某个具体实体或内部子件（文字仅用来定位该对象，不是召回文字本身）",
+        description="通过图中附带的文字/字母/数字/正负号来定位某个具体实体或内部子件（文字仅用来定位该对象；若要召回文字本身请使用「文本」类别）",
         examples=["小车A", "开关S₁", "电流表的0.6接线柱", "电池组的正极接线柱"],
-        expected_output="必须分割/框选该标号所指代的具体实体或子部件本身（如“小车A”标小车、“0.6接线柱”标接线柱实体，严禁只框字符 A 或 0.6）；只有显式写成 文本\"xxx\" 才是召回文字",
+        expected_output="必须分割/框选该标号所指代的具体实体或子部件本身（如“小车A”标小车、“0.6接线柱”标接线柱实体，严禁只框字符 A 或 0.6）；召回文字本身请用独立的「文本」(text) 类别",
     ),
     QueryTypeSpec(
         key="state",
@@ -182,7 +193,11 @@ def normalize_query_type(raw: str) -> QueryTypeSpec | None:
         "直线": "line",
         "曲线": "line",
         "基础类别指代": "basic_category",
-        "文本": "text_ref",
+        "文字": "text",
+        "文本区域": "text",
+        "文字区域": "text",
+        "字符": "text",
+        "文本标注": "text",
         "状态与动作": "state",
         "状态动作": "state",
         "空间方位": "spatial",
@@ -707,8 +722,10 @@ def build_system_prompt(query_types: list[QueryTypeKey] | None = None) -> str:
 1. **不再单独生成以下废弃类别**：
    - 不使用纯「外观属性」状语（如“白色的纱布”）作为独立类别；
    - 不使用「功能与常识推理」（如“用来加热的仪器”“用于测量电流的仪表”“最重的小球”）。
-2. **基础类别与文字召回边界**：若 Query 为物体或细粒度同类子件的通用类别（如“酒精灯”“接线柱”“电流表的接线柱”），`targets` 必须包含图中（或指定母体内）**全部**该类实例；**只有当 Query 明确加了 `文本"xxx"`（如 `电压表的文本"U"`、`文本"0.6"`、`文本"A"`）时，才是召回文字本身**（框选文字最小包围盒）。
-3. **文本指代（`text_ref`）必须标实体本身**：`text_ref` 是借图中文字/标号/符号来指代具体物体或内部子部件（如“小车A”“开关S₁”“电流表的0.6接线柱”“电池组的正极接线柱”），目标实际是**小车 / 开关 / 接线柱本身**，字母、数字或正负号仅用于定位哪一个对象，**严禁只框字母/数字/符号文字本身**！
+2. **独立「文本 (`text`)」类别 vs 实体指代边界**：
+   - **`text`（文本，与点/线/面同级）**：专门用于召回图中的文字、字符、数字、符号、公式区域本身（如 `文本"A"`、`电流表的文本"0.6"`、`文本"乙"`），框选文字本身的最小紧致包围盒。
+   - **`basic_category`（基础类别）**：只用于物理实体或细粒度同类子件的全量召回（如“酒精灯”“接线柱”“电流表的接线柱”），覆盖图中（或母体内）**全部**该类实例。
+3. **文本指代（`text_ref`）必须标实体/子件本身**：`text_ref` 是借图中文字/标号/符号来定位具体物体或内部子部件（如“小车A”“开关S₁”“电流表的0.6接线柱”“电池组的正极接线柱”），目标实际是**小车 / 开关 / 接线柱本身**，字母、数字或正负号仅用于定位对象，**严禁只框文字本身**（框文字请使用 `text` 类别）！
 4. **多粒度与物体内部细粒度召回**：既要覆盖宏观主体，也必须深入物体内部召回关键功能/交互子件（如接线柱、正负极、表盘、指针、刀片、玻璃泡、按钮、拉手、灯芯、滑片等）；对核心细粒度子件同样可使用 `part`、`text_ref`、`spatial`、`ordinal` 多维度表述。
 5. **部件级指代边界**：`part` 类 Query 必须**仅框选/分割指定的局部部件**（如“电流表的0.6接线柱”“灯泡L₂的左接线柱”“酒精灯的灯芯”），严禁把整件物体包含进去。
 6. **无目标 / 拒识**：`no_target` 类 Query 必须构造图中实际不存在的物体或矛盾的属性组合，且 `targets` 必须为 `[]`。

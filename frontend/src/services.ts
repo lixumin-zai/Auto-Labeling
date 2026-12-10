@@ -674,7 +674,7 @@ export async function exportProject(
   }
   zip.file(
     "README.txt",
-    "Grounding Studio / Referring Detection & Segmentation Dataset\n\nproject.json: 可在 Grounding Studio 中重新导入的完整项目（含嵌入图像）。\nannotations.json: 图像、元素（支持 polygon / stroke / point / line）、与 9 类 Query 表达的多对多关联（含无目标/拒识空关联）。\nmasks/: 单元素二值 PNG mask，白色为前景、黑色为背景。\n",
+    "Grounding Studio / Referring Detection & Segmentation Dataset\n\nproject.json: 可在 Grounding Studio 中重新导入的完整项目（含嵌入图像）。\nannotations.json: 图像、元素（支持 polygon / stroke / point / line）、与 10 类 Query 表达（点 / 线 / 文本 / 面级指代 / 拒识）的多对多关联。\nmasks/: 单元素二值 PNG mask，白色为前景、黑色为背景。\n",
   );
   const result = await zip.generateAsync({ type: "blob" }, (metadata) =>
     onProgress(40 + Math.round(metadata.percent * 0.6)),

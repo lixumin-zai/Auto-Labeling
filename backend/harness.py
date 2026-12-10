@@ -410,6 +410,85 @@ def _render_overlay_preview(
     return f"data:image/jpeg;base64,{b64}"
 
 
+def _render_segmentation_preview(
+    image: ImageInput,
+    masks: list[SegmentationMask],
+    refs: list[str | None],
+    text_prompt: str,
+    *,
+    max_side: int = 1024,
+) -> tuple[str, str] | None:
+    """Render text-segmentation candidate masks onto the original image so the agent can visually accept or modify them."""
+    if Image is None or ImageDraw is None:
+        return None
+    if not any(m.polygons for m in masks):
+        return None
+    raw = image.decode_bytes()
+    if not raw:
+        return None
+    try:
+        base = Image.open(io.BytesIO(raw)).convert("RGBA")
+    except Exception:
+        return None
+
+    scale = min(1.0, max_side / max(base.width, base.height, 1))
+    rw = max(1, int(round(base.width * scale)))
+    rh = max(1, int(round(base.height * scale)))
+    if scale < 1.0:
+        base = base.resize((rw, rh), Image.Resampling.LANCZOS)
+
+    sx = rw / float(image.width)
+    sy = rh / float(image.height)
+    overlay = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay, "RGBA")
+
+    drawn = 0
+    for idx, mask in enumerate(masks):
+        if not mask.polygons:
+            continue
+        rgb = _hex_to_rgb(STUDIO_COLORS[idx % len(STUDIO_COLORS)])
+        region = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+        region_draw = ImageDraw.Draw(region, "RGBA")
+        anchor: tuple[float, float] | None = None
+        for p_idx in sorted(range(len(mask.polygons)), key=lambda i: _polygon_area(mask.polygons[i]), reverse=True):
+            poly = mask.polygons[p_idx]
+            if len(poly) < 3:
+                continue
+            pts = [(p[0] * sx, p[1] * sy) for p in poly]
+            region_draw.polygon(pts, fill=(rgb[0], rgb[1], rgb[2], 78))
+            region_draw.line(pts + [pts[0]], fill=(rgb[0], rgb[1], rgb[2], 245), width=3)
+            for hole in mask.polygon_holes[p_idx] if p_idx < len(mask.polygon_holes) else []:
+                hole_pts = [(x * sx, y * sy) for x, y in hole]
+                region_draw.polygon(hole_pts, fill=(0, 0, 0, 0))
+                region_draw.line(hole_pts + [hole_pts[0]], fill=(*rgb, 240), width=2)
+            if anchor is None:
+                anchor = (min(p[0] for p in pts), min(p[1] for p in pts))
+        overlay.alpha_composite(region)
+        draw = ImageDraw.Draw(overlay, "RGBA")
+        if anchor is not None:
+            ref_tag = refs[idx] or f"#{idx}"
+            tag = f"#{idx} {ref_tag}"
+            tx = max(2, min(rw - max(48, len(tag) * 7 + 12), int(anchor[0])))
+            ty = max(2, min(rh - 20, int(anchor[1]) - 18))
+            draw.rectangle((tx, ty, tx + max(36, len(tag) * 7 + 10), ty + 18), fill=(rgb[0], rgb[1], rgb[2], 235))
+            draw.text((tx + 5, ty + 3), tag, fill=(255, 255, 255, 255))
+        drawn += 1
+
+    if drawn == 0:
+        return None
+    combined = Image.alpha_composite(base, overlay).convert("RGB")
+    buf = io.BytesIO()
+    combined.save(buf, format="JPEG", quality=86)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    short_prompt = text_prompt.strip()[:40]
+    caption = (
+        f"[文本分割预览: {short_prompt}，共 {drawn} 个有效掩码] "
+        "请肉眼检查轮廓质量：贴合准确则直接保留对应 geometry_ref 写入 upsert_annotation；"
+        "若偏位/漏切/粘连/误含标号文字，请调参重试或改用 run_python / vlm_polygon 修正。"
+    )
+    return caption, f"data:image/jpeg;base64,{b64}"
+
+
 # ---------------------------------------------------------------------------
 # Safe Pure-Python Geometry Code Sandbox (`run_python` tool)
 # ---------------------------------------------------------------------------
@@ -1193,7 +1272,7 @@ def export_studio_dataset_bundle(
     readme_text = (
         "Grounding Studio / Referring Detection & Segmentation Dataset\n\n"
         "project.json: 可在 Grounding Studio 平台直接「导入」或通过 PUT /api/project 上传的完整项目（含嵌入图像）。\n"
-        "annotations.json: 图像、元素（支持 polygon / stroke / point / line）、与 9 类 Query 表达的多对多关联（含无目标/拒识空关联）。\n"
+        "annotations.json: 图像、元素（支持 polygon / stroke / point / line）、与 10 类 Query 表达（点 / 线 / 文本 / 面级指代 / 拒识）的多对多关联。\n"
         "masks/: 单元素原分辨率二值 PNG mask，白色(255)为前景、黑色(0)为背景。\n"
         "descriptions/: 逐图与汇总的纯文本图像描述。\n"
     )
@@ -1688,9 +1767,11 @@ def _build_agent_tools(
             "function": {
                 "name": "run_segment_image",
                 "description": (
-                    "用目标类别或自然语言描述定位并分割图中所有匹配实例，无需先提供 bbox。"
-                    "返回每个实例的 geometry_ref、标签与归一化 bbox；可选择匹配 Query 的实例引用到 upsert_annotation。"
-                    "适合未知位置或多个同类目标；已知准确 bbox 时也可自主选择 run_sam2。无匹配目标返回空 instances，不能把服务错误当作无目标。"
+                    "调用文本分割服务按目标类别或自然语言描述定位并分割图中所有匹配实例，无需先提供 bbox。"
+                    "返回每个实例的 geometry_ref、标签、归一化 bbox 及叠加预览图供肉眼验收："
+                    "若掩码轮廓准确贴合，可直接保留该 geometry_ref 写入 upsert_annotation；"
+                    "若偏位、漏切、粘连或误含周围文字，请调整 text / mask_threshold / polygon_epsilon 重试，或改用 run_python / vlm_polygon / bbox_direct 精确修正。"
+                    "无匹配目标返回空 instances，不能把服务错误当作无目标。"
                 ),
                 "parameters": {
                     "type": "object",
@@ -1887,8 +1968,8 @@ def _build_agent_system_prompt(
         )
     if segment_image_available:
         tool_guidance.append(
-            "- 需要按类别/自然语言寻找并分割目标、尚无准确框或有多个同类实例 → 自主选择 `run_segment_image(text=目标描述)`。"
-            "每个实例返回独立 geometry_ref，按 Query 语义选择一个或多个；与 run_sam2 之间没有固定调用顺序。"
+            "- **文本分割优先核验工作流 (`run_segment_image`)**：对物体或内部部件需要像素级轮廓时，可调用 `run_segment_image(text=目标描述)`。"
+            "每次调用后务必结合回传的叠加预览图自行判断分割质量：**轮廓贴合准确就直接保留对应 `geometry_ref` 写入标注；若偏位、多切、漏切或粘连，则放弃该候选或改用 `run_python` / `vlm_polygon` / 调参重试修正**。"
             "instances=[] 才表示无匹配目标，mask_area=0 仅表示空掩码；工具失败应修正参数、重试或选择其他工具，不可伪装成拒识。"
         )
     if cfg.enable_crop_zoom:
@@ -1923,15 +2004,16 @@ def _build_agent_system_prompt(
          - `ordinal`：`"电流表从左数第二个接线柱"`
          - `spatial`：`"电流表表盘正下方的中间接线柱"`
      - 细粒度小目标（如十几像素宽的接线柱）务必用 `run_python` 的 `crop_norm(..., scale=3.0, grid=True)` 放大加坐标尺或像素分析精确定位，切勿粗估偏位！
-  3. **L3 关键几何与拒识**：按需补充精确的 `point`（铰接点/交点/端点）、`line`（指针中心线/连线/经纬线）和 1–2 条合理的 `no_target` 拒识样本。
+  3. **L3 关键几何、文本区域与拒识**：按需补充精确的 `point`（铰接点/交点/端点）、`line`（指针中心线/连线/经纬线）、独立的 `text`（「文本」类别：召回图中关键文字/标号/数值/公式本身，如 `文本"A"`、`电流表的文本"0.6"`、`文本"乙"`）和 1–2 条合理的 `no_target` 拒识样本。
 - **目标密度**：总体规划约 **{rich_target}–{cfg.max_queries} 条** Query，兼顾宏观整物与物体内部细粒度子件，让**核心整物与重点细粒度部件都具备多维度共享表述（`expressions` 数量显著大于 `elements` 数量）**。
 - **零重复分割绑定**：精标一个元素（无论是宏观主体还是内部细粒度子件）后，直接在 `upsert_annotation` 中传 `also_query_ids=["q2", "q3", "q4"]` 一次性把目标集合完全相同的多条表述绑定到**同一个图元**；从多实例集合中取单个实例时用 `reuse_query_id="q1", target_index=0` 直接复用！
 
-# 核心原则二：严格区分「文本指代 (`text_ref`)」与「召回文字 (`文本"xxx"`)」
-- **`text_ref`（文本指代）标注的是实体或内部子件本身，绝不是文字！**
+# 核心原则二：严格区分「文本 (`text`)」与「文本指代 (`text_ref`)」
+- **`text`（文本，与点 / 线 / 面同级）专门用于召回图中的文字区域本身！**
+  - 例如 `文本"A"`、`电流表的文本"0.6"`、`电压表的文本"U"`、`文本"乙"`：归入 `text`（文本）类别，仅框选该文字/符号区域的最小紧致包围盒，严禁包含周围物理器件！
+- **`text_ref`（文本指代，属于面级区域指代）标注的是实体或内部子件本身，绝不是文字！**
   - 例如 `"小车A"`、`"开关S₁"`、`"电流表的0.6接线柱"`、`"电池组的正极接线柱"`：其中的 `A`、`S₁`、`0.6`、`+` 只是用来定位具体物体或具体接线柱的标号，**必须分割/框选小车 / 开关 / 接线柱实体本身，严禁只框字母、数字或正负号文字！**
-- **只有 Query 明确加上 `文本"xxx"` 时，才是召回文字本身！**
-  - 例如 `文本"A"`、`电流表的文本"0.6"`、`文本"乙"`（归入 `basic_category`），此时才框选该文字区域的最小包围盒。只要 Query 中没有写 `文本"xxx"`，就绝不能只框文字本身！
+- **`basic_category`（基础类别）只用于物理实体或细粒度子件的通用名称**（如 `"灯泡"`、`"电流表的接线柱"`），不要把文字区域放进 `basic_category` 或 `text_ref`！
 
 # 工具选择原则（由你自主判断，不要千篇一律）
 {chr(10).join(tool_guidance)}
@@ -2801,9 +2883,10 @@ class AutoLabelHarness:
         if name == "run_segment_image":
             if not cfg.enable_segment_image or segment_image is None:
                 return {"ok": False, "error": "文本分割未配置或已禁用，请选择其他标注工具"}, None
+            prompt_text = str(args.get("text") or "")
             try:
                 masks = await segment_image.segment(
-                    image, text=args.get("text", ""),
+                    image, text=prompt_text,
                     mask_threshold=args.get("mask_threshold", 0.5),
                     polygon_epsilon=args.get("polygon_epsilon", 1.0),
                     max_new_tokens=args.get("max_new_tokens", 512),
@@ -2811,22 +2894,43 @@ class AutoLabelHarness:
             except Exception as exc:
                 return {"ok": False, "error": f"文本分割调用失败：{exc}。请修正参数、稍后重试或选择其他工具；服务错误不表示无目标。"}, None
             instances = []
-            for mask in masks:
-                entry: dict[str, Any] = {"label": mask.label, "mask_area": mask.mask_area}
+            refs: list[str | None] = []
+            for idx, mask in enumerate(masks):
+                entry: dict[str, Any] = {
+                    "instance_index": idx,
+                    "label": mask.label,
+                    "mask_area": mask.mask_area,
+                    "polygon_count": len(mask.polygons),
+                    "hole_count": sum(len(h) for h in mask.polygon_holes),
+                }
                 if mask.bbox is not None:
                     x1, y1, x2, y2 = mask.bbox
                     entry["bbox"] = {"xmin": round(x1 / image.width * 1000), "ymin": round(y1 / image.height * 1000),
                                      "xmax": round(x2 / image.width * 1000), "ymax": round(y2 / image.height * 1000)}
+                ref: str | None = None
                 if mask.polygons:
-                    entry["geometry_ref"] = state.put_geometry("seg", {
+                    ref = state.put_geometry("seg", {
                         "tool": "segment_image", "bbox": mask.bbox, "polygons": mask.polygons,
                         "polygon_holes": mask.polygon_holes,
                     })
+                    entry["geometry_ref"] = ref
+                refs.append(ref)
                 instances.append(entry)
+            visual_preview = _render_segmentation_preview(image, masks, refs, prompt_text)
+            valid_count = sum("geometry_ref" in i for i in instances)
+            summary = (
+                f"文本分割返回 {len(instances)} 个实例、{valid_count} 个有效掩码"
+                + ("（已生成叠加预览图：效果准确直接保留 geometry_ref，不好请调参重试或用 run_python / vlm_polygon 修改）" if visual_preview else "")
+                if instances
+                else "文本分割成功：无匹配目标（instances=[]）"
+            )
             return {
-                "ok": True, "coordinate_system": "normalized_0_1000", "instances": instances,
-                "summary": f"文本分割返回 {len(instances)} 个实例、{sum('geometry_ref' in i for i in instances)} 个有效掩码" if instances else "文本分割成功：无匹配目标（instances=[]）",
-            }, None
+                "ok": True,
+                "coordinate_system": "normalized_0_1000",
+                "instances": instances,
+                "has_visual_preview": visual_preview is not None,
+                "summary": summary,
+            }, visual_preview
 
         if name == "run_sam2":
             if sam2 is None:
@@ -3352,18 +3456,30 @@ class AutoLabelHarness:
             if (apply_drop and cfg.drop_failed)
             else grounded
         )
-        # Check text_ref misuse: literal text recall requires 文本"xxx" under basic_category
+        # Check literal-text vs text_ref / basic_category boundaries:
+        # Literal text recall belongs in the dedicated top-level `text` (文本) category.
         for g in kept:
-            if g.query_type == "text_ref" and (
+            looks_literal_text = bool(
                 re.search(r'文本\s*["“\'「]', g.query) or g.query.strip().startswith(("文本", "文字", "字符"))
-            ):
+            )
+            if g.query_type == "text_ref" and looks_literal_text:
                 issues.append(
                     VerificationIssue(
                         query_id=g.query_id,
                         query=g.query,
                         severity="warning",
                         code="TEXT_REF_MISUSED_FOR_LITERAL_TEXT",
-                        message="文本指代(text_ref)用于通过标号定位实体对象本身（如“小车A”标小车）；若要召回文字本身，请归类为 basic_category 并写作 文本\"xxx\"",
+                        message="文本指代(text_ref)用于通过标号定位实体或内部子件本身（如“小车A”标小车）；若要召回文字区域本身，请改用独立的「文本」(text) 类别",
+                    )
+                )
+            elif g.query_type == "basic_category" and "text" in state.active_keys and looks_literal_text:
+                issues.append(
+                    VerificationIssue(
+                        query_id=g.query_id,
+                        query=g.query,
+                        severity="warning",
+                        code="TEXT_IN_BASIC_CATEGORY",
+                        message="检测到文字区域 Query 写在基础类别(basic_category)中；已启用独立的「文本」(text) 类别（与点/线/面同级），建议改归类为 text",
                     )
                 )
 

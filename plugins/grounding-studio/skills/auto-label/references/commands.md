@@ -11,11 +11,11 @@ npm run plugin -- init frontend/public/images/bedroom.jpg \
   --output-dir out/bedroom --query-types basic_category,part,no_target
 ```
 
-`check` 只检查本地依赖和工具项目，不请求模型，不要求 `REFDET_*`。可选分割配置仅报告当前进程环境的存在性，不检查 `.env`；选择分割工具时才加载文件配置。需要项目 Python 依赖，默认使用 `backend/.venv/bin/python`（Windows 为 `backend/.venv/Scripts/python.exe`），不存在时使用启动脚本的 Python；可用 `--python` 指定解释器。`--project-root` 或 `GROUNDING_STUDIO_ROOT` 指定项目，源码工作区可自动发现。依赖安装见项目 README。
+`check` 检查本地依赖和后端兼容性，并**自动读取项目根目录及 `backend/` 下的本地 `.env`** 解析文本分割服务参数（`SEGMENT_IMAGE_URL` / `SGLANG_URL` / `SGLANG_TIMEOUT`，仅报告是否已配置与脱敏地址，绝不泄露密钥、不发网络请求、不读取 `REFDET_*` 或 SAM 配置）。默认使用 `backend/.venv/bin/python`（Windows 为 `backend/.venv/Scripts/python.exe`），不存在时使用启动脚本的 Python；可用 `--python` 指定解释器。`--project-root` 或 `GROUNDING_STUDIO_ROOT` 指定项目，源码工作区可自动发现。依赖安装见项目 README。
 
-`init` 只载入一张图片，保存 `session.json` 并返回图片路径，不产生任何语义标注。当前 Agent 应先用 `view_image` 或可用的视觉工具打开原图。默认 `max_queries=36`，允许 `1..80`，默认启用全部 9 类；可用 `--project-name` 命名。已有会话不会被覆盖。
+`init` 只载入一张图片，保存 `session.json` 并返回图片路径，不产生任何语义标注。当前 Agent 应先用 `view_image` 或可用的视觉工具打开原图。默认 `max_queries=36`，允许 `1..80`，默认启用全部 **10 类**（点 / 线 / 文本 / 面级指代 / 拒识）；可用 `--project-name` 命名。已有会话不会被覆盖。
 
-`check` 还会核对视觉执行、数据集导出和 `upsert_annotation.also_query_ids` 能力。旧后端即使支持图像处理和导出，也可能忽略新增绑定参数，因此不通过此能力检查时先更新项目。旧会话保留其已保存的 Query 上限，不会因升级自动改动。
+`check` 还会核对视觉执行、数据集导出、`upsert_annotation.also_query_ids` 与 `text` 类别能力。旧会话保留其已保存的 Query 上限，不会因升级自动改动。
 
 ## 参数文件
 
@@ -51,7 +51,8 @@ npm run plugin -- tool out/circuit --name plan_queries --args-file queries.json
     {"query_id": "q3", "query_type": "part", "query": "电流表的中间接线柱"},
     {"query_id": "q4", "query_type": "text_ref", "query": "电流表的0.6接线柱"},
     {"query_id": "q5", "query_type": "ordinal", "query": "电流表从左数第二个接线柱"},
-    {"query_id": "q6", "query_type": "no_target", "query": "图中不存在的目标，按原图构造"}
+    {"query_id": "q6", "query_type": "text", "query": "电流表的文本\"0.6\""},
+    {"query_id": "q7", "query_type": "no_target", "query": "图中不存在的目标，按原图构造"}
   ]
 }
 ```
@@ -102,7 +103,7 @@ npm run plugin -- tool out/bedroom --name upsert_annotation --args-file annotati
 
 例如基础类别“小车”若覆盖两辆小车，不能把这两个目标一起绑定给只指小车 A 的 `text_ref`。应先标全部实例，再用 `reuse_query_id` + `target_index` 选中 A，必要时同时用 `also_query_ids` 给 A 的其他表述绑定同一个实例。后续修正也要带上全部相关 ID，别名不会自动跟随来源变化。
 
-**实体与文字是不同目标**：`text_ref` 的“小车A”标小车本体；只有明确写成 `文本"A"` 并归入 `basic_category` 时才标字母区域。二者不能因为标号相同就绑定同一几何。
+**实体与文字是不同类别与目标**：`text_ref` 的“小车A”“电流表的0.6接线柱”标实体/子件本体；召回文字区域本身必须使用独立的 `text`（文本）类别（如 `文本"A"`、`电流表的文本"0.6"`）。二者不能因为标号相同就绑定同一几何。
 
 点、线必须先在规划中登记相应类型。`vlm_polygon/point/line` 是兼容后端的几何来源标签，这里的坐标由**当前 Agent**提供，不会因此调用另一个 VLM。修正时对同一 Query 再次提交 `upsert_annotation`；任何已有预览确认都会失效。
 
@@ -147,18 +148,22 @@ npm run plugin -- tool out/bedroom --name crop_zoom \
   --args '{"bbox":{"xmin":100,"ymin":200,"xmax":500,"ymax":600},"reason":"查看局部边界"}'
 ```
 
-## 可选辅助分割
+## 封装的文本分割服务（读取本地 `.env`，不含 SAM）
 
-只有当前 Agent 选用以下工具时才读取分割服务配置并发出对应请求，不加载或调用主语言模型：
+本插件仅封装**文本分割服务（`run_segment_image` → `/segment/image`），不提供 SAM (`run_sam2`)**。调用时会自动读取项目本地 `.env`（或 `backend/.env`）中的 `SEGMENT_IMAGE_URL`、`SGLANG_URL`、`SGLANG_API_KEY` 与 `SGLANG_TIMEOUT`（也支持用 `--segment-image-url` 临时覆盖；密钥不写入命令日志或会话文件）：
 
 ```bash
-npm run plugin -- tool out/bedroom --name run_sam2 \
-  --args '{"bbox":{"xmin":120,"ymin":250,"xmax":850,"ymax":900},"label":"床"}'
-
-npm run plugin -- tool out/bedroom --name run_segment_image --args '{"text":"bed"}'
+npm run plugin -- tool out/circuit --name run_segment_image \
+  --args '{"text":"电流表","mask_threshold":0.5,"polygon_epsilon":1.0}'
 ```
 
-使用项目已有 `SGLANG_URL`、`SAM_SERVICE_URL`、`SEGMENT_IMAGE_URL` 及分割密钥配置；也可为此工具传 `--sam2-url` / `--segment-image-url`。密钥不放入命令或会话文件。SAM2 新接口只支持 bbox，旧服务可支持正负点；文本分割返回多个实例时，由当前 Agent 选符合 Query 的 `geometry_ref`。配置缺失或服务失败时保留错误，不能替换为拒识。
+**调用后「先看图验收 → 好则保留、不好再修改」工作流**：
+
+1. 工具返回每个实例的 `instance_index`、`geometry_ref`、`bbox`、`mask_area`、`polygon_count`、`hole_count`，并**自动把所有候选轮廓与孔洞渲染叠加到原图，返回本地 `visual_path`**（保存在 `visuals/seg-*.jpg`）。
+2. 当前 Agent **先用 `view_image` 打开 `visual_path` 肉眼判断分割质量**：
+   - **效果好**（轮廓贴合准确、无多切/漏切/粘连、未包含周围文字标号）→ **直接保留**，将对应 `geometry_ref` 写入 `upsert_annotation`（并可用 `also_query_ids` 一次性绑定该元素的多维表达）；
+   - **效果不好**（偏位、粘连、切错、漏掉细小内部部件如接线柱）→ **不要直接采用**，可调整 `text` / `mask_threshold` / `polygon_epsilon` 重新调用 `run_segment_image`，或改用 `run_python`（可从 `geometries[ref]` 读取初版轮廓进行裁切修补，或自写像素/多边形代码）或手动 `vlm_polygon` / `bbox_direct` 精确修正！
+3. `instances=[]` 表示服务成功但无匹配目标；配置缺失或 HTTP/服务报错会保留错误，不能替换成 `no_target`。
 
 ## 看图、自检与完成
 

@@ -12,7 +12,7 @@
 | --- | --- | --- | --- |
 | `GET` | `/api/health` | `application/json` | 返回服务状态、`sam_configured`、`segment_image_configured`、`refdet_configured`、`default_model`、`usd_to_cny_rate` 与当前 `pricing` |
 | `GET` | `/api/models` | `application/json` | 返回可选模型预设列表（`doubao-seed-2-1-pro-260915`、`gemini-4-hydrogen` 等）及按 `USD_TO_CNY_RATE` 折算后的人民币单价 |
-| `GET` | `/api/query-schema` | `application/json` | 返回 9 类显式 Query 标注规范（`query_types[]`） |
+| `GET` | `/api/query-schema` | `application/json` | 返回 10 类显式 Query 标注规范（点 / 线 / 文本 / 面级指代 / 拒识，`query_types[]`） |
 | `GET` | `/api/project` | `application/json` | 读取 SQLite 持久化项目（尚无项目时返回 `404`） |
 | `PUT` | `/api/project` | `application/json` | 校验多对多引用完整性并保存完整项目 |
 | `POST` | `/api/inference/sam` | `application/json` | 转发点/框提示至独立 SAM / SAM 2 服务并返回原图像素多边形 |

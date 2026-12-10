@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "grounding-studio",
-  "version": "0.4.0",
-  "description": "当前 Codex Agent 主导的核心元素标注、多维表达批量绑定、Python 视觉自检与数据集导出工作流。",
+  "version": "0.5.0",
+  "description": "当前 Codex Agent 主导的点/线/文本/面多粒度标注、一物多表批量绑定、本地 .env 文本分割验收修正（不含 SAM）与数据集导出工作流。",
   "author": {
     "name": "Grounding Studio"
   },
@@ -17,8 +17,8 @@
     "com.openai": {
       "interface": {
         "displayName": "Grounding Studio",
-        "shortDescription": "当前 Agent 精标核心元素，一次绑定多种表达",
-        "longDescription": "由当前 Codex Agent 先选核心元素、围绕每个元素规划多维 Query，通过 also_query_ids 一次绑定共享几何并看图自检。明确区分借文字定位实体与召回文字本身，支持 Python 视觉处理、原分辨率 masks、ZIP 和按需项目上传。",
+        "shortDescription": "点/线/文本/面多粒度精标 + 文本分割验收",
+        "longDescription": "由当前 Codex Agent 主导 10 类 Query（点、线、独立文本类别、面级多维指代与内部细粒度子件、拒识）标注，通过 also_query_ids 一次绑定共享几何。封装读取本地 .env 的文本分割服务（不含 SAM），调用后回传叠加预览图供模型判断保留或修改，支持 Python 视觉处理、原分辨率 masks、ZIP 与按需上传。",
         "developerName": "Grounding Studio",
         "category": "Productivity",
         "capabilities": [

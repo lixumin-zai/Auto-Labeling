@@ -2,13 +2,13 @@
 
 **当前 Codex Agent 是主模型。** 加载 `$auto-label` 后，由当前 Agent 直接看图、写图像描述、规划 Query、定位目标、选择工具、查看叠加结果并修正。插件把这套流程及本地工具带到当前会话，不另行启动语言模型代理。
 
-流程采用**双层多粒度（宏观核心主体 + 物体内部细粒度关键子件，如接线柱、表盘、指针、正负极、刀片等）× 一物多表**，通过 `also_query_ids` 一次绑定共享几何。本地工具支持 Python 图像处理、多图预览、规则校验、叠加自检和数据集导出。默认 Query 上限为 36（范围 `1..80`）；SAM2 / 文本分割是可选辅助能力。
+流程采用**10 类显式 Query（点 / 线 / 文本 / 面级多维指代 / 拒识）+ 双层多粒度（宏观核心主体 + 物体内部细粒度关键子件）× 一物多表**，通过 `also_query_ids` 一次绑定共享几何。本地工具封装**读取本地 `.env` 的文本分割服务（`run_segment_image`，不含 SAM）**——调用后自动输出叠加预览图供当前 Agent 肉眼验收（好则保留 `geometry_ref`，不好再调参重试或用 `run_python`/手动几何修正），同时提供 Python 视觉处理、规则校验和数据集导出。默认 Query 上限为 36（范围 `1..80`）。
 
 ## 结构与运行方式
 
 ```text
 grounding-studio/
-├── plugin.json                      # Agent Plugins 标准入口，版本 0.4.0
+├── plugin.json                      # Agent Plugins 标准入口，版本 0.5.0
 ├── .codex-plugin/plugin.json         # Codex 兼容入口
 ├── assets/icon.svg
 └── skills/auto-label/
@@ -24,8 +24,8 @@ grounding-studio/
 当前 Codex Agent（理解、规划、工具选择、自检、修正）
     ↕ 逐次提交参数 / 实际打开原图与叠加图
 本地工具（状态、几何、裁剪、渲染、校验、导出）
-    ↕ 按需调用
-SAM2 等辅助分割服务
+    ↕ 按需调用（自动读本地 .env，返回预览图验收：好保留 / 不好修改）
+文本分割服务（/segment/image，不含 SAM）
 ```
 
 插件不调用项目原有的大模型 Agent 循环，不需要 `REFDET_BASE_URL/REFDET_API_KEY` 或 `--model`。项目的 Web 自动标注及 `harness/batch-label` 命令仍属于独立功能。兼容后端的 `vlm_polygon/point/line` 标签仅表示当前 Agent 提交的直接几何。
@@ -44,7 +44,7 @@ codex plugin add grounding-studio@grounding-studio-local
 
 安装后在新聊天选择 Grounding Studio 并调用 `$auto-label`。插件会复制到 Codex 缓存，使用时提供项目绝对路径或设置 `GROUNDING_STUDIO_ROOT`。更新本地插件后刷新来源、重新加载插件/新聊天，按客户端提示重启。仓库创建插件本身不会自动修改用户安装配置。
 
-版本 `0.4.0` 同步核心元素优先规划、`also_query_ids` 批量绑定、文本/实体边界和表达密度诊断。`check` 会核对后端是否支持新版批量绑定；返回的绑定 ID 与实际状态不一致时整次回滚，避免旧后端忽略别名后仍报成功。已有会话保留其 Query 上限。
+版本 `0.5.0` 新增与点/线/面同级的独立「文本 (`text`)」类别，强化物体内部细粒度子件召回（如接线柱、表盘、指针、正负极、刀片等），**移除插件内 SAM 并封装读取本地 `.env` 的文本分割服务（`run_segment_image`）**，调用后自动回传叠加预览图供模型判断保留或修改。`check` 会核对后端 `also_query_ids` 与 `text` 类别支持，并汇报本地 `.env` 文本分割配置状态（不泄露密钥）。已有会话保留其 Query 上限。
 
 ## 使用
 
@@ -81,7 +81,7 @@ npm run plugin -- upload out/combined --api-url http://127.0.0.1:8174/api --merg
 
 详细参数见 [commands.md](skills/auto-label/references/commands.md)，流程规范见 [workflow.md](skills/auto-label/references/workflow.md)。Python 视觉输出、裁剪 mask 坐标、孔洞限制及 `reuse_query_id` 的快照语义见 [vision-python.md](skills/auto-label/references/vision-python.md)。
 
-常规复杂场景可覆盖 3–6 个宏观核心主体并主动下钻到物体内部关键细粒度子件（如接线柱、正负极、表盘、指针、刀片、按钮/拉手等），兼顾细粒度同类集合召回与重点目标一物多表；按用户范围和总上限取舍，不强凑数量。`text_ref` 如“小车A”“电流表的0.6接线柱”指实体/子件本身，`basic_category` 的 `文本"A"` / `文本"0.6"` 才指文字区域。`also_query_ids` 绑定完整目标集合；多实例类别与单实例表达应通过 `target_index` 分开关联。
+常规复杂场景可覆盖 3–6 个宏观核心主体并主动下钻到物体内部关键细粒度子件（如接线柱、正负极、表盘、指针、刀片、按钮/拉手等），兼顾细粒度同类集合召回与重点目标一物多表；按用户范围和总上限取舍，不强凑数量。`text_ref` 如“小车A”“电流表的0.6接线柱”指实体/子件本身；召回文字区域本身必须归入与点/线/面同级的独立 `text`（文本）类别（如 `文本"A"`、`电流表的文本"0.6"`）。`also_query_ids` 绑定完整目标集合；多实例类别与单实例表达应通过 `target_index` 分开关联。
 
 每次修改标注会使旧预览确认失效，必须重新渲染和看图。工具只能记录当前 Agent 的确认，不能自动证明语义正确。`export` / `merge` 输出 `project.json`、`annotations.json`、原分辨率二值 PNG masks、描述和数据集 ZIP；平台界面导入使用 `project.json`，ZIP 用于数据集交付。单图目录保留轨迹与预览，合并目录的 `review.json` 引用原会话；ZIP 不包含轨迹或叠加图。
 

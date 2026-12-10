@@ -2,7 +2,7 @@
 
 面向 **Referring Detection & Segmentation（RefDet / RefSeg）** 的可视化标注与闭环自动标注平台。
 
-- **前端工作台**：`React 19 + TypeScript + Vite`（Optical Lightbox 交互界面），支持 9 类显式 Query 标注（点、线、区域与无目标拒识）、多对多关联、图片描述文本管理、Token 成本统计，以及**实时可视化 Agent 执行控制台**。
+- **前端工作台**：`React 19 + TypeScript + Vite`（Optical Lightbox 交互界面），支持 **10 类显式 Query** 标注（点、线、独立文本类别、面级多维区域与无目标拒识）、多对多关联、图片描述文本管理、Token 成本统计，以及**实时可视化 Agent 执行控制台**。
 - **数据与推理后端**：`FastAPI + SQLite + httpx`，提供持久化存储、独立 SAM / SAM 2 分割转发、**Pi-Style 闭环多轮工具调用 Agent Harness**、NDJSON 实时事件流推送及本地高并发批量自动标注入口。
 
 ---
@@ -10,7 +10,7 @@
 ## 目录导航
 
 - [快速启动](#快速启动)
-- [9 类显式 Query 标注规范](#9-类显式-query-标注规范)
+- [10 类显式 Query 标注规范](#10-类显式-query-标注规范)
 - [前端交互工作台与快捷键](#前端交互工作台与快捷键)
 - [闭环自动标注 Agent Harness](#闭环自动标注-agent-harness) → 详见 [docs/agent-harness.md](docs/agent-harness.md)
 - [本地批量自动标注](#本地批量自动标注) → 详见 [docs/agent-harness.md](docs/agent-harness.md#7-单图-cli-与本地批量自动标注)
@@ -28,7 +28,7 @@
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  Frontend (React 19 + Vite, :5174)                                      │
 │  • 标注画布 (点 / 线[线段·直线·曲线] / 多边形 / 画笔 / 橡皮 / SAM 提示)     │
-│  • 9 类 Query 管理面板 + 图片描述编辑器 (.txt 导出) + 累计成本统计         │
+│  • 10 类 Query 管理面板 + 图片描述编辑器 (.txt 导出) + 累计成本统计        │
 │  • 实时 Agent 控制台 (订阅 NDJSON 流：轮次 / 工具 / 缩略图 / 预算 / 停止)  │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ /api (Vite Proxy -> :8174)
@@ -108,23 +108,24 @@ npm run dev
 
 ---
 
-## 9 类显式 Query 标注规范
+## 10 类显式 Query 标注规范
 
-平台围绕 **9 种显式 Query 形式**设计（已移除旧版 `外观属性` 与 `功能与常识推理`，前后端与自动标注系统均自动拦截废弃类别）：
+平台围绕 **10 种显式 Query 形式**设计（按 **点 / 线 / 文本 / 面级指代 / 拒识** 分层，已移除旧版 `外观属性` 与 `功能与常识推理`，前后端与自动标注系统均自动拦截废弃类别）：
 
 | 分组 | Query 形式 (`key`) | 几何输出类型 | 典型示例 | 标注要点 |
 | --- | --- | --- | --- | --- |
 | 几何图元 | **点** (`point`) | `point` | 点A、直线l与圆O的交点 | 精确单个点坐标 |
 | 几何图元 | **线** (`line`) | `line` (`segment` / `line` / `path`) | 线段AB、直线l、光线传播路径 | 标明线段/直线/曲线并输出有序点列 |
-| 区域指代 | **基础类别** (`basic_category`) | `region` | 酒精灯、电压表的文本"U"、文本"A" | 物体类别覆盖全部实例；**只有加了 `文本"xxx"` 才是召回文字本身** |
-| 区域指代 | **文本指代** (`text_ref`) | `region` | 小车A、小球B、试管① | **通过文字/标号定位实体本身**（如「小车A」标小车本身，A仅用于定位，不框文字） |
-| 区域指代 | **状态** (`state`) | `region` | 点燃的酒精灯、正在滚动的小球 | 仅定位满足该物理状态/动作/受力的目标 |
-| 区域指代 | **空间与方位** (`spatial`) | `region` | 左边的小球、小车上的方块 | 必须带明确参照物与相对方位 |
-| 区域指代 | **序数** (`ordinal`) | `region` | 从左数第二个试管、最高的那支量筒 | 按空间顺序或同类特征对比定位唯一目标 |
-| 区域指代 | **部件级指代** (`part`) | `region` | 酒精灯的灯芯、小车的轮子 | **仅框/分割局部部件，严禁包含整件物体** |
+| 文本 | **文本** (`text`) | `region` | 文本"A"、电流表的文本"0.6"、电压表的文本"U" | **与点、线、面同级**：专门召回图中文字/标号/公式区域本身的紧致包围盒 |
+| 区域指代 | **基础类别** (`basic_category`) | `region` | 酒精灯、电流表、接线柱、电流表的接线柱 | 覆盖图中（或指定母体内）全部同类物理实体或细粒度子件 |
+| 区域指代 | **文本指代** (`text_ref`) | `region` | 小车A、开关S₁、电流表的0.6接线柱、电池组的正极接线柱 | **通过文字/标号定位实体或内部子件本身**（严禁只框字符；文字本身请用 `text` 类别） |
+| 区域指代 | **状态** (`state`) | `region` | 点燃的酒精灯、断开的刀开关、向左偏转的电流表指针 | 仅定位满足该物理/通断状态、盛装关系或动作/受力的目标 |
+| 区域指代 | **空间与方位** (`spatial`) | `region` | 左边的小球、小车上的方块、灯泡L₂底座左侧的接线柱 | 必须带明确参照物与相对方位（含母体内部相对方位） |
+| 区域指代 | **序数** (`ordinal`) | `region` | 从左数第二个试管、最高的那支量筒、电流表从左数第二个接线柱 | 按空间顺序或同类特征对比定位唯一目标（宏观实体或内部子件） |
+| 区域指代 | **部件级指代** (`part`) | `region` | 电流表的负接线柱、灯泡L₂的左接线柱、电流表的表盘、开关S₁的刀片 | **仅框/分割物体内部或附着的细粒度子件，严禁包含母体整件** |
 | 拒识样本 | **无目标 / 拒识** (`no_target`) | `none` | 绿色的酒精灯、显微镜（图中未出现） | `elementIds` 必须为空数组 `[]` |
 
-后端提供 `GET /api/query-schema` 返回完整的 9 类规范定义。
+后端提供 `GET /api/query-schema` 返回完整的 10 类规范定义。
 
 ---
 
@@ -229,7 +230,7 @@ npm run harness -- frontend/public/images/bedroom.jpg \
 | --- | --- | --- |
 | `GET` | `/api/health` | 健康检查、SAM / RefDet 配置状态与当前计价配置 |
 | `GET` | `/api/models` | 获取可选多模态模型列表及按汇率折算后的人民币计价 |
-| `GET` | `/api/query-schema` | 返回 9 类显式 Query 标注规范定义 |
+| `GET` | `/api/query-schema` | 返回 10 类显式 Query 标注规范定义 |
 | `GET` | `/api/project` | 读取 SQLite 中保存的当前项目 |
 | `PUT` | `/api/project` | 校验并保存完整项目（含图元、Query 关联、描述与成本） |
 | `POST` | `/api/inference/sam` | 转发点 / 框提示至独立 SAM / SAM 2 服务并返回可编辑多边形 |
@@ -254,7 +255,7 @@ Project (project.json)
     ├── elements[]
     │   └── shapes[]                  # polygon | stroke | point | line (segment/line/path)
     └── expressions[]
-        ├── id, text, category        # 对应 9 类显式 Query 形式
+        ├── id, text, category        # 对应 10 类显式 Query 形式
         └── elementIds[]              # 多对多关联（no_target 拒识类为 []）
 ```
 
@@ -276,7 +277,7 @@ npm run test:api
 
 ## Codex 插件
 
-自动标注流程已封装为 [Grounding Studio Codex Plugin](plugins/grounding-studio/README.md)。加载 `$auto-label` 的**当前 Codex Agent 就是主模型**，直接看图、执行**双层多粒度召回（宏观主体 + 物体内部细粒度关键子件，如接线柱、表盘、指针、正负极、刀片等）× 一物多表**、编写 Python 视觉代码并自检。支持 `also_query_ids` 一次绑定同一目标集合，明确区分借文字定位实体/子件与 `文本"xxx"` 文字区域，默认新会话 Query 上限为 `36`（`1..80`），保留 masks/ZIP 导出与按需上传。仓库插件目录位于 `.agents/plugins/marketplace.json`。
+自动标注流程已封装为 [Grounding Studio Codex Plugin](plugins/grounding-studio/README.md)（v0.5.0）。加载 `$auto-label` 的**当前 Codex Agent 就是主模型**，直接看图、执行 **10 类 Query（点 / 线 / 文本 / 面级指代 / 拒识）与双层多粒度召回（宏观主体 + 物体内部细粒度关键子件）× 一物多表**。插件仅封装**读取本地 `.env` 的文本分割服务（`run_segment_image`，不含 SAM）**，调用后自动回传叠加预览图供模型验收（好则保留、不好再修改），结合 Python 视觉工作台与 `also_query_ids` 完成标注、自检、masks/ZIP 导出与按需上传。仓库插件目录位于 `.agents/plugins/marketplace.json`。
 
 ```bash
 # 检查本地工具依赖，无需 REFDET 模型配置

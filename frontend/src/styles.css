@@ -1923,6 +1923,12 @@
     --qt-bd: #c2c8f5;
   }
 
+  .qtype-text {
+    --qt-bg: #fef9c3;
+    --qt-fg: #854d0e;
+    --qt-bd: #edd46b;
+  }
+
   .qtype-basic_category {
     --qt-bg: #e6f4f1;
     --qt-fg: #0d625c;

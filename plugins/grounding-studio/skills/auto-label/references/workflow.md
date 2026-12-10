@@ -6,7 +6,7 @@
 
 本地工具复用 Grounding Studio 后端的确定性工具实现，不调用 `AutoLabelHarness.arun/from_env`、`RefDetAgent` 或聊天补全 API。项目 Web 自动标注及 `npm run harness / batch-label` 是另一个执行模式，不属于此插件入口。
 
-可选 `run_sam2` / `run_segment_image` 使用已配置的辅助分割模型；其结果由当前 Agent 选择和检查。它们没有固定先后顺序，也不承担 Query 规划或语义自检。主模型不需要 REFDET 网关、API key、模型 ID、额外轮次循环或按图推理预算。
+本插件仅封装**文本分割服务（`run_segment_image` → `/segment/image`，不含 SAM / `run_sam2`）**，自动读取项目本地 `.env` 中的 `SEGMENT_IMAGE_URL` / `SGLANG_URL` / `SGLANG_API_KEY` / `SGLANG_TIMEOUT`。每次调用会返回候选掩码的叠加预览图（`visual_path`），由当前 Agent 肉眼验收：**轮廓贴合准确则直接保留 `geometry_ref` 写入标注；若效果不好则调参重试，或改用 `run_python` / 手动几何修正**。主模型不需要 REFDET 网关、API key、模型 ID、额外轮次循环或按图推理预算。
 
 ## 状态流程
 
@@ -31,8 +31,7 @@
 | `plan_queries` | **双层多粒度规划**：宏观核心主体 + 物体内部细粒度关键子件（集合召回 + 重点子件一物多表） | 按启用类别和总数上限登记 |
 | `crop_zoom` | 可选快捷局部裁切 | 裁剪放大，返回本地文件路径（需要坐标尺/图像增强时优先用 `run_python`） |
 | `run_python` | **自主编写 Python 视觉与几何代码**（处理原图像素、画坐标网格、对比度/阈值轮廓提取、测量排序、批量几何、调用 `show_image()`） | 在项目视觉执行器中运行，返回 `stdout`、`visual_paths` 与 `geometry_ref`/`geometry_refs` |
-| `run_sam2` | 提供框或服务支持的点提示 | 调用辅助分割服务，保存几何引用 |
-| `run_segment_image` | 提供目标描述并从结果中选择实例 | 调用文本分割，保留多个轮廓和孔洞 |
+| `run_segment_image` | 按目标类别/描述调用本地 `.env` 文本分割服务，**打开返回的 `visual_path` 验收质量：好则保留 `geometry_ref`，不好则调参重试或用 `run_python`/手动几何修正** | 自动读本地 `.env` 调 `/segment/image`，保存含孔洞多边形引用并生成叠加预览图 |
 | `upsert_annotation` | 用 `also_query_ids` 一次绑定目标集合相同的表达；用 `reuse_query_id` 选择已有目标 | 整体写入/覆盖全部绑定 Query，失败时整体回滚，返回 `bound_query_ids` |
 | `render_and_verify` | 读取诊断并实际查看叠加图 | 规则校验，输出预览路径和 `preview_revision` |
 | `confirm_visual_review` | 看过最新图后写具体检查结论 | 校验 revision 并记录确认，不能代替看图 |
@@ -41,13 +40,14 @@
 
 普通工具不能修改已经完成的会话。需要重新标注时创建新会话，避免把已确认产物与后续修改混在一起。
 
-## 9 类 Query
+## 10 类 Query（点 / 线 / 文本 / 面级指代 / 拒识）
 
 | key | 几何 | 标注要求 |
 | --- | --- | --- |
 | `point` | point | 明确顶点、交点、中心点或标注点 |
 | `line` | line | 至少 2 个有序点；`segment/line/path` 表示线段、直线和路径 |
-| `basic_category` | region | 物体或内部同类细粒度子件的全量召回（如「电流表」「图中的所有接线柱」「电流表的接线柱」）；**只有显式加了 `文本"xxx"` 时才召回该文字本身的最小包围盒** |
+| `text` | region | **与点、线、面同级的独立文本类别**：专门召回图中的文字、字符、数字、标号、公式区域本身（如 `文本"A"`、`电流表的文本"0.6"`、`文本"乙"`），仅框选文字最小紧致包围盒 |
+| `basic_category` | region | 物体或内部同类细粒度子件的全量召回（如「电流表」「图中的所有接线柱」「电流表的接线柱」）；召回文字本身请用独立的 `text` 类别 |
 | `text_ref` | region | **通过图中文字/标号/正负号定位的具体实体或内部子件本身**（如「小车A」标小车、「电流表的0.6接线柱」标接线柱实体，严禁只框字符 A 或 0.6） |
 | `state` | region | 满足指定动作、通断/物理状态或受力状态的对象或内部部件 |
 | `spatial` | region | 含明确参照物与相对方位（含母体内部相对方位，如「灯泡L₂底座左侧的接线柱」） |
@@ -87,7 +87,7 @@ Python `mask_to_polygons()` 与辅助分割不同：它仅返回外轮廓，忽�
 
 修改描述、规划或标注后，旧预览和确认会失效，需要重新渲染并看图。只生成预览不能自动获得确认；工具记录不能证明 Agent 的感知正确，最终结论由实际看图的当前 Agent 承担。不要把确认步骤写进无人查看图像的批处理脚本。
 
-`review.richness` 报告去重图元数、正向表达数、共享图元数、每图元表达关联数，以及 **`nested_child_count`（物体内部嵌套子图元数）与 `part_query_count`（部件级 Query 数）**。`LOW_EXPRESSIONS_PER_ELEMENT` 提醒已有图元的表达偏少，`LOW_FINE_GRAINED_COVERAGE` 提醒标注仅停留在宏观整物层级、可能遗漏物体内部的关键细粒度子件（如接线柱、表盘、指针、正负极、按钮/拉手等），`TEXT_REF_MISUSED_FOR_LITERAL_TEXT` 提醒类别/文本措辞可能混淆；三者均不阻断结束，也不能证明目标几何正确。叠加渲染会将较小的内部细粒度区域绘制在宏观母体上层，便于肉眼核对嵌套部件。
+`review.richness` 报告去重图元数、正向表达数、共享图元数、每图元表达关联数，以及 **`nested_child_count`、`part_query_count`、`text_query_count`**。`LOW_EXPRESSIONS_PER_ELEMENT` 提醒已有图元的表达偏少，`LOW_FINE_GRAINED_COVERAGE` 提醒标注仅停留在宏观整物层级、可能遗漏物体内部的关键细粒度子件，`TEXT_REF_MISUSED_FOR_LITERAL_TEXT` / `TEXT_IN_BASIC_CATEGORY` 提醒文字区域 Query 应归入独立的 `text`（文本）类别；均不阻断结束，也不能证明目标几何正确。叠加渲染会将较小的内部细粒度区域绘制在宏观母体上层，便于肉眼核对嵌套部件。
 
 `review` 返回当前版本是否完成及缺失项，退出码 `2` 表示需要继续处理。未完成会话默认不能作为完成结果导出；用户接受部分结果时，`export --allow-partial` 保留可用标注并明确披露缺口，状态保持 `annotating`，不能再用 `--status done`。合并和会话上传遵守相同规则；合并时核对全部预期图片。
 

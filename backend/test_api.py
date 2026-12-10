@@ -115,11 +115,15 @@ class APITests(unittest.TestCase):
     def test_query_schema_exposes_nine_active_query_forms(self):
         res = self.client.get('/api/query-schema')
         self.assertEqual(res.status_code, 200)
-        labels = [item['label'] for item in res.json()['query_types']]
+        qtypes = res.json()['query_types']
+        labels = [item['label'] for item in qtypes]
         self.assertEqual(
             labels,
-            ['点', '线', '基础类别', '文本指代', '状态', '空间与方位', '序数', '部件级指代', '无目标 / 拒识'],
+            ['点', '线', '文本', '基础类别', '文本指代', '状态', '空间与方位', '序数', '部件级指代', '无目标 / 拒识'],
         )
+        text_spec = next(item for item in qtypes if item['key'] == 'text')
+        self.assertEqual(text_spec['group'], 'text')
+        self.assertEqual(text_spec['geometry'], 'region')
         self.assertNotIn('外观属性', labels)
         self.assertNotIn('功能与常识推理', labels)
 
@@ -161,6 +165,7 @@ class APITests(unittest.TestCase):
                     "query": "光线传播路径",
                     "targets": [{"label": "光线路径", "line_kind": "path", "points": [[100, 100], [500, 400], [800, 900]]}],
                 },
+                {"query_type": "text", "query": '文本"A"', "targets": [{"label": '文本"A"', "bbox": [120, 120, 170, 160]}]},
                 {
                     "query_type": "basic_category",
                     "query": "酒精灯",
@@ -175,10 +180,10 @@ class APITests(unittest.TestCase):
             ]
         }
         parsed = parse_refdet_response(f"```json\n{json.dumps(sample_json, ensure_ascii=False)}\n```")
-        self.assertEqual([i.query_type for i in parsed.items], ['point', 'line', 'basic_category', 'part', 'no_target'])
+        self.assertEqual([i.query_type for i in parsed.items], ['point', 'line', 'text', 'basic_category', 'part', 'no_target'])
         self.assertEqual(parsed.items[-1].targets, [])
         self.assertIn('严禁包含物体的其余部分', build_system_prompt())
-        self.assertEqual(len(QUERY_TYPE_SPECS), 9)
+        self.assertEqual(len(QUERY_TYPE_SPECS), 10)
 
         # Unconfigured endpoint returns 503
         req_body = {
@@ -204,8 +209,8 @@ class APITests(unittest.TestCase):
             )
         self.assertEqual(res.status_code, 200)
         body = res.json()
-        self.assertEqual(len(body['elements']), 5)
-        self.assertEqual(len(body['expressions']), 5)
+        self.assertEqual(len(body['elements']), 6)
+        self.assertEqual(len(body['expressions']), 6)
         pt_el = next(el for el in body['elements'] if el['shapes'][0]['kind'] == 'point')
         self.assertEqual(pt_el['shapes'][0]['points'], [{'x': 250.0, 'y': 400.0}])
         neg_expr = next(ex for ex in body['expressions'] if ex['category'] == '无目标 / 拒识')

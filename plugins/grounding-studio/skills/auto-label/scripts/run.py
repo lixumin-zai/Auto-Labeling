@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Persistent deterministic annotation tools driven by the current Codex agent.
 
-Never constructs an external LLM. Only explicit run_sam2/run_segment_image calls
-may contact configured auxiliary segmentation services.
+Never constructs an external LLM or SAM2 client. Only explicit run_segment_image calls
+may contact the configured text-segmentation service (reading SEGMENT_IMAGE_URL / SGLANG_URL from local .env).
 """
 from __future__ import annotations
 import argparse
@@ -25,11 +25,102 @@ import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-PLUGIN_VERSION = "0.4.0"
+PLUGIN_VERSION = "0.5.0"
 REQUIRED_BACKEND_HELPERS = ("execute_vision_python", "export_studio_dataset_bundle")
-QUERY_TYPES = {"point", "line", "basic_category", "text_ref", "state", "spatial", "ordinal", "part", "no_target"}
-TOOLS = ("save_description", "plan_queries", "crop_zoom", "run_python", "run_sam2", "run_segment_image", "upsert_annotation", "render_and_verify", "confirm_visual_review", "finish")
+QUERY_TYPES = {"point", "line", "text", "basic_category", "text_ref", "state", "spatial", "ordinal", "part", "no_target"}
+TOOLS = ("save_description", "plan_queries", "crop_zoom", "run_python", "run_segment_image", "upsert_annotation", "render_and_verify", "confirm_visual_review", "finish")
 ROOT_MARKERS = ("backend/harness.py", "backend/refdet.py", "backend/segmentation.py")
+SEGMENTATION_ENV_KEYS = ("SEGMENT_IMAGE_URL", "SGLANG_URL", "SGLANG_API_KEY", "SGLANG_TIMEOUT")
+
+
+def _read_segmentation_dotenv(root: Path) -> tuple[dict[str, str], list[str]]:
+    """Read ONLY text-segmentation env vars from local .env files (never LLM or SAM keys)."""
+    values: dict[str, str] = {}
+    loaded_files: list[str] = []
+    for candidate in (root / "backend" / ".env", root / ".env"):
+        if not candidate.is_file():
+            continue
+        found_any = False
+        try:
+            lines = candidate.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            if key not in SEGMENTATION_ENV_KEYS:
+                continue
+            cleaned = val.strip().strip("\"'")
+            if key not in values and cleaned:
+                values[key] = cleaned
+                found_any = True
+        if found_any:
+            try:
+                loaded_files.append(str(candidate.relative_to(root)))
+            except ValueError:
+                loaded_files.append(str(candidate))
+    return values, loaded_files
+
+
+def _redact_url_userinfo(endpoint: str) -> str:
+    parts = urlsplit(endpoint)
+    if "@" not in parts.netloc:
+        return endpoint
+    _, hostport = parts.netloc.rsplit("@", 1)
+    return urlunsplit((parts.scheme, hostport, parts.path, parts.query, parts.fragment))
+
+
+def resolve_text_segmentation_config(root: Path, explicit_url: str | None = None) -> dict[str, Any]:
+    """Resolve text-segmentation endpoint/key/timeout from explicit flag > process env > local .env."""
+    dotenv_vals, loaded_files = _read_segmentation_dotenv(root)
+
+    def pick(key: str) -> str:
+        proc = os.environ.get(key, "").strip()
+        return proc if proc else dotenv_vals.get(key, "").strip()
+
+    explicit = (explicit_url or "").strip()
+    direct_url = pick("SEGMENT_IMAGE_URL")
+    base_url = pick("SGLANG_URL")
+    endpoint = ""
+    if explicit:
+        endpoint = explicit
+    elif direct_url:
+        endpoint = direct_url
+    elif base_url:
+        parts = urlsplit(base_url)
+        path = parts.path.rstrip("/")
+        for suffix in ("/segment/sam2", "/segment/image"):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)]
+                break
+        endpoint = urlunsplit((parts.scheme, parts.netloc, f"{path}/segment/image", "", ""))
+
+    if endpoint:
+        parts = urlsplit(endpoint)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("文本分割服务地址必须为有效的 http:// 或 https:// URL")
+
+    api_key = pick("SGLANG_API_KEY")
+    raw_timeout = pick("SGLANG_TIMEOUT")
+    try:
+        timeout = float(raw_timeout) if raw_timeout else 300.0
+        if not math.isfinite(timeout) or timeout <= 0:
+            timeout = 300.0
+    except ValueError:
+        timeout = 300.0
+
+    return {
+        "configured": bool(endpoint),
+        "endpoint": endpoint,
+        "display_endpoint": _redact_url_userinfo(endpoint) if endpoint else None,
+        "api_key": api_key,
+        "api_key_set": bool(api_key),
+        "timeout": timeout,
+        "dotenv_files": loaded_files,
+    }
 
 def resolve_path(raw):
     return Path(raw).expanduser().resolve()
@@ -83,8 +174,7 @@ def make_parser():
     group = tool.add_mutually_exclusive_group()
     group.add_argument("--args-file")
     group.add_argument("--args", help="Literal JSON object; prefer --args-file for code/multiline content")
-    tool.add_argument("--sam2-url")
-    tool.add_argument("--segment-image-url")
+    tool.add_argument("--segment-image-url", help="Override text-segmentation /segment/image endpoint (defaults to local .env SEGMENT_IMAGE_URL / SGLANG_URL)")
     review = subs.add_parser("review", parents=[common])
     review.add_argument("session")
     export = subs.add_parser("export", parents=[common])
@@ -148,6 +238,9 @@ def missing_backend_helpers(backend):
         supported = False
     if not supported:
         missing.append("upsert_annotation.also_query_ids")
+    spec_map = getattr(backend, "QUERY_SPEC_BY_KEY", None)
+    if not isinstance(spec_map, dict) or "text" not in spec_map:
+        missing.append("query_type.text")
     return missing
 
 def load_backend(root, require_current=True):
@@ -450,7 +543,8 @@ def assess(session, state, runtime, cfg, folder):
                 "expressions_per_element": round(sum(counts.values()) / len(elements), 3) if elements else 0.0,
                 "expression_counts": sorted(counts.values(), reverse=True),
                 "nested_child_count": len(nested_children),
-                "part_query_count": sum(1 for query in explicit if query.query_type == "part")}
+                "part_query_count": sum(1 for query in explicit if query.query_type == "part"),
+                "text_query_count": sum(1 for query in explicit if query.query_type == "text")}
     return {"primary_model": "current_agent", "external_llm_required": False, "classification": "complete" if complete else "needs_review",
             "complete": complete, "semantic_review_required": not complete, "finished": state.finished,
             "content_revision": revision, "preview_revision": session.get("preview_revision"), "visual_review_acknowledged": acknowledged,
@@ -480,7 +574,7 @@ async def initialize(args, backend):
     return {"ok": True, "session": str(path), "source_image": str(image_path), "image": {"id": image.image_id, "name": image.name, "width": image.width, "height": image.height},
             "primary_model": "current_agent", "external_llm_required": False, "content_revision": 0}
 
-async def execute_tool(args, path, session, backend, runtime):
+async def execute_tool(args, path, session, backend, runtime, root):
     if session["state"].get("finished"): raise ValueError("Session is finished; only review/export/merge are allowed")
     name, original, visual_path, visual_paths, values = args.name, copy.deepcopy(session), None, [], {}
     state, cfg = decode_state(session["state"], backend), config(session, backend)
@@ -510,15 +604,18 @@ async def execute_tool(args, path, session, backend, runtime):
             elif pending: raise ValueError("Cannot finish: " + ", ".join(pending))
             else: result, _ = await runtime._dispatch_tool(name, values, state, None, cfg, None)
         else:
-            sam = text = None
-            if name in ("run_sam2", "run_segment_image"):
-                backend.load_dotenv_files()
-                sam_url, text_url = backend.resolve_segmentation_urls(args.sam2_url, args.segment_image_url)
-                if name == "run_sam2" and sam_url: sam = backend._make_sam2_adapter(sam_url, backend.segmentation_api_key(sam_url))
-                if name == "run_segment_image" and text_url: text = backend.ImageSegmentationHttpAdapter(text_url, backend.segmentation_api_key(text_url))
+            text_adapter = None
+            if name == "run_segment_image":
+                seg_cfg = resolve_text_segmentation_config(root, args.segment_image_url)
+                if seg_cfg["configured"]:
+                    text_adapter = backend.ImageSegmentationHttpAdapter(
+                        seg_cfg["endpoint"],
+                        seg_cfg["api_key"],
+                        timeout=seg_cfg["timeout"],
+                    )
             before_geometry = encode_state(state)["grounded"]
             before_plan = {key: item.model_dump() for key, item in state.planned.items()}
-            result, visual = await runtime._dispatch_tool(name, values, state, sam, cfg, text)
+            result, visual = await runtime._dispatch_tool(name, values, state, None, cfg, text_adapter)
             # The backend can accept a subset of targets and report the rejected
             # ones as warnings. A persistent agent action must be all-or-nothing.
             if name == "upsert_annotation" and result.get("warnings"):
@@ -549,7 +646,11 @@ async def execute_tool(args, path, session, backend, runtime):
             if visual_items:
                 visuals = path.parent / "visuals"
                 visuals.mkdir(exist_ok=True)
-                kind = "preview" if name == "render_and_verify" else ("py" if name == "run_python" else "crop")
+                kind = (
+                    "preview"
+                    if name == "render_and_verify"
+                    else ("py" if name == "run_python" else ("seg" if name == "run_segment_image" else "crop"))
+                )
                 for v_idx, (v_cap, v_url) in enumerate(visual_items, start=1):
                     suffix_idx = f"-{v_idx}" if len(visual_items) > 1 else ""
                     saved_path = visuals / f"{kind}-r{session['content_revision']}-e{len(session['events']) + 1}{suffix_idx}.jpg"
@@ -728,10 +829,28 @@ async def execute(args, root):
                     compatibility_error = "Update the backend checkout or select a current --project-root; missing " + ", ".join(missing)
             except (ImportError, AttributeError, ValueError) as exc:
                 ready, compatibility_error = False, str(exc)
+        seg_cfg: dict[str, Any] = {
+            "configured": False,
+            "display_endpoint": None,
+            "api_key_set": False,
+            "timeout": 300.0,
+            "dotenv_files": [],
+        }
+        seg_config_error = None
+        try:
+            seg_cfg = resolve_text_segmentation_config(root)
+        except ValueError as exc:
+            seg_config_error = str(exc)
         return {"ready": ready, "project_root": str(root), "dependencies": deps, "primary_model": "current_agent", "external_llm_required": False,
                 "backend_compatible": ready, "missing_backend_helpers": missing, "compatibility_error": compatibility_error,
-                "network_checked": False, "segmentation_dotenv_checked": False,
-                "optional_segmentation_in_process_env": any(bool(os.environ.get(key, "").strip()) for key in ("SGLANG_URL", "SAM_SERVICE_URL", "SEGMENT_IMAGE_URL"))}, 0 if ready else 2
+                "network_checked": False, "sam2_enabled": False,
+                "segmentation_dotenv_checked": True,
+                "segmentation_dotenv_files": seg_cfg["dotenv_files"],
+                "text_segmentation_configured": seg_cfg["configured"],
+                "text_segmentation_endpoint": seg_cfg["display_endpoint"],
+                "text_segmentation_api_key_set": seg_cfg["api_key_set"],
+                "text_segmentation_timeout": seg_cfg["timeout"],
+                "text_segmentation_config_error": seg_config_error}, 0 if ready else 2
     backend, runtime = load_backend(root)
     if args.command == "init": return await initialize(args, backend), 0
     if args.command == "upload": return await upload_to_platform(args, backend, runtime)
@@ -771,7 +890,7 @@ async def execute(args, root):
         }, 0
     path = session_path(args.session)
     session = load_session(path)
-    if args.command == "tool": return await execute_tool(args, path, session, backend, runtime)
+    if args.command == "tool": return await execute_tool(args, path, session, backend, runtime, root)
     state, cfg = decode_state(session["state"], backend), config(session, backend)
     if args.command == "review":
         report = assess(session, state, runtime, cfg, path.parent)

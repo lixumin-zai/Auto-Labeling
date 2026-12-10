@@ -175,8 +175,9 @@ const lineKindOptions: { id: LineKind; label: string; desc: string }[] = [
 const queryIcons: Record<QueryTypeKey, typeof Tag> = {
   point: Crosshair,
   line: Spline,
+  text: Type,
   basic_category: Tag,
-  text_ref: Type,
+  text_ref: MessageSquareText,
   state: Activity,
   spatial: Compass,
   ordinal: ListOrdered,
@@ -341,7 +342,7 @@ export default function App() {
   );
   const [expressionText, setExpressionText] = useState("");
   const [expressionCategory, setExpressionCategory] = useState(
-    QUERY_TYPES[2].label,
+    () => getQuerySpec("basic_category").label,
   );
   const [expressionLinks, setExpressionLinks] = useState<string[]>([]);
   const [settingsDraft, setSettingsDraft] = useState(settings);
@@ -742,11 +743,11 @@ export default function App() {
         ? getQuerySpec(presetKey)
         : selected
           ? getElementGeometry(selected).kind === "point"
-            ? QUERY_TYPES[0]
+            ? getQuerySpec("point")
             : getElementGeometry(selected).kind === "line"
-              ? QUERY_TYPES[1]
-              : QUERY_TYPES[2]
-          : QUERY_TYPES[2];
+              ? getQuerySpec("line")
+              : getQuerySpec("basic_category")
+          : getQuerySpec("basic_category");
 
     if (targetSpec.key !== "no_target" && !image.elements.length && !expression) {
       // Allow opening directly even if no elements exist yet so user can switch to no_target or see guidance
@@ -3505,7 +3506,7 @@ export default function App() {
 
                     <div className="harness-toggles">
                       <p className="harness-router-note">
-                        双层多粒度召回：覆盖宏观核心主体并下钻物体内部关键细粒度子件（如接线柱、表盘、指针、正负极、刀片、拉手等），支持细粒度集合召回与一物多表；文本指代标实体/子件本身、仅「文本&quot;xxx&quot;」召回文字；模型自主写 Python 放大分析与分割自检。
+                        双层多粒度召回：覆盖宏观核心主体并下钻物体内部关键细粒度子件（如接线柱、表盘、指针、正负极、刀片、拉手等），支持一物多表；独立「文本」类别召回文字区域本身、「文本指代」标实体/子件本身；调用文本分割后先看图验收，好则保留、不好再修改。
                       </p>
                       <label className="checkbox-row">
                         <input
@@ -4219,7 +4220,7 @@ export default function App() {
             {modal === "export" && (
               <>
                 <p className="modal-description">
-                  导出完整图元（区域 / 点 / 线）、9 类 Query 表达及多对多关联。
+                  导出完整图元（区域 / 文本 / 点 / 线）、10 类 Query 表达及多对多关联。
                 </p>
                 <label className="form-label">导出范围</label>
                 <div className="scope-options">
@@ -4592,7 +4593,7 @@ export default function App() {
             {modal === "help" && (
               <>
                 <p className="modal-description">
-                  支持 9 种显式 Query 形式（点、线、基础类别、文本指代、状态、空间与方位、序数、部件级指代、无目标 / 拒识）。
+                  支持 10 种显式 Query 形式（点、线、文本、基础类别、文本指代、状态、空间与方位、序数、部件级指代、无目标 / 拒识）。
                 </p>
                 <div className="help-query-table">
                   {QUERY_TYPES.map((spec) => (

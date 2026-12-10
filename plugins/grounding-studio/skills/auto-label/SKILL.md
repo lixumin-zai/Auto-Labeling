@@ -1,6 +1,6 @@
 ---
 name: auto-label
-description: 由当前 Codex Agent 直接看图、精选核心元素、规划多种 Query 表达并一次绑定共享图元，使用 Python 视觉工具完成 RefDet / RefSeg 标注、自检及 masks/ZIP 导出。适用于单图、目录和会话续作；区分借文字定位实体与文字区域召回，可选辅助分割。
+description: 由当前 Codex Agent 直接看图、完成点/线/文本/面多粒度标注与一物多表绑定；封装读取本地 .env 的文本分割服务（不含 SAM），调用后看图验收（好则保留、不好再修改），结合 Python 视觉工作台完成自检与 masks/ZIP 导出。
 ---
 
 # 当前 Agent 主导的自动标注
@@ -11,7 +11,7 @@ description: 由当前 Codex Agent 直接看图、精选核心元素、规划多
 
 1. 确定图片、输出目录、启用的 Query 类型和已有会话。用 `--project-root` 或 `GROUNDING_STUDIO_ROOT` 指向 Grounding Studio 项目；源码工作区可自动发现。安装缓存中只有插件，不能假设其父目录有后端。
 2. 阅读 [workflow.md](references/workflow.md) 的类别、坐标和完成规则；调用参数见 [commands.md](references/commands.md)。选择 Python 图像处理时再读 [vision-python.md](references/vision-python.md)，注意裁剪坐标、孔洞与输出限制。
-3. `check` 检查本地依赖。主模型来自当前会话，不需要 `REFDET_BASE_URL`、`REFDET_API_KEY`、`--model` 或按图片另设大模型预算。只有选择辅助分割工具时才读取对应服务配置。
+3. `check` 检查本地依赖并**自动读取本地 `.env` 中的文本分割服务参数**（`SEGMENT_IMAGE_URL` / `SGLANG_URL` / `SGLANG_TIMEOUT`，仅返回是否已配置与安全地址，绝不泄露密钥，也不读取 `REFDET_*` 或 SAM 配置）。主模型来自当前会话，不需要 `REFDET_BASE_URL`、`REFDET_API_KEY` 或 `--model`。本插件**仅封装文本分割（`run_segment_image`），不含 SAM (`run_sam2`)**。
 4. 每张图片用 `init` 建立独立会话。打开返回的原图路径，用当前环境的看图工具（如 `view_image`）实际查看图片；不要仅根据文件名推测内容。已有会话先 `review` 再继续；不要覆盖原会话。
 
 ## 逐步执行
@@ -24,18 +24,23 @@ description: 由当前 Codex Agent 直接看图、精选核心元素、规划多
 2. `plan_queries`：**双层多粒度分层规划 + 一物多表**——严禁只停留在宏观整物层级遗漏物体内部细小关键件！
    - **宏观核心主体**（3–6 个）：用自然多样的表述覆盖同类集合及每个核心主体的 2–4 条不同维度表达（避免每条生硬重复长模板词）；
    - **物体内部细粒度关键子件（主动下钻）**：逐一排查每个主体内部具有连接、交互、读数、开关或结构意义的细小部件（如电路图中的**接线柱** `-`/`0.6`/`3`/左右接线柱、电池正负极、表盘、指针、开关刀片、玻璃泡等），既做**细粒度同类集合召回**（如 `图中的所有接线柱`、`电流表的接线柱`），也对重点子件做**多维度单指代一物多表**（如 `电流表的0.6接线柱` + `电流表从左数第二个接线柱` + `电流表表盘正下方的中间接线柱`）；
-   - 默认总上限 `36`（允许 `1..80`），在用户范围与上限内合理分配宏观与内部细粒度预算；点、线和拒识在启用且适用时补充。
-3. **自主决定处理方法**：可灵活编写 `run_python` 操作内存原图，对细小内部部件（如十几像素宽的接线柱）务必先 `crop_norm(..., scale=3.0, grid=True)` 放大加坐标尺或像素分析精确定位，逐张打开 `visual_paths` 检查；也可选快捷裁剪或辅助分割。对目标集合完全相同的已规划表达，优先在 `upsert_annotation` 中用 `also_query_ids` 一次绑定；只选来源中的一个实例时用 `reuse_query_id` + `target_index`。批量绑定会整体覆盖相关 Query 的目标集合，几何类型须一致。绑定是快照，修正时再次带上全部受影响的 Query。拒识显式提交 `targets: []`。
+   - 默认总上限 `36`（允许 `1..80`），覆盖 **10 类显式 Query（点 / 线 / 文本 / 面级指代 / 拒识）**：图中需召回文字/标号区域本身时使用独立的 `text`（文本）类别；点、线和拒识在启用且适用时补充。
+3. **自主决定处理方法（文本分割先验验收 + Python 视觉工作台）**：
+   - **文本分割（`run_segment_image`，自动读本地 `.env`，不含 SAM）**：若 `check` 报告 `text_segmentation_configured=true`，对需要精细轮廓的目标可先调用 `run_segment_image(text=目标描述)`；工具会自动生成叠加预览图并返回 `visual_path`。**务必打开 `visual_path` 肉眼验收**：
+     - **效果好**（轮廓贴合、无粘连、未误含文字标号）→ **直接保留**，将对应 `geometry_ref` 写入 `upsert_annotation`（并配合 `also_query_ids` 一次绑定多维表达）；
+     - **效果不好**（偏位、漏切、粘连、多切或漏掉细小内部部件）→ **不要勉强采用**，改为调整 `text` / `mask_threshold` / `polygon_epsilon` 重试，或改用 `run_python`（读取 `geometries[ref]` 精修或自写像素/阈值代码）或手动 `vlm_polygon` / `bbox_direct` 修改！
+   - **Python 视觉工作台（`run_python`）**：对细小内部部件（如十几像素宽的接线柱）或文字区域，可灵活编写 `run_python` 用 `crop_norm(..., scale=3.0, grid=True)` 放大加坐标尺或像素分析精确定位，逐张打开 `visual_paths` 检查；也可按需用快捷裁剪 `crop_zoom`。
+   - **批量绑定**：对目标集合完全相同的已规划表达，优先在 `upsert_annotation` 中用 `also_query_ids` 一次绑定；只选来源中的一个实例时用 `reuse_query_id` + `target_index`。拒识显式提交 `targets: []`。
 4. `render_and_verify`：读取诊断并打开叠加图（细粒度小部件会自动渲染在宏观母体上层），检查偏位、漏标、**物体内部细粒度子件覆盖（`LOW_FINE_GRAINED_COVERAGE`）**、孔洞、文本指代边界和多表达覆盖。结合 `review` 的 `richness`（含 `nested_child_count` / `part_query_count`）核查；发现问题就修正或补充，再渲染并看图。
 5. 只有实际查看最新叠加图且确认无待修问题后，调用 `confirm_visual_review`，提交该次返回的 `preview_revision` 与具体检查结论。这个记录是你的确认，不是脚本自动识别图像；禁止未看图就确认。
 6. `finish`：要求描述、规划、所有 Query 的显式标注、无确定性错误、最新预览与对应确认均齐备。标注或规划修改会让旧确认失效，需要重新渲染和检查。
 7. `review` 复核后，用 `export` / `merge` 生成 `project.json`、`annotations.json`、原分辨率二值 PNG masks、描述和 `*-refseg.zip` 数据包；完整会话可显式用 `--status done` 标记终稿。平台导入使用 `project.json`，ZIP 用于数据集交付。仅当用户要求推送到指定后端时调用 `upload`；`--merge-remote` 保留其他图像并替换同 ID 图像，省略则替换整个远端项目。
 
-这些步骤是当前会话中的工具交互。不要通过其他语言模型、无头 Codex 子进程或后端 Agent 循环代做图像理解和自检。SAM2 等只提供辅助几何，Query 解释、工具选择和最终判断仍由你完成。
+这些步骤是当前会话中的工具交互。不要通过其他语言模型、无头 Codex 子进程或后端 Agent 循环代做图像理解和自检。文本分割服务只提供候选掩码与预览图，质量评判（保留或修改）和最终标注仍由你完成。
 
 ## 关键约定
 
-- 类型仅为 `point,line,basic_category,text_ref,state,spatial,ordinal,part,no_target`：**`text_ref`（如「小车A」「电流表的0.6接线柱」「电池组的正极接线柱」）指代的是实体或内部子件本身（文字/数字/符号仅用于定位该目标，严禁只框文字本身），只有显式加了 `文本"xxx"`（归入 `basic_category`）时才召回文字本身**；`part` 聚焦物体内部或附着的细粒度子件；`no_target` 为确实不存在的合理目标，服务失败不能当拒识。
+- 10 类显式 Query：`point`（点）、`line`（线）、`text`（文本，与点/线/面同级，专门召回文字/标号区域本身，如 `文本"A"`、`电流表的文本"0.6"`）、面级区域指代（`basic_category`、`text_ref`、`state`、`spatial`、`ordinal`、`part`）及 `no_target`（拒识）。**`text_ref`（如「小车A」「电流表的0.6接线柱」「电池组的正极接线柱」）指代的是物理实体或内部子件本身，严禁只框字符；召回文字区域本身必须使用独立的 `text`（文本）类别**。`part` 聚焦物体内部或附着的细粒度子件；`no_target` 为确实不存在的合理目标，服务失败不能当拒识。
 - 工具坐标为原图 `0–1000` 归一化显式 `{x,y}` / `{xmin,ymin,xmax,ymax}`；Python 几何代码内部与导出 Studio 图元为原图像素。裁剪只用于观察。
 - 工具报错时检查原因并修正，保留已有进度；遵守用户给定范围和尝试限制。无法完成时用显式 `--allow-partial` 导出并说明缺口，不把部分结果说成完成。
 - 脚本无法读取当前 Agent 的精确 Token 或人民币费用，不能填造零费用。若用户问成本，说明计费来自当前会话和实际使用的辅助服务，工具没有精确账单。

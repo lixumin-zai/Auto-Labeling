@@ -18,7 +18,7 @@
 ## 2. 闭环工作流
 
 ```text
-[图像输入 + 9 类 Query 规范 + 工具定义]
+[图像输入 + 10 类 Query 规范 + 工具定义]
                 │
                 ▼
      ┌─────────────────────┐
@@ -180,7 +180,7 @@ npm run batch-label -- ./image_list.txt \
 | `--max-turns` | `12` | 单图最大 Agent 迭代轮数 |
 | `--max-cost-per-image` | `1.0` | 单图人民币预算上限（¥） |
 | `--max-total-cost` | `20.0` | 整批人民币总预算上限（¥），触顶后自动停止调度新图像 |
-| `--query-types` | 全部 9 类 | 逗号分隔的启用品类 key，如 `point,line,part,no_target` |
+| `--query-types` | 全部 10 类 | 逗号分隔的启用品类 key，如 `point,line,text,part,no_target` |
 | `--sam2-url` | 读取 `.env` | 覆盖 `SAM_SERVICE_URL` |
 | `--segment-image-url` | 读取 `.env` | 覆盖 `SEGMENT_IMAGE_URL` |
 | `--no-segment-image` | 默认启用 | 禁用模型调用文本分割工具 |

@@ -103,6 +103,7 @@ export type Tool =
 export type QueryTypeKey =
   | "point"
   | "line"
+  | "text"
   | "basic_category"
   | "text_ref"
   | "state"
@@ -111,7 +112,7 @@ export type QueryTypeKey =
   | "part"
   | "no_target";
 
-export type QueryGroupKey = "geometry" | "region" | "negative";
+export type QueryGroupKey = "geometry" | "text" | "region" | "negative";
 export type QueryGeometry = "point" | "line" | "region" | "none";
 
 export type QueryTypeSpec = {
@@ -131,7 +132,8 @@ export const QUERY_GROUPS: {
   subtitle: string;
 }[] = [
   { key: "geometry", label: "几何图元", subtitle: "点与线路径定位" },
-  { key: "region", label: "区域指代", subtitle: "多维指代与部件分割" },
+  { key: "text", label: "文本", subtitle: "图中文字 / 标号区域本身" },
+  { key: "region", label: "区域指代", subtitle: "面级多维指代与内部部件" },
   { key: "negative", label: "无目标拒识", subtitle: "不存在或矛盾组合" },
 ];
 
@@ -157,16 +159,26 @@ export const QUERY_TYPES: QueryTypeSpec[] = [
     shortHint: "线段 · Line · Path",
   },
   {
+    key: "text",
+    label: "文本",
+    group: "text",
+    geometry: "region",
+    description:
+      "图中的文字、字母、数字、标号、刻度值、符号或公式区域本身（与点、线、面同级）",
+    examples: ['文本"A"', '电流表的文本"0.6"', '电压表的文本"U"', '文本"乙"'],
+    expectedOutput: "仅框选指定文字/标号区域本身的最小紧致包围盒，严禁包含周围物理器件",
+    shortHint: "文字 / 标号区域本身",
+  },
+  {
     key: "basic_category",
     label: "基础类别",
     group: "region",
     geometry: "region",
     description:
-      "物体或内部细粒度同类子件的通用名称（全部同类，如整件器具或接线柱）；或显式写出 文本\"xxx\" 时召回该文字区域本身",
-    examples: ["酒精灯", "接线柱", "电流表的接线柱", "电压表的文本\"U\"", "文本\"A\""],
-    expectedOutput:
-      "覆盖图中（或母体内）全部同类实例；只有加了 文本\"xxx\" 才是召回文字最小包围盒",
-    shortHint: "同类/细件全召回 · 文本\"xxx\"",
+      "物体或内部细粒度同类子件的通用名称（全部同类，如整件器具或接线柱；文字本身请用「文本」类别）",
+    examples: ["酒精灯", "电流表", "接线柱", "电流表的接线柱"],
+    expectedOutput: "覆盖图中（或母体内）全部同类物理实体或细粒度子件实例",
+    shortHint: "同类实体 / 细件全召回",
   },
   {
     key: "text_ref",
@@ -174,7 +186,7 @@ export const QUERY_TYPES: QueryTypeSpec[] = [
     group: "region",
     geometry: "region",
     description:
-      "通过图中附带的文字/字母/数字/正负号指代具体实体或内部子件（文字仅用于定位该对象，不召回文字本身）",
+      "通过图中附带的文字/字母/数字/正负号指代具体实体或内部子件（召回文字本身请用「文本」类别）",
     examples: ["小车A", "开关S₁", "电流表的0.6接线柱", "电池组的正极接线柱"],
     expectedOutput:
       "分割/框选该标号对应的实体或子件本身（如“小车A”标小车、“0.6接线柱”标接线柱，严禁只框文字）",
@@ -241,9 +253,16 @@ export function getQuerySpec(category: string): QueryTypeSpec {
   );
   if (exact) return exact;
   // Fallback mapping for legacy category names from older saved projects
-  if (category === "空间方位") return QUERY_TYPES[5];
-  if (category === "状态动作") return QUERY_TYPES[4];
-  return QUERY_TYPES[2]; // 基础类别
+  if (category === "空间方位") {
+    return QUERY_TYPES.find((q) => q.key === "spatial") ?? QUERY_TYPES[0];
+  }
+  if (category === "状态动作") {
+    return QUERY_TYPES.find((q) => q.key === "state") ?? QUERY_TYPES[0];
+  }
+  if (category === "文字" || category === "文本区域" || category === "文字区域") {
+    return QUERY_TYPES.find((q) => q.key === "text") ?? QUERY_TYPES[0];
+  }
+  return QUERY_TYPES.find((q) => q.key === "basic_category") ?? QUERY_TYPES[0];
 }
 
 export function isNoTargetCategory(category: string): boolean {

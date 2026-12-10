@@ -76,7 +76,18 @@ class AgentToolIntegrationTests(unittest.TestCase):
                 "\nif os.environ.get('GROUNDING_TEST_SEGMENT_FAIL') == '1':\n"
                 "    async def _failed_segmentation(*args, **kwargs):\n"
                 "        raise RuntimeError('Synthetic segmentation service failure')\n"
-                "    ImageSegmentationHttpAdapter.segment = _failed_segmentation\n")
+                "    ImageSegmentationHttpAdapter.segment = _failed_segmentation\n"
+                "elif os.environ.get('GROUNDING_TEST_SEGMENT_MOCK'):\n"
+                "    async def _mock_segmentation(self, image, *, text, mask_threshold=0.5, polygon_epsilon=1.0, max_new_tokens=512):\n"
+                "        import json as _json\n"
+                "        from pathlib import Path as _Path\n"
+                "        log_path = _Path(os.environ['GROUNDING_TEST_SEGMENT_MOCK'])\n"
+                "        records = _json.loads(log_path.read_text()) if log_path.exists() else []\n"
+                "        records.append({'endpoint': self.endpoint, 'api_key': self.api_key, 'timeout': self.timeout, 'text': text})\n"
+                "        log_path.write_text(_json.dumps(records, ensure_ascii=False))\n"
+                "        return [SegmentationMask(label=text, bbox=(20.0, 10.0, 120.0, 80.0), "
+                "polygons=[[(20.0, 10.0), (120.0, 10.0), (120.0, 80.0), (20.0, 80.0)]], polygon_holes=[[]], mask_area=7000)]\n"
+                "    ImageSegmentationHttpAdapter.segment = _mock_segmentation\n")
         (self.guard / "sitecustomize.py").write_text(
             "import os, socket\nfrom pathlib import Path\n"
             "def refuse_network(*args, **kwargs):\n"
@@ -514,16 +525,18 @@ class AgentToolIntegrationTests(unittest.TestCase):
             self.assertEqual(target["bbox"], [40.0, 20.0, 100.0, 50.0])
 
     def test_entity_text_ref_and_literal_text_use_separate_geometry_and_misuse_is_a_warning(self) -> None:
-        self.initialize("basic_category,text_ref,spatial")
-        self.tool("save_description", {"summary": "用于核对标号所指物体与文字本身分离的合成数据。"})
+        self.initialize("text,basic_category,text_ref,spatial")
+        self.tool("save_description", {"summary": "用于核对独立文本类别与实体文本指代分离的合成数据。"})
         self.tool("plan_queries", {"queries": [
             {"query_id": "q_car", "query_type": "text_ref", "query": "小车A"},
-            {"query_id": "q_letter", "query_type": "basic_category", "query": '文本"A"'},
-            {"query_id": "q_misuse", "query_type": "text_ref", "query": '文本"B"'}]})
+            {"query_id": "q_letter", "query_type": "text", "query": '文本"A"'},
+            {"query_id": "q_misuse", "query_type": "text_ref", "query": '文本"B"'},
+            {"query_id": "q_basic_text", "query_type": "basic_category", "query": '文本"C"'}]})
         for query_id, box in (
             ("q_car", {"xmin": 100, "ymin": 100, "xmax": 700, "ymax": 700}),
             ("q_letter", {"xmin": 300, "ymin": 200, "xmax": 350, "ymax": 300}),
             ("q_misuse", {"xmin": 800, "ymin": 200, "xmax": 850, "ymax": 300}),
+            ("q_basic_text", {"xmin": 860, "ymin": 200, "xmax": 910, "ymax": 300}),
         ):
             self.tool("upsert_annotation", {"query_id": query_id, "targets": [{"bbox": box}]})
         rendered = self.tool("render_and_verify")
@@ -531,15 +544,76 @@ class AgentToolIntegrationTests(unittest.TestCase):
         misuse = [issue for issue in issues if issue["code"] == "TEXT_REF_MISUSED_FOR_LITERAL_TEXT"]
         self.assertEqual([issue["query_id"] for issue in misuse], ["q_misuse"])
         self.assertEqual(misuse[0]["severity"], "warning")
+        in_basic = [issue for issue in issues if issue["code"] == "TEXT_IN_BASIC_CATEGORY"]
+        self.assertEqual([issue["query_id"] for issue in in_basic], ["q_basic_text"])
         self.assertTrue(rendered["result"]["passed"])
         self.tool("confirm_visual_review", {"preview_revision": rendered["preview_revision"],
-            "summary": "测试仅核对非阻断诊断；真实任务应修正文字类别并重新审图。"})
+            "summary": "测试仅核对非阻断诊断；真实任务应将文字区域统一归入独立文本类别。"})
         self.tool("finish")
+        reviewed = self.invoke("review", str(self.output))
+        self.assertEqual(reviewed["richness"]["text_query_count"], 1)
         exported = self.invoke("export", str(self.output))
         image = json.loads(Path(exported["project_json"]).read_text(encoding="utf-8"))["images"][0]
         expressions = {item["text"]: item for item in image["expressions"]}
+        self.assertEqual(expressions['文本"A"']["category"], "文本")
         self.assertNotEqual(expressions["小车A"]["elementIds"], expressions['文本"A"']["elementIds"])
-        self.assertEqual(len(image["elements"]), 3)
+        self.assertEqual(len(image["elements"]), 4)
+
+    def test_plugin_text_segmentation_reads_local_dotenv_returns_preview_and_forbids_sam(self) -> None:
+        (self.project / ".env").write_text(
+            "SGLANG_URL=http://synthetic.invalid:45678\n"
+            "SGLANG_API_KEY=secret-seg-token\n"
+            "SGLANG_TIMEOUT=120\n"
+            "REFDET_API_KEY=secret-llm-token\n",
+            encoding="utf-8",
+        )
+        checked = self.invoke("check")
+        dumped = json.dumps(checked, ensure_ascii=False)
+        self.assertTrue(checked["ready"])
+        self.assertFalse(checked["sam2_enabled"])
+        self.assertTrue(checked["segmentation_dotenv_checked"])
+        self.assertTrue(checked["text_segmentation_configured"])
+        self.assertEqual(checked["text_segmentation_endpoint"], "http://synthetic.invalid:45678/segment/image")
+        self.assertTrue(checked["text_segmentation_api_key_set"])
+        self.assertEqual(checked["text_segmentation_timeout"], 120.0)
+        self.assertNotIn("secret-seg-token", dumped)
+        self.assertNotIn("secret-llm-token", dumped)
+        self.assertNotIn("REFDET_API_KEY", dumped)
+
+        # SAM2 tool & --sam2-url flag are intentionally absent from the plugin
+        self.initialize("basic_category,text")
+        for bad_args in (
+            ("tool", str(self.output), "--name", "run_sam2", "--args", '{"bbox":{"xmin":10,"ymin":10,"xmax":50,"ymax":50}}'),
+            ("tool", str(self.output), "--name", "run_segment_image", "--sam2-url", "http://synthetic.invalid/segment/sam2", "--args", '{"text":"x"}'),
+        ):
+            proc = subprocess.run([str(BACKEND_PYTHON), str(RUNNER), *bad_args, "--project-root", str(self.project), "--python", str(BACKEND_PYTHON)],
+                                  cwd=self.caller, env=self.env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+
+        self.tool("save_description", {"domain": "合成测试", "summary": "验证读取本地 .env 文本分割并按预览质量保留或修改。"})
+        self.tool("plan_queries", {"queries": [
+            {"query_id": "q1", "query_type": "basic_category", "query": "电流表"},
+            {"query_id": "q2", "query_type": "text", "query": '文本"A"'},
+        ]})
+        seg_log = self.caller / "seg-log.json"
+        seg_res = self.tool("run_segment_image", {"text": "电流表"}, extra_env={"GROUNDING_TEST_SEGMENT_MOCK": str(seg_log)})
+        self.assertTrue(seg_res["ok"])
+        self.assertTrue(seg_res["result"]["has_visual_preview"])
+        self.assertTrue(Path(seg_res["visual_path"]).is_file())
+        self.assertIn("seg-", Path(seg_res["visual_path"]).name)
+        calls = json.loads(seg_log.read_text(encoding="utf-8"))
+        self.assertEqual(calls[0]["endpoint"], "http://synthetic.invalid:45678/segment/image")
+        self.assertEqual(calls[0]["api_key"], "secret-seg-token")
+        self.assertEqual(calls[0]["timeout"], 120.0)
+        ref = seg_res["result"]["instances"][0]["geometry_ref"]
+        # Good result -> keep geometry_ref directly; text query -> box text directly
+        self.tool("upsert_annotation", {"query_id": "q1", "targets": [{"label": "电流表", "geometry_ref": ref}]})
+        self.tool("upsert_annotation", {"query_id": "q2", "targets": [{"label": '文本"A"', "bbox": {"xmin": 600, "ymin": 200, "xmax": 700, "ymax": 400}}]})
+        self.acknowledge_preview()
+        self.tool("finish")
+        exported = self.invoke("export", str(self.output), "--status", "done")
+        project = json.loads(Path(exported["project_json"]).read_text(encoding="utf-8"))
+        self.assertEqual([ex["category"] for ex in project["images"][0]["expressions"]], ["基础类别", "文本"])
 
     def test_richness_warning_counts_shared_geometry_and_respects_scope(self) -> None:
         self.initialize("basic_category,spatial,ordinal")
