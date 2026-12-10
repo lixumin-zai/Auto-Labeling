@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "grounding-studio",
-  "version": "0.2.0",
-  "description": "由当前 Codex Agent 主导的图像描述、Query 规划、定位分割、看图自检与标注导出工作流。",
+  "version": "0.4.0",
+  "description": "当前 Codex Agent 主导的核心元素标注、多维表达批量绑定、Python 视觉自检与数据集导出工作流。",
   "author": {
     "name": "Grounding Studio"
   },
@@ -17,8 +17,8 @@
     "com.openai": {
       "interface": {
         "displayName": "Grounding Studio",
-        "shortDescription": "当前 Agent 主导的闭环标注",
-        "longDescription": "当前 Codex Agent 直接理解图像、规划 Query、选择工具、修正标注并查看叠加预览。插件提供持久化的本地几何、裁剪、校验和导出工具，按需调用 SAM2 等辅助分割服务，不启动其他大模型代理。",
+        "shortDescription": "当前 Agent 精标核心元素，一次绑定多种表达",
+        "longDescription": "由当前 Codex Agent 先选核心元素、围绕每个元素规划多维 Query，通过 also_query_ids 一次绑定共享几何并看图自检。明确区分借文字定位实体与召回文字本身，支持 Python 视觉处理、原分辨率 masks、ZIP 和按需项目上传。",
         "developerName": "Grounding Studio",
         "category": "Productivity",
         "capabilities": [
@@ -29,9 +29,9 @@
         "logo": "./assets/icon.svg",
         "brandColor": "#0F6E6E",
         "defaultPrompt": [
-          "使用 $auto-label，由你直接看图并完成这张图片的标注、叠加自检和项目导出。",
-          "使用 $auto-label，由你逐图标注这个图片目录，保存会话并合并项目。",
-          "使用 $auto-label 继续已有标注会话，检查当前预览并修正未完成项。"
+          "使用 $auto-label，由你选择核心元素，为每个元素规划多种表达，一次绑定、自检后导出数据集。",
+          "使用 $auto-label，借文字标号定位实体，明确区分实体与文本区域，使用 Python 辅助精确标注。",
+          "使用 $auto-label 继续已有会话，修正核心图元及关联表达，检查叠加预览并导出 masks 和 ZIP。"
         ]
       }
     }

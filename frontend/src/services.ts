@@ -258,6 +258,7 @@ export type HarnessStreamEvent =
       domain?: string;
       planned_queries?: PlannedQueryBrief[];
       query_id?: string;
+      annotated_query_ids?: string[];
       is_repair?: boolean;
       visual_preview?: string;
     }
@@ -396,7 +397,7 @@ function buildHarnessPayload(
         ? options.queryTypes
         : undefined,
     extra_instruction: options.extraInstruction ?? "",
-    max_queries: options.maxQueries ?? 10,
+    max_queries: options.maxQueries ?? 24,
     max_turns: options.maxTurns ?? 12,
     max_cost_cny: options.maxCostCny ?? 1.0,
     enable_sam2: options.enableSam2 ?? true,

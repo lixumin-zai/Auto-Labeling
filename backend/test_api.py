@@ -7,7 +7,15 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
-from harness import _build_agent_tools, execute_geometry_code
+from harness import (
+    AutoLabelHarness,
+    HarnessConfig,
+    ImageInput,
+    _AgentState,
+    _build_agent_tools,
+    execute_geometry_code,
+    execute_vision_python,
+)
 from main import app
 from refdet import (
     QUERY_TYPE_SPECS,
@@ -242,7 +250,7 @@ class APITests(unittest.TestCase):
                             {"query_id": "q1", "query_type": "point", "query": "点A"},
                             {"query_id": "q2", "query_type": "part", "query": "酒精灯的灯芯"},
                             {"query_id": "q3", "query_type": "basic_category", "query": "圆形烧杯"},
-                            {"query_id": "q4", "query_type": "text_ref", "query": "文本U"},
+                            {"query_id": "q4", "query_type": "text_ref", "query": "小车A"},
                             {"query_id": "q5", "query_type": "no_target", "query": "显微镜"},
                             {"query_id": "q6", "query_type": "外观属性", "query": "白色的纱布"},
                         ]
@@ -276,7 +284,7 @@ class APITests(unittest.TestCase):
                     {
                         "query_id": "q4",
                         "targets": [
-                            {"label": "文本U", "bbox": {"xmin": 750, "ymin": 100, "xmax": 810, "ymax": 170}}
+                            {"label": "小车A", "bbox": {"xmin": 750, "ymin": 100, "xmax": 810, "ymax": 170}}
                         ],
                     },
                 ),
@@ -680,6 +688,125 @@ class APITests(unittest.TestCase):
                 sam2_supports_points=pts,
             )
             walk(tools)
+
+    def test_vision_python_workbench_and_reuse_query_many_to_many(self):
+        import asyncio
+        from PIL import Image, ImageDraw
+
+        # Create a synthetic image with a dark square in the center
+        im = Image.new("RGB", (200, 100), (240, 240, 240))
+        ImageDraw.Draw(im).rectangle((60, 20, 140, 80), fill=(20, 30, 40))
+
+        # 1) Pure visual inspection + grid crop + print (no result required)
+        inspect_out = execute_vision_python(
+            "import math\ncrop = crop_norm(200, 100, 800, 900, scale=2.0, grid=True)\n"
+            "show_image(crop, '网格放大图')\nprint('size', crop.size, round(math.pi, 2))",
+            width=200,
+            height=100,
+            pil_image=im,
+        )
+        self.assertIn("size", inspect_out["stdout"])
+        self.assertIn("3.14", inspect_out["stdout"])
+        self.assertEqual(len(inspect_out["visuals"]), 1)
+        self.assertTrue(inspect_out["visuals"][0][1].startswith("data:image/jpeg;base64,"))
+
+        # 2) Pixel thresholding + mask_to_polygons + batch geometries
+        seg_out = execute_vision_python(
+            "gray = image.convert('L')\n"
+            "mask = gray.point(lambda p: 255 if p < 100 else 0)\n"
+            "polys = mask_to_polygons(mask, min_area=50, simplify_eps=1.5)\n"
+            "result = {'geometries': {'sq': {'polygons': polys}, 'pt': {'point': to_px(500, 500)}}}",
+            width=200,
+            height=100,
+            pil_image=im,
+        )
+        self.assertIn("sq", seg_out["geometries"])
+        self.assertIn("pt", seg_out["geometries"])
+        self.assertEqual(seg_out["geometries"]["pt"]["point"], (100.0, 50.0))
+        self.assertGreaterEqual(len(seg_out["geometries"]["sq"]["polygons"]), 1)
+
+        # 3) Disallowed imports remain blocked, and out-of-bounds 0-1000 confusion is rejected clearly
+        with self.assertRaises(ValueError):
+            execute_vision_python("from pathlib import Path\nprint(Path('.'))", width=200, height=100, pil_image=im)
+        with self.assertRaises(ValueError) as ctx_oob:
+            execute_vision_python("result = {'polygon': bbox_poly(100, 400, 300, 700)}", width=200, height=100, pil_image=im)
+        self.assertIn("to_px", str(ctx_oob.exception))
+
+        # 4) also_query_ids & reuse_query_id share ONE Studio Element across multiple Query forms + text_ref check
+        async def check_reuse():
+            buf = __import__("io").BytesIO()
+            im.save(buf, format="PNG")
+            import base64
+            data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            img_in = ImageInput(image_id="im_reuse", name="sq.png", data_url=data_url, width=200, height=100)
+            state = _AgentState(img_in, ["basic_category", "spatial", "ordinal", "text_ref"])
+            harness = AutoLabelHarness(vlm=None)  # type: ignore[arg-type]
+            cfg = HarnessConfig(max_queries=24)
+            await harness._dispatch_tool(
+                "plan_queries",
+                {
+                    "queries": [
+                        {"query_id": "q1", "query_type": "basic_category", "query": "小车"},
+                        {"query_id": "q2", "query_type": "spatial", "query": "画面正中央的小车"},
+                        {"query_id": "q3", "query_type": "ordinal", "query": "从左数第一辆小车"},
+                        {"query_id": "q4", "query_type": "text_ref", "query": "小车A"},
+                    ]
+                },
+                state,
+                None,
+                cfg,
+            )
+            # Bind q1 + q2 + q4 in a SINGLE call via also_query_ids, then bind q3 via reuse_query_id
+            r1, _ = await harness._dispatch_tool(
+                "upsert_annotation",
+                {
+                    "query_id": "q1",
+                    "also_query_ids": ["q2", "q4"],
+                    "targets": [{"label": "小车A", "bbox": {"xmin": 300, "ymin": 200, "xmax": 700, "ymax": 800}}],
+                },
+                state,
+                None,
+                cfg,
+            )
+            r3, _ = await harness._dispatch_tool(
+                "upsert_annotation",
+                {"query_id": "q3", "reuse_query_id": "q1", "target_index": 0},
+                state,
+                None,
+                cfg,
+            )
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["bound_query_ids"], ["q1", "q2", "q4"])
+            self.assertTrue(r3["ok"])
+            elements, expressions = harness._to_studio_payload(state.grounded_list(), 0)
+            # All 4 distinct expressions point to ONE shared element!
+            self.assertEqual(len(elements), 1)
+            self.assertEqual(len(expressions), 4)
+            for ex in expressions:
+                self.assertEqual(ex["elementIds"], [elements[0]["id"]])
+            _, report_ok = harness._verify_deterministic(state, cfg, apply_drop=False)
+            self.assertFalse(any(i.code == "LOW_EXPRESSIONS_PER_ELEMENT" for i in report_ok.issues))
+            self.assertFalse(any(i.code == "TEXT_REF_MISUSED_FOR_LITERAL_TEXT" for i in report_ok.issues))
+
+            # Verify literal-text misuse under text_ref triggers warning
+            await harness._dispatch_tool(
+                "plan_queries",
+                {"queries": [{"query_id": "q5", "query_type": "text_ref", "query": '文本"A"'}]},
+                state,
+                None,
+                cfg,
+            )
+            await harness._dispatch_tool(
+                "upsert_annotation",
+                {"query_id": "q5", "reuse_query_id": "q1"},
+                state,
+                None,
+                cfg,
+            )
+            _, report_warn = harness._verify_deterministic(state, cfg, apply_drop=False)
+            self.assertTrue(any(i.code == "TEXT_REF_MISUSED_FOR_LITERAL_TEXT" for i in report_warn.issues))
+
+        asyncio.run(check_reuse())
 
 
 if __name__ == '__main__':

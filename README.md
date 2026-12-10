@@ -116,8 +116,8 @@ npm run dev
 | --- | --- | --- | --- | --- |
 | 几何图元 | **点** (`point`) | `point` | 点A、直线l与圆O的交点 | 精确单个点坐标 |
 | 几何图元 | **线** (`line`) | `line` (`segment` / `line` / `path`) | 线段AB、直线l、光线传播路径 | 标明线段/直线/曲线并输出有序点列 |
-| 区域指代 | **基础类别** (`basic_category`) | `region` | 酒精灯、电压表的文本U | 覆盖该类全部实例，或文本最小包围盒 |
-| 区域指代 | **文本指代** (`text_ref`) | `region` | 小球A、试管① | 仅定位与该文本标号对应的目标 |
+| 区域指代 | **基础类别** (`basic_category`) | `region` | 酒精灯、电压表的文本"U"、文本"A" | 物体类别覆盖全部实例；**只有加了 `文本"xxx"` 才是召回文字本身** |
+| 区域指代 | **文本指代** (`text_ref`) | `region` | 小车A、小球B、试管① | **通过文字/标号定位实体本身**（如「小车A」标小车本身，A仅用于定位，不框文字） |
 | 区域指代 | **状态** (`state`) | `region` | 点燃的酒精灯、正在滚动的小球 | 仅定位满足该物理状态/动作/受力的目标 |
 | 区域指代 | **空间与方位** (`spatial`) | `region` | 左边的小球、小车上的方块 | 必须带明确参照物与相对方位 |
 | 区域指代 | **序数** (`ordinal`) | `region` | 从左数第二个试管、最高的那支量筒 | 按空间顺序或同类特征对比定位唯一目标 |
@@ -276,7 +276,7 @@ npm run test:api
 
 ## Codex 插件
 
-自动标注流程已封装为 [Grounding Studio Codex Plugin](plugins/grounding-studio/README.md)。加载 `$auto-label` 的**当前 Codex Agent 就是主模型**，直接看图、规划 Query、选择工具、修正并自检。插件提供 `check / init / tool / review / export / merge` 本地工具入口，复用后端的几何、裁剪、渲染与分割适配能力，不启动后端的大模型 Agent 循环。仓库插件目录位于 `.agents/plugins/marketplace.json`。
+自动标注流程已封装为 [Grounding Studio Codex Plugin](plugins/grounding-studio/README.md)。加载 `$auto-label` 的**当前 Codex Agent 就是主模型**，直接看图、选择核心元素、为每个元素规划多种表达、编写 Python 视觉代码并自检。0.4.0 支持 `also_query_ids` 一次绑定同一目标集合，明确区分标号实体与 `文本"xxx"` 文字区域，并核对后端批量绑定能力。默认新会话 Query 上限为 24，保留 masks/ZIP 导出与按需上传。仓库插件目录位于 `.agents/plugins/marketplace.json`。
 
 ```bash
 # 检查本地工具依赖，无需 REFDET 模型配置

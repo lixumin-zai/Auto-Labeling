@@ -200,7 +200,7 @@ const agentToolMeta: Record<string, { label: string; tone: string }> = {
   save_description: { label: "保存图述", tone: "teal" },
   plan_queries: { label: "规划 Query", tone: "teal" },
   crop_zoom: { label: "局部放大", tone: "amber" },
-  run_python: { label: "几何代码", tone: "indigo" },
+  run_python: { label: "Python 视觉代码", tone: "indigo" },
   run_sam2: { label: "SAM2 分割", tone: "violet" },
   run_segment_image: { label: "文本分割", tone: "violet" },
   upsert_annotation: { label: "写入标注", tone: "neutral" },
@@ -369,6 +369,7 @@ export default function App() {
   const [harnessVlmPolygon, setHarnessVlmPolygon] = useState(true);
   const [harnessCropZoom, setHarnessCropZoom] = useState(true);
   const [harnessVisualInspect, setHarnessVisualInspect] = useState(true);
+  const [harnessMaxQueries, setHarnessMaxQueries] = useState(24);
   const [harnessMaxTurns, setHarnessMaxTurns] = useState(12);
   const [harnessMaxCost, setHarnessMaxCost] = useState(1.0);
   const [modelCatalog, setModelCatalog] = useState<ModelCatalog>(
@@ -1078,10 +1079,16 @@ export default function App() {
         setLiveStats((prev) => {
           if (!prev) return prev;
           const nextAnnotatedIds = { ...prev.annotatedQueryIds };
-          if (evt.query_id && evt.ok) {
-            nextAnnotatedIds[evt.query_id] = evt.is_repair
-              ? "repaired"
-              : "done";
+          if (evt.ok) {
+            const boundList =
+              evt.annotated_query_ids && evt.annotated_query_ids.length
+                ? evt.annotated_query_ids
+                : evt.query_id
+                  ? [evt.query_id]
+                  : [];
+            for (const qid of boundList) {
+              nextAnnotatedIds[qid] = evt.is_repair ? "repaired" : "done";
+            }
           }
           return {
             ...prev,
@@ -1248,6 +1255,7 @@ export default function App() {
           model: effectiveModel || undefined,
           queryTypes: refdetTypes,
           extraInstruction: refdetPrompt,
+          maxQueries: harnessMaxQueries,
           maxTurns: harnessMaxTurns,
           maxCostCny: harnessMaxCost,
           enableSam2: harnessSam2,
@@ -3442,6 +3450,23 @@ export default function App() {
 
                     <div className="harness-guardrails">
                       <label>
+                        <span>最大 Query 数</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={60}
+                          value={harnessMaxQueries}
+                          onChange={(e) =>
+                            setHarnessMaxQueries(
+                              Math.max(
+                                1,
+                                Math.min(60, Number(e.target.value) || 24),
+                              ),
+                            )
+                          }
+                        />
+                      </label>
+                      <label>
                         <span>最大迭代轮数</span>
                         <input
                           type="number"
@@ -3480,7 +3505,7 @@ export default function App() {
 
                     <div className="harness-toggles">
                       <p className="harness-router-note">
-                        采用多轮工具调用闭环：模型自主规划、裁图放大细看，按目标选择文本分割、SAM2 或 Python 几何代码，渲染回图自查并修正。
+                        先选核心元素，再围绕每个元素穷举多种表述（基础/空间/序数/状态/文本指代等一物多表，文本指代标实体本身、仅「文本&quot;xxx&quot;」召回文字）；模型自主编写 Python 处理图像与几何、按需调用分割并自检修复。
                       </p>
                       <label className="checkbox-row">
                         <input
@@ -3517,9 +3542,9 @@ export default function App() {
                           onChange={(e) => setHarnessCodeExec(e.target.checked)}
                         />
                         <span>
-                          允许 Python 几何代码沙箱（run_python）
+                          允许 Python 视觉与几何代码工作台（run_python）
                           <small>
-                            圆形/椭圆、弧线、交点由模型写代码合成，报错自动回传自修。
+                            模型可自由编写 Python 代码读取原图像素：自定义裁图与坐标网格、对比度/阈值轮廓提取、几何合成与 show_image() 回图检查。
                           </small>
                         </span>
                       </label>

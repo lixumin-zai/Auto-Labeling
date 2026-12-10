@@ -1,6 +1,8 @@
 """Real local tool integration; copied backend, synthetic images, no model calls."""
 from __future__ import annotations
 
+import base64
+import copy
 import json
 import os
 from pathlib import Path
@@ -82,7 +84,26 @@ class AgentToolIntegrationTests(unittest.TestCase):
             "    raise RuntimeError('Network forbidden by integration test')\n"
             "socket.socket.connect = refuse_network\n"
             "socket.socket.connect_ex = refuse_network\n"
-            "socket.create_connection = refuse_network\n", encoding="utf-8")
+            "socket.create_connection = refuse_network\n"
+            "if os.environ.get('GROUNDING_TEST_UPLOAD_LOG'):\n"
+            "    import httpx, json\n"
+            "    capture = Path(os.environ['GROUNDING_TEST_UPLOAD_LOG'])\n"
+            "    class LocalUploadClient:\n"
+            "        def __init__(self, *args, **kwargs): pass\n"
+            "        async def __aenter__(self): return self\n"
+            "        async def __aexit__(self, *args): return False\n"
+            "        def record(self, method, url, payload=None):\n"
+            "            records = json.loads(capture.read_text()) if capture.exists() else []\n"
+            "            records.append({'method': method, 'url': str(url), 'payload': payload})\n"
+            "            capture.write_text(json.dumps(records))\n"
+            "        async def get(self, url, **kwargs):\n"
+            "            self.record('GET', url)\n"
+            "            remote = Path(os.environ['GROUNDING_TEST_REMOTE_PROJECT'])\n"
+            "            return httpx.Response(200, json=json.loads(remote.read_text()), request=httpx.Request('GET', url))\n"
+            "        async def put(self, url, json=None, **kwargs):\n"
+            "            self.record('PUT', url, json)\n"
+            "            return httpx.Response(200, json={'saved': True, 'images': len(json['images'])}, request=httpx.Request('PUT', url))\n"
+            "    httpx.AsyncClient = LocalUploadClient\n", encoding="utf-8")
 
     def tearDown(self) -> None:
         self.assertFalse(self.forbidden.exists(), "A model or network tripwire was invoked")
@@ -202,6 +223,8 @@ class AgentToolIntegrationTests(unittest.TestCase):
         self.initialize("point,no_target")
         self.plan("point", "no_target")
         self.point()
+        self.tool("upsert_annotation", {"query_id": "q_no_target"}, expected=2)
+        self.assertNotIn("q_no_target", self.state()["state"]["grounded"])
         self.acknowledge_preview()
         self.tool("finish", expected=2)
         self.tool("upsert_annotation", {"query_id": "q_no_target", "targets": [
@@ -264,6 +287,18 @@ class AgentToolIntegrationTests(unittest.TestCase):
         self.invoke("review", str(self.output), expected=2)
         self.invoke("export", str(self.output), expected=2)
         self.assertFalse((self.output / "project.json").exists())
+        refused_export = self.caller / "refused done export"
+        refused_merge = self.caller / "refused done merge"
+        self.invoke("export", str(self.output), "--output-dir", str(refused_export),
+                    "--allow-partial", "--status", "done", expected=2)
+        self.invoke("merge", str(self.output), "--output-dir", str(refused_merge),
+                    "--allow-partial", "--status", "done", expected=2)
+        upload_log = self.caller / "refused-upload.json"
+        self.invoke("upload", str(self.output), "--allow-partial", "--status", "done", expected=2,
+                    extra_env={"GROUNDING_TEST_UPLOAD_LOG": str(upload_log)})
+        self.assertFalse(refused_export.exists())
+        self.assertFalse(refused_merge.exists())
+        self.assertFalse(upload_log.exists(), "Partial sessions must be rejected before any HTTP request")
         initial = self.invoke("export", str(self.output), "--allow-partial")
         self.assertTrue((self.output / "project.json").is_file())
         self.assertFalse(initial["preview_exported"])
@@ -330,6 +365,357 @@ class AgentToolIntegrationTests(unittest.TestCase):
         old_trace.write_text(json.dumps({"stop_reason": "finished", "verification": {
             "passed": True, "vlm_verified": True}, "agent_turns": []}), encoding="utf-8")
         self.invoke("review", str(old_trace), expected=2)
+
+    def test_plugin_vision_python_many_to_many_and_platform_dataset_export(self) -> None:
+        import zipfile
+
+        # Default max_queries should be 24
+        self.initialize("basic_category,spatial,ordinal,text_ref,no_target")
+        self.assertEqual(self.state()["config"]["max_queries"], 24)
+        self.tool("save_description", {"domain": "合成测试", "summary": "用于验证自主 Python 视觉代码、一物多表（also_query_ids + reuse_query_id）、text_ref 语义与平台终稿 ZIP 导出。"})
+        self.tool("plan_queries", {"queries": [
+            {"query_id": "q1", "query_type": "basic_category", "query": "方块"},
+            {"query_id": "q2", "query_type": "spatial", "query": "画面中部的方块"},
+            {"query_id": "q3", "query_type": "ordinal", "query": "从左数第一个方块"},
+            {"query_id": "q4", "query_type": "text_ref", "query": "标号为A的方块"},
+            {"query_id": "q5", "query_type": "no_target", "query": "不存在的圆球"},
+        ]}, via_file=True)
+
+        # Agent writes custom Python to inspect with coordinate grid (no result required)
+        inspect_res = self.tool("run_python", {
+            "code": "grid = crop_norm(100, 100, 900, 900, scale=1.5, grid=True)\nshow_image(grid, '自定义网格放大')\nshow_image(draw_grid(image, step=200), '全图坐标尺')\nprint('w,h=', width, height)"
+        }, via_file=True)
+        self.assertTrue(inspect_res["ok"])
+        self.assertIn("w,h= 200 100", inspect_res["result"]["stdout"])
+        self.assertTrue(Path(inspect_res["visual_path"]).is_file())
+        self.assertEqual([item["caption"] for item in inspect_res["visual_paths"]],
+                         ["自定义网格放大", "全图坐标尺"])
+        for visual in inspect_res["visual_paths"]:
+            self.assertTrue(Path(visual["path"]).is_file())
+        self.assertEqual(len({visual["path"] for visual in inspect_res["visual_paths"]}), 2)
+
+        # Agent writes Python batch geometry, then binds q1 + q2 + q4 in one shot via also_query_ids
+        # and reuses q1 for q3 via reuse_query_id (all 4 positive expressions share 1 Element!)
+        geom_res = self.tool("run_python", {
+            "code": "result = {'geometries': {'sq': {'polygon': bbox_poly(40, 20, 160, 80)}, 'probe': {'point': to_px(500, 500)}}}"
+        }, via_file=True)
+        self.assertEqual(set(geom_res["result"]["geometry_refs"]), {"sq", "probe"})
+        ref = geom_res["result"]["geometry_refs"]["sq"]
+        probe_ref = geom_res["result"]["geometry_refs"]["probe"]
+        persisted = self.tool("run_python", {"code":
+            f"print(geometries[{probe_ref!r}]['point'][0], geometries[{probe_ref!r}]['point'][1])\nprint(len(geometries[{ref!r}]['polygons']))\nprint('data:image/png;base64,AA==')"})
+        self.assertIn("100.0 50.0", persisted["result"]["stdout"])
+        self.assertIn("1", persisted["result"]["stdout"])
+        self.assertIn("[image data omitted]", persisted["result"]["stdout"])
+        bound = self.tool("upsert_annotation", {
+            "query_id": "q1",
+            "also_query_ids": ["q2", "q1", "q4", "q2"],
+            "targets": [{"label": "方块A", "geometry_ref": ref}],
+        })
+        self.assertEqual(bound["result"]["bound_query_ids"], ["q1", "q2", "q4"])
+        self.tool("upsert_annotation", {"query_id": "q3", "targets": [{"reuse_query_id": "q1"}]})
+        self.tool("upsert_annotation", {"query_id": "q5", "targets": []})
+
+        rendered = self.tool("render_and_verify", {"visual_inspect": True})
+        self.assertTrue(Path(rendered["visual_path"]).is_file())
+        warning_codes = {item["code"] for item in rendered["result"]["issues"]}
+        self.assertNotIn("LOW_EXPRESSIONS_PER_ELEMENT", warning_codes)
+        self.assertNotIn("TEXT_REF_MISUSED_FOR_LITERAL_TEXT", warning_codes)
+        self.tool("confirm_visual_review", {
+            "preview_revision": rendered["preview_revision"],
+            "summary": "已结合原图核查一物多表与 text_ref 物理目标范围。",
+        })
+        self.tool("finish", {"summary": "完成一物多表与视觉核查"})
+        exported = self.invoke("export", str(self.output), "--status", "done")
+        self.assertTrue(exported["ok"])
+
+        # Verify all platform-uploadable final artifacts exist and match Grounding Studio schema
+        project = json.loads(Path(exported["project_json"]).read_text(encoding="utf-8"))
+        im = project["images"][0]
+        self.assertEqual(im["status"], "done")
+        self.assertEqual(len(im["elements"]), 1)
+        self.assertEqual(len(im["expressions"]), 5)
+        linked = [ex for ex in im["expressions"] if ex["elementIds"]]
+        self.assertEqual(len(linked), 4)
+        self.assertTrue(all(ex["elementIds"] == [im["elements"][0]["id"]] for ex in linked))
+
+        annotations = json.loads(Path(exported["annotations_json"]).read_text(encoding="utf-8"))
+        self.assertEqual(annotations["task"], "referring_segmentation")
+        mask_rel = annotations["images"][0]["elements"][0]["mask"]
+        mask_file = self.output / mask_rel
+        self.assertTrue(mask_file.is_file())
+        self.assertTrue(mask_file.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+        zip_path = Path(exported["dataset_zip"])
+        self.assertTrue(zip_path.is_file())
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("project.json", names)
+            self.assertIn("annotations.json", names)
+            self.assertIn("README.txt", names)
+            self.assertIn("descriptions.txt", names)
+            self.assertIn(mask_rel, names)
+
+        # A session directory is authoritative even when it contains an exported
+        # project marked done; upload defaults to the reviewable annotating state.
+        upload_log = self.caller / "session-upload.json"
+        self.invoke("upload", str(self.output), "--api-url", "http://synthetic.invalid/api",
+                    extra_env={"GROUNDING_TEST_UPLOAD_LOG": str(upload_log)})
+        uploads = json.loads(upload_log.read_text(encoding="utf-8"))
+        self.assertEqual([item["method"] for item in uploads], ["PUT"])
+        self.assertEqual(uploads[0]["payload"]["images"][0]["status"], "annotating")
+
+    def test_fanout_overwrite_is_atomic_and_invalid_aliases_preserve_visual_ack(self) -> None:
+        self.initialize("basic_category,spatial,ordinal,point,no_target")
+        self.plan("basic_category", "spatial", "ordinal", "point", "no_target")
+        self.tool("plan_queries", {"queries": [
+            {"query_id": "q_negative2", "query_type": "no_target", "query": "不存在的另一个目标"}]})
+        region = {"label": "核心部件", "bbox": {"xmin": 100, "ymin": 100, "xmax": 400, "ymax": 400}}
+        aliases = ["q_spatial", "q_ordinal"]
+        self.tool("upsert_annotation", {"query_id": "q_basic_category", "also_query_ids": aliases,
+                                         "targets": [region]})
+        self.point()
+        negative = self.tool("upsert_annotation", {"query_id": "q_no_target", "targets": [],
+                            "also_query_ids": ["q_negative2", "q_no_target", "q_negative2"]})
+        self.assertEqual(negative["result"]["bound_query_ids"], ["q_no_target", "q_negative2"])
+        self.assertEqual(self.state()["state"]["grounded"]["q_negative2"], [])
+        self.acknowledge_preview()
+        before = self.state()
+        for invalid in (["missing"], ["q_point"], ["q_no_target"], [3], [""],
+                        [" q_spatial"], ["q_spatial", "q_ordinal "], "q_spatial", None):
+            with self.subTest(also_query_ids=invalid):
+                self.tool("upsert_annotation", {"query_id": "q_basic_category", "also_query_ids": invalid,
+                                                 "targets": [region]}, expected=2)
+                current = self.state()
+                for key in ("content_revision", "visual_ack", "latest_preview", "preview_revision", "state"):
+                    self.assertEqual(current[key], before[key])
+        self.tool("upsert_annotation", {"query_id": "q_basic_category", "also_query_ids": aliases,
+            "targets": [region, {"label": {"invalid": "not a string"},
+                                  "bbox": {"xmin": 500, "ymin": 500, "xmax": 600, "ymax": 600}}]}, expected=2)
+        self.assertEqual(self.state()["state"], before["state"])
+        self.assertEqual(self.state()["visual_ack"], before["visual_ack"])
+        updated = {"label": "已修正部件", "bbox": {"xmin": 200, "ymin": 200, "xmax": 500, "ymax": 500}}
+        bound = self.tool("upsert_annotation", {"query_id": "q_basic_category",
+            "also_query_ids": ["q_spatial", "q_basic_category", "q_ordinal", "q_spatial"], "targets": [updated]})
+        self.assertEqual(bound["result"]["bound_query_ids"], ["q_basic_category", "q_spatial", "q_ordinal"])
+        current = self.state()
+        self.assertEqual(current["content_revision"], before["content_revision"] + 1)
+        self.assertEqual(current["state"]["repair_count"], before["state"]["repair_count"] + 1)
+        self.assertIsNone(current["visual_ack"])
+        self.assertIsNone(current["latest_preview"])
+        for query_id in ["q_basic_category", *aliases]:
+            target = current["state"]["grounded"][query_id][0]
+            self.assertEqual(target["label"], "已修正部件")
+            self.assertEqual(target["bbox"], [40.0, 20.0, 100.0, 50.0])
+
+    def test_entity_text_ref_and_literal_text_use_separate_geometry_and_misuse_is_a_warning(self) -> None:
+        self.initialize("basic_category,text_ref,spatial")
+        self.tool("save_description", {"summary": "用于核对标号所指物体与文字本身分离的合成数据。"})
+        self.tool("plan_queries", {"queries": [
+            {"query_id": "q_car", "query_type": "text_ref", "query": "小车A"},
+            {"query_id": "q_letter", "query_type": "basic_category", "query": '文本"A"'},
+            {"query_id": "q_misuse", "query_type": "text_ref", "query": '文本"B"'}]})
+        for query_id, box in (
+            ("q_car", {"xmin": 100, "ymin": 100, "xmax": 700, "ymax": 700}),
+            ("q_letter", {"xmin": 300, "ymin": 200, "xmax": 350, "ymax": 300}),
+            ("q_misuse", {"xmin": 800, "ymin": 200, "xmax": 850, "ymax": 300}),
+        ):
+            self.tool("upsert_annotation", {"query_id": query_id, "targets": [{"bbox": box}]})
+        rendered = self.tool("render_and_verify")
+        issues = rendered["result"]["issues"]
+        misuse = [issue for issue in issues if issue["code"] == "TEXT_REF_MISUSED_FOR_LITERAL_TEXT"]
+        self.assertEqual([issue["query_id"] for issue in misuse], ["q_misuse"])
+        self.assertEqual(misuse[0]["severity"], "warning")
+        self.assertTrue(rendered["result"]["passed"])
+        self.tool("confirm_visual_review", {"preview_revision": rendered["preview_revision"],
+            "summary": "测试仅核对非阻断诊断；真实任务应修正文字类别并重新审图。"})
+        self.tool("finish")
+        exported = self.invoke("export", str(self.output))
+        image = json.loads(Path(exported["project_json"]).read_text(encoding="utf-8"))["images"][0]
+        expressions = {item["text"]: item for item in image["expressions"]}
+        self.assertNotEqual(expressions["小车A"]["elementIds"], expressions['文本"A"']["elementIds"])
+        self.assertEqual(len(image["elements"]), 3)
+
+    def test_richness_warning_counts_shared_geometry_and_respects_scope(self) -> None:
+        self.initialize("basic_category,spatial,ordinal")
+        self.plan("basic_category")
+        target = {"bbox": {"xmin": 100, "ymin": 100, "xmax": 400, "ymax": 400}}
+        self.tool("upsert_annotation", {"query_id": "q_basic_category", "targets": [target]})
+        initial = self.tool("render_and_verify")
+        codes = {issue["code"] for issue in initial["result"]["issues"]}
+        self.assertIn("LOW_EXPRESSIONS_PER_ELEMENT", codes)
+        self.assertNotIn("LOW_EXPRESSION_DIVERSITY", codes)
+        self.tool("plan_queries", {"queries": [
+            {"query_id": "q_spatial", "query_type": "spatial", "query": "参照物左侧的核心物体"},
+            {"query_id": "q_ordinal", "query_type": "ordinal", "query": "从左数第一个核心物体"}]})
+        self.tool("upsert_annotation", {"query_id": "q_basic_category", "targets": [target],
+                                        "also_query_ids": ["q_spatial", "q_ordinal"]})
+        combined = self.tool("render_and_verify")
+        self.assertNotIn("LOW_EXPRESSIONS_PER_ELEMENT", {issue["code"] for issue in combined["result"]["issues"]})
+        report = self.invoke("review", str(self.output), expected=2)
+        self.assertEqual(report["richness"]["element_count"], 1)
+        self.assertEqual(report["richness"]["positive_expression_count"], 3)
+        self.assertEqual(report["richness"]["shared_element_count"], 1)
+        self.assertEqual(report["richness"]["expressions_per_element"], 3.0)
+        self.output = self.caller / "restricted richness"
+        self.invoke("init", self.image.name, "--output-dir", self.output.name,
+                    "--query-types", "basic_category,spatial,ordinal", "--max-queries", "11")
+        self.plan("basic_category")
+        self.tool("upsert_annotation", {"query_id": "q_basic_category", "targets": [target]})
+        restricted = self.tool("render_and_verify")
+        self.assertNotIn("LOW_EXPRESSIONS_PER_ELEMENT", {issue["code"] for issue in restricted["result"]["issues"]})
+
+    def test_python_pixel_coordinates_refuse_normalized_values_before_registering_geometry(self) -> None:
+        self.initialize("point")
+        self.plan("point")
+        before = self.state()["state"]
+        for code in ("result = {'point': (500, 500)}", "result = {'geometries': {'valid': {'point': (40, 30)}, 'invalid': {'point': (500, 500)}}}"):
+            failed = self.tool("run_python", {"code": code}, expected=2)
+            self.assertIn("to_px", failed["result"]["error"])
+            self.assertEqual(self.state()["state"]["geometry_store"], before["geometry_store"])
+            self.assertEqual(self.state()["state"]["geom_counter"], before["geom_counter"])
+        result = self.tool("run_python", {"code": "result = {'point': to_px(500, 500)}"})
+        self.tool("upsert_annotation", {"query_id": "q_point", "targets": [
+            {"geometry_ref": result["result"]["geometry_ref"]}]})
+        self.assertEqual(self.state()["state"]["grounded"]["q_point"][0]["point"], [100.0, 50.0])
+
+    def test_legacy_backend_missing_fanout_schema_is_rejected_and_silent_ignore_rolls_back(self) -> None:
+        self.initialize("basic_category,spatial,ordinal")
+        self.plan("basic_category", "spatial", "ordinal")
+        original = self.state()
+        # A backend that advertises the feature but ignores it must not report
+        # success or persist only the primary Query's partial write.
+        with (self.backend / "harness.py").open("a", encoding="utf-8") as target:
+            target.write(
+                "\n_original_dispatch_for_test = AutoLabelHarness._dispatch_tool\n"
+                "async def _ignore_fanout_for_test(self, name, args, *rest, **kwargs):\n"
+                "    if name == 'upsert_annotation':\n"
+                "        args = dict(args)\n"
+                "        args.pop('also_query_ids', None)\n"
+                "    return await _original_dispatch_for_test(self, name, args, *rest, **kwargs)\n"
+                "AutoLabelHarness._dispatch_tool = _ignore_fanout_for_test\n")
+        arguments = {"query_id": "q_basic_category", "also_query_ids": ["q_spatial", "q_ordinal"],
+                     "targets": [{"bbox": {"xmin": 100, "ymin": 100, "xmax": 400, "ymax": 400}}]}
+        self.tool("upsert_annotation", arguments, expected=2)
+        self.assertEqual(self.state()["state"], original["state"])
+        self.assertEqual(self.state()["content_revision"], original["content_revision"])
+        # Older checkouts have the vision/export helpers but not the new schema.
+        with (self.backend / "harness.py").open("a", encoding="utf-8") as target:
+            target.write(
+                "\n_original_schema_for_test = _build_agent_tools\n"
+                "def _legacy_schema_for_test(*args, **kwargs):\n"
+                "    definitions = _original_schema_for_test(*args, **kwargs)\n"
+                "    for item in definitions:\n"
+                "        fn = item['function']\n"
+                "        if fn['name'] == 'upsert_annotation':\n"
+                "            fn['parameters']['properties'].pop('also_query_ids', None)\n"
+                "    return definitions\n"
+                "_build_agent_tools = _legacy_schema_for_test\n")
+        checked = self.invoke("check", expected=2)
+        self.assertFalse(checked["ready"])
+        self.assertFalse(checked["backend_compatible"])
+        self.assertIn("also_query_ids", json.dumps(checked))
+        self.tool("upsert_annotation", arguments, expected=2)
+        self.assertEqual(self.state()["state"], original["state"])
+
+    def test_python_explicit_holes_survive_dataset_zip_as_binary_original_resolution_mask(self) -> None:
+        self.initialize("part")
+        self.plan("part")
+        geometry = self.tool("run_python", {"code":
+            "result = {'polygons': [bbox_poly(40, 20, 160, 80)], 'holes': [[bbox_poly(80, 40, 120, 60)]]}"})
+        self.tool("upsert_annotation", {"query_id": "q_part", "targets": [
+            {"label": "带孔部件", "geometry_ref": geometry["result"]["geometry_ref"]}]})
+        self.acknowledge_preview()
+        self.tool("finish")
+        exported = self.invoke("export", str(self.output), "--status", "done")
+        verify_mask = (
+            "import io,json,sys,zipfile\nfrom PIL import Image\n"
+            "with zipfile.ZipFile(sys.argv[1]) as archive:\n"
+            "    ann = json.loads(archive.read('annotations.json'))\n"
+            "    rel = ann['images'][0]['elements'][0]['mask']\n"
+            "    mask = Image.open(io.BytesIO(archive.read(rel))).convert('L')\n"
+            "    print(json.dumps({'size': list(mask.size), 'values': sorted(set(mask.getdata())), "
+            "'hole': mask.getpixel((100,50)), 'outer': mask.getpixel((50,30)), "
+            "'background': mask.getpixel((10,10))}))\n"
+        )
+        checked = subprocess.run([str(BACKEND_PYTHON), "-c", verify_mask, exported["dataset_zip"]],
+                                 cwd=self.caller, env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertEqual(json.loads(checked.stdout), {
+            "size": [200, 100], "values": [0, 255], "hole": 0, "outer": 255, "background": 0})
+
+    def test_upload_mock_merges_remote_ids_preserves_status_and_applies_explicit_override(self) -> None:
+        def image_record(image_id: str, name: str, status: str, x: int) -> dict:
+            return {
+                "id": image_id, "name": name, "src": "data:image/png;base64," + base64.b64encode(self.image.read_bytes()).decode(),
+                "width": 200, "height": 100, "status": status, "description": "合成图片的显式点标注。",
+                "elements": [{"id": image_id + "-element", "name": "一个点", "color": "#10b981", "visible": True,
+                              "shapes": [{"kind": "point", "operation": "add", "points": [{"x": x, "y": 30}]}]}],
+                "expressions": [{"id": image_id + "-query", "text": "标注点", "category": "点",
+                                 "elementIds": [image_id + "-element"]}],
+            }
+        remote = {"version": 1, "name": "远端项目", "images": [
+            image_record("remote-only", "仅远端.png", "annotating", 10),
+            image_record("shared", "原始版本.png", "annotating", 20)]}
+        incoming = {"version": 1, "name": "传入项目", "images": [
+            image_record("shared", "替换版本.png", "annotating", 50),
+            image_record("new", "新增版本.png", "pending", 80)]}
+        source = self.caller / "exported dataset"
+        source.mkdir()
+        source_json = source / "project.json"
+        source_json.write_text(json.dumps(incoming, ensure_ascii=False), encoding="utf-8")
+        remote_json = self.caller / "remote.json"
+        remote_json.write_text(json.dumps(remote, ensure_ascii=False), encoding="utf-8")
+        upload_log = self.caller / "upload.json"
+        mock_env = {"GROUNDING_TEST_UPLOAD_LOG": str(upload_log), "GROUNDING_TEST_REMOTE_PROJECT": str(remote_json)}
+
+        self.invoke("upload", str(source), "--api-url", "http://synthetic.invalid", "--merge-remote", extra_env=mock_env)
+        requests = json.loads(upload_log.read_text(encoding="utf-8"))
+        self.assertEqual([item["method"] for item in requests], ["GET", "PUT"])
+        self.assertTrue(all(item["url"] == "http://synthetic.invalid/api/project" for item in requests))
+        payload = requests[-1]["payload"]
+        self.assertEqual(payload["name"], remote["name"])
+        expected_images = [remote["images"][0], *incoming["images"]]
+        self.assertEqual([image["id"] for image in payload["images"]], [image["id"] for image in expected_images])
+        for actual, expected_image in zip(payload["images"], expected_images):
+            for field in ("name", "src", "width", "height", "status", "description", "expressions"):
+                self.assertEqual(actual[field], expected_image[field])
+            self.assertEqual(actual["elements"][0]["shapes"][0]["points"],
+                             expected_image["elements"][0]["shapes"][0]["points"])
+        self.assertEqual(json.loads(source_json.read_text(encoding="utf-8")), incoming)
+
+        upload_log.unlink()
+        self.invoke("upload", str(source_json), "--api-url", "http://synthetic.invalid/api",
+                    "--status", "done", extra_env=mock_env)
+        requests = json.loads(upload_log.read_text(encoding="utf-8"))
+        self.assertEqual([item["method"] for item in requests], ["PUT"])
+        self.assertEqual(requests[0]["url"], "http://synthetic.invalid/api/project")
+        expected = copy.deepcopy(incoming)
+        for image in expected["images"]:
+            image["status"] = "done"
+        uploaded = requests[0]["payload"]
+        self.assertEqual(uploaded["name"], expected["name"])
+        self.assertEqual([image["status"] for image in uploaded["images"]], ["done", "done"])
+        self.assertEqual([image["id"] for image in uploaded["images"]], [image["id"] for image in expected["images"]])
+        for actual, expected_image in zip(uploaded["images"], expected["images"]):
+            self.assertEqual(actual["expressions"], expected_image["expressions"])
+            self.assertEqual(actual["elements"][0]["shapes"][0]["points"],
+                             expected_image["elements"][0]["shapes"][0]["points"])
+
+    def test_existing_v02_session_preserves_its_query_limit(self) -> None:
+        self.initialize("point")
+        session = self.state()
+        session["plugin_version"] = "0.2.0"
+        session["config"]["max_queries"] = 10
+        (self.output / "session.json").write_text(json.dumps(session), encoding="utf-8")
+        self.invoke("review", str(self.output), expected=2)
+        self.assertEqual(self.state()["config"]["max_queries"], 10)
+        self.tool("plan_queries", {"queries": [
+            {"query_id": f"q{index}", "query_type": "point", "query": f"标注点{index}"}
+            for index in range(11)]}, expected=2)
+        self.assertFalse(self.state()["state"]["planned"])
+        self.plan("point")
+        self.assertEqual(self.state()["config"]["max_queries"], 10)
 
 
 if __name__ == "__main__":

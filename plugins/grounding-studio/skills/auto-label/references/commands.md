@@ -13,11 +13,15 @@ npm run plugin -- init frontend/public/images/bedroom.jpg \
 
 `check` 只检查本地依赖和工具项目，不请求模型，不要求 `REFDET_*`。可选分割配置仅报告当前进程环境的存在性，不检查 `.env`；选择分割工具时才加载文件配置。需要项目 Python 依赖，默认使用 `backend/.venv/bin/python`（Windows 为 `backend/.venv/Scripts/python.exe`），不存在时使用启动脚本的 Python；可用 `--python` 指定解释器。`--project-root` 或 `GROUNDING_STUDIO_ROOT` 指定项目，源码工作区可自动发现。依赖安装见项目 README。
 
-`init` 只载入一张图片，保存 `session.json` 并返回图片路径，不产生任何语义标注。当前 Agent 应先用 `view_image` 或可用的视觉工具打开原图。默认 `max_queries=10`，允许 `1..60`，默认启用全部 9 类；可用 `--project-name` 命名。已有会话不会被覆盖。
+`init` 只载入一张图片，保存 `session.json` 并返回图片路径，不产生任何语义标注。当前 Agent 应先用 `view_image` 或可用的视觉工具打开原图。默认 `max_queries=24`，允许 `1..60`，默认启用全部 9 类；可用 `--project-name` 命名。已有会话不会被覆盖。
+
+`check` 还会核对视觉执行、数据集导出和 `upsert_annotation.also_query_ids` 能力。旧后端即使支持图像处理和导出，也可能忽略新增绑定参数，因此不通过此能力检查时先更新项目。旧会话保留其已保存的 Query 上限，不会因升级自动改成 24。
 
 ## 参数文件
 
 每次 `tool` 从 JSON 文件读取当前 Agent 写好的参数，也支持 `--args '<JSON>'`。复杂对象、几何代码和多行说明优先用文件，避免 shell 转义问题。以下 `description.json`、`queries.json` 等由当前 Agent 根据看图结果生成，不能未经检查套用示例内容。
+
+规划先选核心元素，再为每个元素写多种表述。常规复杂场景可参考 3–7 个元素、每个 3–6 条表达，在总 Query 上限内分配；小图、限制类别或用户指定数量时按实际范围缩减。
 
 ```bash
 npm run plugin -- tool out/bedroom --name save_description --args-file description.json
@@ -76,34 +80,68 @@ npm run plugin -- tool out/bedroom --name upsert_annotation --args-file annotati
 {"query_id":"q3","targets":[]}
 ```
 
-点、线必须先在规划中登记相应类型。`vlm_polygon/point/line` 是兼容后端的几何来源标签，这里的坐标由**当前 Agent**提供，不会因此调用另一个 VLM。修正时对同一 Query 再次提交 `upsert_annotation`；任何已有预览确认都会失效。
-
-## 裁剪与几何辅助
-
-```bash
-npm run plugin -- tool out/bedroom --name crop_zoom \
-  --args '{"bbox":{"xmin":100,"ymin":200,"xmax":500,"ymax":600},"reason":"查看局部边界"}'
-```
-
-打开返回的 `visual_path`；局部图仅用于观察，后续标注仍为原图坐标。
-
-```bash
-npm run plugin -- tool out/bedroom --name run_python --args-file geometry.json
-```
-
-`geometry.json` 的代码由当前 Agent 编写，内部使用原图像素：
+**一物多表绑定同一图元**（围绕单个核心元素一次绑定空间、序数、状态、文本指代等多种表述，无需重复分割）：
 
 ```json
-{"code":"result = {\"polygon\": ellipse_polygon(width/2, height/2, width/5, height/6)}","label":"规则椭圆"}
+{"query_id":"q_car_ref","also_query_ids":["q_car_spatial_1","q_car_ordinal","q_car_state"],"targets":[{"label":"小车A","geometry_ref":"sam_1"}]}
 ```
 
-返回 `geometry_ref` 后引用：
+或复用已有 Query 的指定实例（如从包含多辆小车的 `q_cars` 中复用第 0 辆）：
+
+```json
+{"query_id":"q_spatial","reuse_query_id":"q_cars","target_index":0}
+```
+
+这些 Query 必须先规划并符合各自语义。`reuse_query_id` 复制提交时的几何快照；来源修正后，重新提交受影响的复用 Query，再渲染和确认。省略 `target_index` 复用所有兼容目标，索引从 0 开始。
+
+`also_query_ids` 的每个 ID 必须是已规划、无首尾空白的字符串，且与主 Query 的几何类型一致。自引用会被跳过、重复项按首次出现去重，返回 `result.bound_query_ids` 以主 ID 开头。一次操作将**完整目标集合**写到全部 ID，已有目标会整体覆盖；其中任意目标报错，全部绑定回滚。成功后内容版本只增加一次，旧预览确认失效。
+
+例如基础类别“小车”若覆盖两辆小车，不能把这两个目标一起绑定给只指小车 A 的 `text_ref`。应先标全部实例，再用 `reuse_query_id` + `target_index` 选中 A，必要时同时用 `also_query_ids` 给 A 的其他表述绑定同一个实例。后续修正也要带上全部相关 ID，别名不会自动跟随来源变化。
+
+**实体与文字是不同目标**：`text_ref` 的“小车A”标小车本体；只有明确写成 `文本"A"` 并归入 `basic_category` 时才标字母区域。二者不能因为标号相同就绑定同一几何。
+
+点、线必须先在规划中登记相应类型。`vlm_polygon/point/line` 是兼容后端的几何来源标签，这里的坐标由**当前 Agent**提供，不会因此调用另一个 VLM。修正时对同一 Query 再次提交 `upsert_annotation`；任何已有预览确认都会失效。
+
+## 自主 Python 视觉代码工作台（`run_python`）与快捷裁剪
+
+当前 Agent 可以自由编写 Python 代码直接操作原图像素 `image`（不必受限于固定的 `crop_zoom`）：支持自定义裁图并叠加 `0–1000` 坐标网格、对比度/边缘增强、颜色/亮度阈值分割并提取多边形轮廓、像素测量、批量生成多个 `geometries`，并通过 `show_image(img, caption)` 保存任意可视化图像到 `visual_paths` 供 `view_image` 查看：
+
+```bash
+npm run plugin -- tool out/bedroom --name run_python --args-file inspect_or_segment.json
+```
+
+示例 1 — 自己写代码放大局部并叠加坐标尺后回传查看（无需给 `result`）：
+
+```json
+{
+  "code": "crop = crop_norm(120, 200, 480, 620, scale=2.0, grid=True)\nshow_image(crop, '带 0-1000 坐标尺的床头柜区域')\nprint('crop size:', crop.size)"
+}
+```
+
+示例 2 — 基于像素颜色/亮度阈值提取轮廓并批量输出多个几何：
+
+```json
+{
+  "code": "gray = image.convert('L')\nmask = gray.point(lambda p: 255 if p < 80 else 0)\npolys = mask_to_polygons(mask, min_area=120, simplify_eps=2.5)\nshow_image(mask, '阈值掩码预览')\nresult = {'geometries': {'center': {'point': to_px(500, 500)}}}\nif polys:\n    result['geometries']['dark_obj'] = {'polygons': polys}"
+}
+```
+
+返回 `geometry_ref`（单个）或 `geometry_refs`（批量）后即可在 `upsert_annotation` 中引用：
 
 ```json
 {"query_id":"q1","targets":[{"label":"目标","geometry_ref":"geom_1"}]}
 ```
 
-可用几何函数见项目 Harness：`ellipse_polygon`、`rounded_rect_polygon`、`regular_polygon`、`arc_points`、`bezier_curve`、`line_intersection`、`bbox_poly`。`result` 支持 `polygon/polygons`、`point` 或 `points + line_kind`；代码沙箱不支持 import、文件、网络和系统调用。
+可用变量包括原图 `image`、像素宽高、像素 `bbox`、`annotations/geometries` 快照；可用 PIL 图像处理、坐标转换和几何函数。探索时无需 `result`；命名几何从 `result.geometry_refs` 读取实际引用，多张输出从 `visual_paths[{caption,path}]` 逐张查看，`visual_path` 只指向最后一张。单次最多 6 张预览。
+
+编写图像代码前阅读 [vision-python.md](vision-python.md)：`mask_to_polygons` 最多返回 12 个外轮廓，不返回孔洞，也不携带裁剪原点。带孔区域使用显式 `holes` 或保留孔洞的分割结果；裁剪 mask 先还原到原图大小。代码使用内存图像，文件读写交给宿主工具；现有 AST 过滤并非进程隔离。
+
+如需简单快捷裁切，仍可使用 `crop_zoom`：
+
+```bash
+npm run plugin -- tool out/bedroom --name crop_zoom \
+  --args '{"bbox":{"xmin":100,"ymin":200,"xmax":500,"ymax":600},"reason":"查看局部边界"}'
+```
 
 ## 可选辅助分割
 
@@ -126,18 +164,28 @@ npm run plugin -- tool out/bedroom --name render_and_verify --args '{}'
 
 当前 Agent 阅读诊断，用看图工具打开返回的 `visual_path`，检查 Query 与几何。若需修正，回到 `upsert_annotation`，再渲染并查看。没有问题后才确认，使用**此次渲染实际返回**的 revision，不要照抄示例数字：
 
+`review` 的 `richness` 提供 `element_count`、`positive_expression_count`、`shared_element_count`、`expressions_per_element` 和降序 `expression_counts`。最后两个值统计每个图元收到的表达关联，跨多个目标的 Query 会对各目标分别计数；拒识不计入正向表达。诊断中的表达/图元比使用正向 Query 数除以去重图元数，与关联均值口径不同。
+
+当前叠加图按 Query 逐条绘制，共享几何可能重叠、标签可能相互遮挡。结合规划文本、`bound_query_ids`、会话中各 Query 的目标和导出关联逐条核对；需要细查时用 Python 显示局部或在 Studio 检查，不把最后一个可见标签当成全部绑定的证明。
+
 ```bash
 npm run plugin -- tool out/bedroom --name confirm_visual_review \
   --args '{"preview_revision":5,"summary":"已逐条检查当前叠加图：目标范围与部件正确，拒识确实不存在，无待修项。"}'
 
 npm run plugin -- tool out/bedroom --name finish --args '{"summary":"已完成标注与当前版本看图自检"}'
 npm run plugin -- review out/bedroom
-npm run plugin -- export out/bedroom
+# 导出完整数据集（平台导入 project.json，ZIP 用于数据集交付）
+npm run plugin -- export out/bedroom --status done
+
+# 仅在用户要求上传时，推送至其指定后端
+npm run plugin -- upload out/bedroom --api-url http://127.0.0.1:8174/api --merge-remote --status done
 ```
 
-`confirm_visual_review` 不看图，只记录当前 Agent 的确认。`finish` 在描述、Query 覆盖、规则校验或最新预览确认缺失时拒绝结束。导出得到 `project.json/description.txt/trace.json/preview.jpg`；图片状态为 `annotating`，保留给 Studio 的人工审核。
+`confirm_visual_review` 不看图，只记录当前 Agent 的确认。`finish` 在描述、Query 覆盖、规则校验或最新预览确认缺失时拒绝结束。导出默认生成项目、标注、原分辨率二值 PNG masks、描述、数据集 ZIP，以及单图的轨迹/预览。`--no-masks` 或 `--no-zip` 可跳过本次对应生成；ZIP 中仅包含当前标注引用的数据集文件，不含轨迹和预览。
 
 `review` 返回 JSON 中的缺失项和诊断。`0` 表示当前会话满足完成条件；`2` 表示未完成、参数/文件错误或仍需复核。已生成文件不等于完成。未完成时只有显式 `export --allow-partial` 才导出部分结果，交付时需说明限制。
+
+`export/merge` 默认 `annotating`；只有完整会话才能用 `--status done`。`--allow-partial` 不会放宽完成状态要求，部分结果应保持 `annotating`。
 
 ## 多图和恢复
 
@@ -149,3 +197,18 @@ npm run plugin -- merge out/image-1 out/image-2 \
 ```
 
 合并输入应覆盖全部预期图片；未完成会话默认拒绝合并，接受部分结果时显式传 `--allow-partial`。继续已有会话时 `review` 后执行剩余工具，不重新调用 `init`。此入口不会启动额外的推理模型或后台代理循环。
+
+合并目录包含数据集及 `review.json`；逐图 `trace.json` 和叠加图留在原会话目录，合并不会复制这些文件。
+
+## 上传项目
+
+`upload` 接受会话目录/`session.json`、导出的 `project.json`，或含 `project.json` 的导出目录。若目录同时有会话和项目，优先检查会话当前版本。`--api-url` 可为服务器根地址、`/api` 或 `/api/project`，也支持部署前缀；实际只访问目标项目 API。
+
+```bash
+npm run plugin -- upload out/combined \
+  --api-url http://127.0.0.1:8174/api --merge-remote
+```
+
+上传会话默认 `annotating`，项目文件默认保留文件中各图像的状态；显式 `--status` 覆盖传入图像。未完成会话需要 `--allow-partial`，且只能上传为 `annotating`。项目 JSON 只做数据结构校验，不替代原会话的看图确认。
+
+`--merge-remote` 先 GET 当前项目，保留未提及的图像，替换同 ID 图像并追加新图；GET 报错时停止。省略此选项则 PUT 替换整个远端项目。仅在用户要求推送时执行，先核对其指定的目标地址与上传范围；更新插件和本地导出本身不触发上传。

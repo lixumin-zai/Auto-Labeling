@@ -19,14 +19,22 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import collections
+import colorsys
+import heapq
+import importlib
 import io
+import itertools
 import json
 import math
 import mimetypes
 import os
+import re
+import statistics
 import struct
 import time
 import uuid
+import zipfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -64,10 +72,23 @@ from refdet import (
 load_dotenv_files()
 
 try:
-    from PIL import Image, ImageDraw, ImageOps
+    from PIL import (
+        Image,
+        ImageChops,
+        ImageDraw,
+        ImageEnhance,
+        ImageFilter,
+        ImageOps,
+        ImageStat,
+    )
 except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
+    ImageChops = None  # type: ignore[assignment]
     ImageDraw = None  # type: ignore[assignment]
+    ImageEnhance = None  # type: ignore[assignment]
+    ImageFilter = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
+    ImageStat = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -507,19 +528,33 @@ def _geom_line_intersection(
 
 
 _FORBIDDEN_AST_NODES = (
-    ast.Import,
-    ast.ImportFrom,
     ast.Global,
     ast.Nonlocal,
-    ast.Delete,
-    ast.With,
     ast.AsyncWith,
     ast.AsyncFor,
     ast.AsyncFunctionDef,
-    ast.ClassDef,
-    ast.Try,
-    ast.Raise,
 )
+
+_SAFE_IMPORT_MODULES = {
+    "math",
+    "statistics",
+    "json",
+    "re",
+    "collections",
+    "itertools",
+    "heapq",
+    "colorsys",
+    "PIL",
+    "PIL.Image",
+    "PIL.ImageDraw",
+    "PIL.ImageFilter",
+    "PIL.ImageOps",
+    "PIL.ImageEnhance",
+    "PIL.ImageStat",
+    "PIL.ImageChops",
+    "numpy",
+    "cv2",
+}
 
 _FORBIDDEN_NAMES = {
     "__import__",
@@ -541,64 +576,200 @@ _FORBIDDEN_NAMES = {
 }
 
 
-def execute_geometry_code(
-    code: str,
-    *,
+def _vision_encode_preview(pil_img: Any, max_side: int = 1024) -> str:
+    if Image is None or not isinstance(pil_img, Image.Image):
+        raise ValueError("show_image 需要传入 PIL.Image.Image 对象")
+    out = pil_img.convert("RGB")
+    scale = min(1.0, max_side / max(out.width, out.height, 1))
+    if scale < 1.0:
+        out = out.resize(
+            (max(32, int(round(out.width * scale))), max(32, int(round(out.height * scale)))),
+            Image.Resampling.LANCZOS,
+        )
+    buf = io.BytesIO()
+    out.save(buf, format="JPEG", quality=88)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _vision_draw_grid(
+    pil_img: Any,
+    step: int = 100,
+    origin_norm: tuple[float, float] = (0.0, 0.0),
+    size_norm: tuple[float, float] = (1000.0, 1000.0),
+) -> Any:
+    if Image is None or ImageDraw is None or not isinstance(pil_img, Image.Image):
+        raise ValueError("draw_grid 需要传入 PIL.Image.Image 对象")
+    step_n = max(10, min(500, int(step)))
+    base = pil_img.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay, "RGBA")
+    w, h = base.size
+    ox, oy = float(origin_norm[0]), float(origin_norm[1])
+    sw, sh = max(1.0, float(size_norm[0])), max(1.0, float(size_norm[1]))
+
+    start_x = int(math.ceil(ox / step_n) * step_n)
+    end_x = int(math.floor((ox + sw) / step_n) * step_n)
+    for gx in range(start_x, end_x + 1, step_n):
+        px = int(round((gx - ox) / sw * w))
+        if 0 <= px < w:
+            draw.line([(px, 0), (px, h)], fill=(0, 220, 200, 115), width=1)
+            draw.rectangle((px + 1, 2, min(w - 1, px + 34), 16), fill=(15, 23, 30, 175))
+            draw.text((px + 3, 3), str(gx), fill=(240, 255, 250, 245))
+
+    start_y = int(math.ceil(oy / step_n) * step_n)
+    end_y = int(math.floor((oy + sh) / step_n) * step_n)
+    for gy in range(start_y, end_y + 1, step_n):
+        py = int(round((gy - oy) / sh * h))
+        if 0 <= py < h:
+            draw.line([(0, py), (w, py)], fill=(0, 220, 200, 115), width=1)
+            draw.rectangle((2, py + 1, 35, min(h - 1, py + 15)), fill=(15, 23, 30, 175))
+            draw.text((4, py + 2), str(gy), fill=(240, 255, 250, 245))
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
+def _dp_simplify_ring(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    if len(pts) <= 4 or eps <= 0:
+        return pts
+
+    def _dp(seg: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        if len(seg) <= 2:
+            return seg
+        ax, ay = seg[0]
+        bx, by = seg[-1]
+        dx, dy = bx - ax, by - ay
+        denom = math.hypot(dx, dy)
+        best_i, best_d = 0, -1.0
+        for i in range(1, len(seg) - 1):
+            px, py = seg[i]
+            d = math.hypot(px - ax, py - ay) if denom < 1e-9 else abs(dy * px - dx * py + bx * ay - by * ax) / denom
+            if d > best_d:
+                best_d, best_i = d, i
+        if best_d > eps:
+            left = _dp(seg[: best_i + 1])
+            right = _dp(seg[best_i:])
+            return left[:-1] + right
+        return [seg[0], seg[-1]]
+
+    simplified = _dp(pts + [pts[0]])
+    if len(simplified) >= 2 and simplified[0] == simplified[-1]:
+        simplified = simplified[:-1]
+    return simplified if len(simplified) >= 3 else pts
+
+
+def _vision_mask_to_polygons(
+    mask_img: Any,
     width: int,
     height: int,
-    bbox: tuple[float, float, float, float] | None = None,
-) -> dict[str, Any]:
-    """Execute an AST-verified pure-Python geometry snippet in a restricted sandbox."""
-    tree = ast.parse(code, mode="exec")
-    node_count = 0
-    for node in ast.walk(tree):
-        node_count += 1
-        if node_count > 300:
-            raise ValueError("Geometry code exceeds AST complexity limit (300 nodes)")
-        if isinstance(node, _FORBIDDEN_AST_NODES):
-            raise ValueError(f"Disallowed Python syntax in geometry sandbox: {type(node).__name__}")
-        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
-            raise ValueError("Private/dunder attribute access is disallowed")
-        if isinstance(node, ast.Name) and (
-            node.id.startswith("_") or node.id in _FORBIDDEN_NAMES
-        ):
-            raise ValueError(f"Disallowed identifier in geometry sandbox: {node.id}")
+    threshold: int = 128,
+    min_area: float = 16.0,
+    simplify_eps: float = 2.0,
+) -> list[list[tuple[float, float]]]:
+    """Trace closed foreground polygon contours from a PIL mask image or 2D array in pure Python."""
+    if Image is not None and isinstance(mask_img, Image.Image):
+        gray = mask_img.convert("L")
+        mw, mh = gray.size
+        max_trace = 320
+        scale = min(1.0, max_trace / max(mw, mh, 1))
+        if scale < 1.0:
+            tw = max(8, int(round(mw * scale)))
+            th = max(8, int(round(mh * scale)))
+            gray = gray.resize((tw, th), Image.Resampling.NEAREST)
+        else:
+            tw, th = mw, mh
+        raw = gray.tobytes()
+        grid = [bytearray(1 if raw[y * tw + x] >= threshold else 0 for x in range(tw)) for y in range(th)]
+    elif isinstance(mask_img, (list, tuple)) and mask_img and isinstance(mask_img[0], (list, tuple)):
+        th = len(mask_img)
+        tw = len(mask_img[0])
+        grid = [bytearray(1 if float(mask_img[y][x]) >= threshold else 0 for x in range(tw)) for y in range(th)]
+    else:
+        raise ValueError("mask_to_polygons 需要传入 PIL.Image.Image 或二维像素数组")
 
-    safe_builtins = {
-        "abs": abs,
-        "min": min,
-        "max": max,
-        "round": round,
-        "len": len,
-        "sum": sum,
-        "range": range,
-        "enumerate": enumerate,
-        "zip": zip,
-        "list": list,
-        "tuple": tuple,
-        "dict": dict,
-        "float": float,
-        "int": int,
-        "bool": bool,
-    }
-    env: dict[str, Any] = {
-        "__builtins__": safe_builtins,
-        "math": math,
-        "width": float(width),
-        "height": float(height),
-        "bbox": bbox,
-        "ellipse_polygon": _geom_ellipse_polygon,
-        "rounded_rect_polygon": _geom_rounded_rect_polygon,
-        "regular_polygon": _geom_regular_polygon,
-        "arc_points": _geom_arc_points,
-        "bezier_curve": _geom_bezier_curve,
-        "line_intersection": _geom_line_intersection,
-        "bbox_poly": lambda x1, y1, x2, y2: [(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
-    }
-    exec(compile(tree, "<geometry_sandbox>", "exec"), env, env)  # noqa: S102
-    result = env.get("result")
-    if not isinstance(result, dict):
-        raise ValueError("Geometry code must assign a dict to `result`")
+    adj: dict[tuple[int, int], list[tuple[int, int]]] = collections.defaultdict(list)
+    for y in range(th):
+        row = grid[y]
+        row_up = grid[y - 1] if y > 0 else None
+        row_dn = grid[y + 1] if y + 1 < th else None
+        for x in range(tw):
+            if not row[x]:
+                continue
+            if row_up is None or not row_up[x]:
+                adj[(x, y)].append((x + 1, y))
+            if x + 1 >= tw or not row[x + 1]:
+                adj[(x + 1, y)].append((x + 1, y + 1))
+            if row_dn is None or not row_dn[x]:
+                adj[(x + 1, y + 1)].append((x, y + 1))
+            if x == 0 or not row[x - 1]:
+                adj[(x, y + 1)].append((x, y))
+
+    sx = float(width) / float(tw)
+    sy = float(height) / float(th)
+    polys: list[tuple[float, list[tuple[float, float]]]] = []
+
+    while adj:
+        start = next(iter(adj))
+        nxt = adj[start].pop()
+        if not adj[start]:
+            del adj[start]
+        loop = [start]
+        prev, curr = start, nxt
+        while curr != start and curr in adj:
+            loop.append(curr)
+            cands = adj[curr]
+            if len(cands) == 1:
+                chosen = cands.pop()
+            else:
+                # Turn right preference at saddle points to avoid self-crossings
+                dx, dy = curr[0] - prev[0], curr[1] - prev[1]
+                right_dir = (-dy, dx)
+                pick_idx = 0
+                for ci, cand in enumerate(cands):
+                    if (cand[0] - curr[0], cand[1] - curr[1]) == right_dir:
+                        pick_idx = ci
+                        break
+                chosen = cands.pop(pick_idx)
+            if not cands:
+                del adj[curr]
+            prev, curr = curr, chosen
+
+        if len(loop) < 3:
+            continue
+        # Remove collinear grid vertices
+        compressed: list[tuple[int, int]] = []
+        n_loop = len(loop)
+        for i in range(n_loop):
+            p0 = loop[(i - 1) % n_loop]
+            p1 = loop[i]
+            p2 = loop[(i + 1) % n_loop]
+            if (p1[0] - p0[0]) * (p2[1] - p1[1]) != (p1[1] - p0[1]) * (p2[0] - p1[0]):
+                compressed.append(p1)
+        if len(compressed) < 3:
+            continue
+        # Signed shoelace area in image coords (positive = CW outer loop)
+        signed = 0.0
+        for i in range(len(compressed)):
+            x1, y1 = compressed[i]
+            x2, y2 = compressed[(i + 1) % len(compressed)]
+            signed += x1 * y2 - x2 * y1
+        if signed <= 0:
+            continue  # Skip interior hole rings for outer list
+        scaled = [
+            (round(max(0.0, min(float(width), x * sx)), 1), round(max(0.0, min(float(height), y * sy)), 1))
+            for x, y in compressed
+        ]
+        simplified = _dp_simplify_ring(scaled, float(simplify_eps))
+        area = _polygon_area(simplified)
+        if len(simplified) >= 3 and area >= float(min_area):
+            polys.append((area, simplified))
+
+    polys.sort(key=lambda item: item[0], reverse=True)
+    return [poly for _, poly in polys[:12]]
+
+
+def _clean_geometry_dict(raw: dict[str, Any], width: int, height: int) -> dict[str, Any]:
+    tol_x = max(12.0, width * 0.03)
+    tol_y = max(12.0, height * 0.03)
 
     def clamp_pt(pt: Any) -> tuple[float, float]:
         if isinstance(pt, dict) and "x" in pt and "y" in pt:
@@ -609,34 +780,422 @@ def execute_geometry_code(
             raise ValueError(f"Invalid coordinate point: {pt}")
         if not (math.isfinite(x) and math.isfinite(y)):
             raise ValueError("Non-finite coordinate generated")
+        if x < -tol_x or x > width + tol_x or y < -tol_y or y > height + tol_y:
+            raise ValueError(
+                f"坐标 ({x:.1f}, {y:.1f}) 超出原图像素范围 (0..{width}, 0..{height})！"
+                f"run_python 的 result 必须使用原图像素坐标而非 0-1000 归一化坐标，请先用 to_px(xn, yn) 转换后再输出。"
+            )
         return (
             round(max(0.0, min(float(width), x)), 1),
             round(max(0.0, min(float(height), y)), 1),
         )
 
     cleaned: dict[str, Any] = {}
-    if "point" in result and result["point"] is not None:
-        cleaned["point"] = clamp_pt(result["point"])
-    if "points" in result and isinstance(result["points"], (list, tuple)):
-        pts = [clamp_pt(p) for p in result["points"]]
+    if "point" in raw and raw["point"] is not None:
+        cleaned["point"] = clamp_pt(raw["point"])
+    if "points" in raw and isinstance(raw["points"], (list, tuple)):
+        pts = [clamp_pt(p) for p in raw["points"]]
         if len(pts) >= 2:
             cleaned["points"] = pts
-            if result.get("line_kind") in ("segment", "line", "path"):
-                cleaned["line_kind"] = result["line_kind"]
-    if "polygons" in result and isinstance(result["polygons"], (list, tuple)):
+            if raw.get("line_kind") in ("segment", "line", "path"):
+                cleaned["line_kind"] = raw["line_kind"]
+    if "polygons" in raw and isinstance(raw["polygons"], (list, tuple)):
         polys = []
-        for poly in result["polygons"]:
+        for poly in raw["polygons"]:
             if isinstance(poly, (list, tuple)) and len(poly) >= 3:
                 polys.append([clamp_pt(p) for p in poly])
         if polys:
             cleaned["polygons"] = polys
-    elif "polygon" in result and isinstance(result["polygon"], (list, tuple)):
-        if len(result["polygon"]) >= 3:
-            cleaned["polygons"] = [[clamp_pt(p) for p in result["polygon"]]]
-
-    if not cleaned:
-        raise ValueError("Geometry code produced empty geometry")
+    elif "polygon" in raw and isinstance(raw["polygon"], (list, tuple)):
+        if len(raw["polygon"]) >= 3:
+            cleaned["polygons"] = [[clamp_pt(p) for p in raw["polygon"]]]
+    if "holes" in raw and isinstance(raw["holes"], (list, tuple)) and "polygons" in cleaned:
+        cleaned["polygon_holes"] = [
+            [[clamp_pt(p) for p in hole] for hole in group if isinstance(hole, (list, tuple)) and len(hole) >= 3]
+            for group in raw["holes"]
+            if isinstance(group, (list, tuple))
+        ]
     return cleaned
+
+
+def execute_vision_python(
+    code: str,
+    *,
+    width: int,
+    height: int,
+    bbox: tuple[float, float, float, float] | None = None,
+    pil_image: Any = None,
+    annotations: dict[str, Any] | None = None,
+    geometries: dict[str, Any] | None = None,
+    require_geometry: bool = False,
+) -> dict[str, Any]:
+    """Execute AST-verified vision & geometry Python code with image pixel access, print capture, and show_image()."""
+    tree = ast.parse(code, mode="exec")
+    node_count = 0
+    for node in ast.walk(tree):
+        node_count += 1
+        if node_count > 2500:
+            raise ValueError("Python code exceeds AST complexity limit (2500 nodes)")
+        if isinstance(node, _FORBIDDEN_AST_NODES):
+            raise ValueError(f"Disallowed Python syntax in sandbox: {type(node).__name__}")
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in _SAFE_IMPORT_MODULES:
+                    raise ValueError(f"Disallowed import in sandbox: {alias.name}")
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level != 0 or mod not in _SAFE_IMPORT_MODULES:
+                raise ValueError(f"Disallowed import in sandbox: {mod}")
+            for alias in node.names:
+                if alias.name.startswith("_"):
+                    raise ValueError("Private import is disallowed")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            raise ValueError("Private/dunder attribute access is disallowed")
+        if isinstance(node, ast.Name) and (
+            node.id.startswith("_") or node.id in _FORBIDDEN_NAMES
+        ):
+            raise ValueError(f"Disallowed identifier in sandbox: {node.id}")
+
+    stdout_lines: list[str] = []
+    visual_outputs: list[tuple[str, str]] = []
+
+    def safe_print(*pargs: Any, sep: str = " ", end: str = "\n", **_: Any) -> None:
+        text = sep.join(str(a) for a in pargs) + end
+        if sum(len(s) for s in stdout_lines) < 4000:
+            stdout_lines.append(text)
+
+    def safe_import(name: str, globals_dict: Any = None, locals_dict: Any = None, fromlist: Any = (), level: int = 0) -> Any:
+        if level != 0 or name not in _SAFE_IMPORT_MODULES:
+            raise ValueError(f"Disallowed import in sandbox: {name}")
+        return importlib.import_module(name) if not fromlist else __import__(name, globals_dict, locals_dict, fromlist, 0)
+
+    def show_image(img_obj: Any, caption: str = "") -> str:
+        if len(visual_outputs) >= 6:
+            raise ValueError("单次 run_python 最多调用 6 次 show_image")
+        data_url = _vision_encode_preview(img_obj)
+        cap = str(caption).strip() or f"[Python 视觉输出 #{len(visual_outputs) + 1}]"
+        visual_outputs.append((cap, data_url))
+        return f"queued_visual_{len(visual_outputs)}"
+
+    working_img = pil_image.copy() if (Image is not None and isinstance(pil_image, Image.Image)) else None
+
+    def crop_norm(
+        xmin: float,
+        ymin: float,
+        xmax: float,
+        ymax: float,
+        scale: float = 2.0,
+        grid: bool = True,
+    ) -> Any:
+        if working_img is None or Image is None:
+            raise ValueError("当前上下文无可用图像对象")
+        cx1 = max(0.0, min(999.0, float(xmin)))
+        cy1 = max(0.0, min(999.0, float(ymin)))
+        cx2 = max(cx1 + 1.0, min(1000.0, float(xmax)))
+        cy2 = max(cy1 + 1.0, min(1000.0, float(ymax)))
+        px1 = max(0, min(working_img.width - 1, int(round(cx1 / 1000.0 * working_img.width))))
+        py1 = max(0, min(working_img.height - 1, int(round(cy1 / 1000.0 * working_img.height))))
+        px2 = max(px1 + 2, min(working_img.width, int(round(cx2 / 1000.0 * working_img.width))))
+        py2 = max(py1 + 2, min(working_img.height, int(round(cy2 / 1000.0 * working_img.height))))
+        crop = working_img.crop((px1, py1, px2, py2))
+        s = max(0.2, min(float(scale), 1024.0 / max(crop.width, crop.height, 1)))
+        if abs(s - 1.0) > 0.05:
+            crop = crop.resize(
+                (max(32, int(round(crop.width * s))), max(32, int(round(crop.height * s)))),
+                Image.Resampling.LANCZOS,
+            )
+        if grid:
+            span = max(cx2 - cx1, cy2 - cy1)
+            g_step = 20 if span <= 160 else (50 if span <= 400 else 100)
+            crop = _vision_draw_grid(crop, step=g_step, origin_norm=(cx1, cy1), size_norm=(cx2 - cx1, cy2 - cy1))
+        return crop
+
+    safe_builtins = {
+        "__import__": safe_import,
+        "abs": abs,
+        "all": all,
+        "any": any,
+        "bool": bool,
+        "chr": chr,
+        "dict": dict,
+        "divmod": divmod,
+        "enumerate": enumerate,
+        "filter": filter,
+        "float": float,
+        "frozenset": frozenset,
+        "int": int,
+        "isinstance": isinstance,
+        "len": len,
+        "list": list,
+        "map": map,
+        "max": max,
+        "min": min,
+        "ord": ord,
+        "pow": pow,
+        "print": safe_print,
+        "range": range,
+        "reversed": reversed,
+        "round": round,
+        "set": set,
+        "sorted": sorted,
+        "str": str,
+        "sum": sum,
+        "tuple": tuple,
+        "zip": zip,
+        "ValueError": ValueError,
+        "TypeError": TypeError,
+        "KeyError": KeyError,
+        "IndexError": IndexError,
+        "ZeroDivisionError": ZeroDivisionError,
+    }
+    env: dict[str, Any] = {
+        "__builtins__": safe_builtins,
+        "math": math,
+        "statistics": statistics,
+        "json": json,
+        "re": re,
+        "colorsys": colorsys,
+        "collections": collections,
+        "itertools": itertools,
+        "heapq": heapq,
+        "width": int(width),
+        "height": int(height),
+        "bbox": bbox,
+        "image": working_img,
+        "annotations": annotations or {},
+        "geometries": geometries or {},
+        "Image": Image,
+        "ImageDraw": ImageDraw,
+        "ImageFilter": ImageFilter,
+        "ImageOps": ImageOps,
+        "ImageEnhance": ImageEnhance,
+        "ImageStat": ImageStat,
+        "ImageChops": ImageChops,
+        "show_image": show_image,
+        "crop_norm": crop_norm,
+        "draw_grid": lambda img_obj=None, step=100, origin_norm=(0.0, 0.0), size_norm=(1000.0, 1000.0): _vision_draw_grid(
+            img_obj if img_obj is not None else working_img, step=step, origin_norm=origin_norm, size_norm=size_norm
+        ),
+        "to_px": lambda xn, yn: (round(float(xn) / 1000.0 * width, 1), round(float(yn) / 1000.0 * height, 1)),
+        "to_norm": lambda xp, yp: (round(float(xp) / max(1, width) * 1000.0, 1), round(float(yp) / max(1, height) * 1000.0, 1)),
+        "mask_to_polygons": lambda mask_obj, threshold=128, min_area=16.0, simplify_eps=2.0: _vision_mask_to_polygons(
+            mask_obj, width, height, threshold=threshold, min_area=min_area, simplify_eps=simplify_eps
+        ),
+        "ellipse_polygon": _geom_ellipse_polygon,
+        "rounded_rect_polygon": _geom_rounded_rect_polygon,
+        "regular_polygon": _geom_regular_polygon,
+        "arc_points": _geom_arc_points,
+        "bezier_curve": _geom_bezier_curve,
+        "line_intersection": _geom_line_intersection,
+        "bbox_poly": lambda x1, y1, x2, y2: [(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
+    }
+    for opt_name, alias in (("numpy", "np"), ("cv2", "cv2")):
+        try:
+            env[alias] = importlib.import_module(opt_name)
+        except ImportError:
+            pass
+
+    exec(compile(tree, "<vision_python_sandbox>", "exec"), env, env)  # noqa: S102
+
+    result = env.get("result")
+    single_geom: dict[str, Any] | None = None
+    batch_geoms: dict[str, dict[str, Any]] = {}
+
+    if isinstance(result, dict):
+        if Image is not None and isinstance(result.get("preview_image"), Image.Image):
+            show_image(result["preview_image"], str(result.get("caption") or ""))
+        if isinstance(result.get("geometries"), dict):
+            for g_key, g_val in result["geometries"].items():
+                if isinstance(g_val, dict):
+                    cleaned = _clean_geometry_dict(g_val, width, height)
+                    if cleaned:
+                        batch_geoms[str(g_key)] = cleaned
+        cleaned_single = _clean_geometry_dict(result, width, height)
+        if cleaned_single:
+            single_geom = cleaned_single
+
+    stdout_text = "".join(stdout_lines).strip()[:4000]
+    if require_geometry:
+        if not single_geom:
+            raise ValueError("Geometry code must assign valid geometry to `result`")
+        return single_geom
+
+    if single_geom is None and not batch_geoms and not stdout_text and not visual_outputs:
+        raise ValueError(
+            "代码未产出任何结果：请将几何赋给 `result`（或 `result={'geometries': {...}}`），或调用 `show_image(...)` / `print(...)`"
+        )
+
+    return {
+        "geometry": single_geom,
+        "geometries": batch_geoms,
+        "stdout": stdout_text,
+        "visuals": visual_outputs,
+    }
+
+
+def execute_geometry_code(
+    code: str,
+    *,
+    width: int,
+    height: int,
+    bbox: tuple[float, float, float, float] | None = None,
+) -> dict[str, Any]:
+    """Execute an AST-verified pure-Python geometry snippet (backward-compatible entrypoint)."""
+    return execute_vision_python(
+        code, width=width, height=height, bbox=bbox, require_geometry=True
+    )
+
+
+def render_element_mask_bytes(element: dict[str, Any], width: int, height: int) -> bytes:
+    """Render a Grounding Studio element into an original-resolution binary PNG mask (white=255, black=0)."""
+    if Image is None or ImageDraw is None:
+        raise RuntimeError("Pillow is required to render binary PNG masks")
+    mask = Image.new("L", (int(width), int(height)), 0)
+    draw = ImageDraw.Draw(mask)
+    for shape in element.get("shapes") or []:
+        pts_raw = shape.get("points") or []
+        if not pts_raw:
+            continue
+        pts = [(float(p["x"]), float(p["y"])) for p in pts_raw if isinstance(p, dict) and "x" in p and "y" in p]
+        if not pts:
+            continue
+        fill_val = 0 if shape.get("operation") == "subtract" else 255
+        kind = shape.get("kind")
+        if kind == "polygon" and len(pts) >= 3:
+            draw.polygon(pts, fill=fill_val)
+        elif kind == "point":
+            px, py = pts[0]
+            r = float(shape.get("radius") or 8.0)
+            draw.ellipse((px - r, py - r, px + r, py + r), fill=fill_val)
+        elif kind == "line" and len(pts) >= 2:
+            r = float(shape.get("radius") or 3.0)
+            line_w = max(1, int(round(r * 2)))
+            draw.line(pts, fill=fill_val, width=line_w, joint="curve")
+            for px, py in pts:
+                draw.ellipse((px - r, py - r, px + r, py + r), fill=fill_val)
+        elif kind == "stroke":
+            r = float(shape.get("radius") or 20.0)
+            if len(pts) == 1:
+                px, py = pts[0]
+                draw.ellipse((px - r, py - r, px + r, py + r), fill=fill_val)
+            else:
+                draw.line(pts, fill=fill_val, width=max(1, int(round(r * 2))), joint="curve")
+                for px, py in pts:
+                    draw.ellipse((px - r, py - r, px + r, py + r), fill=fill_val)
+    buf = io.BytesIO()
+    mask.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def export_studio_dataset_bundle(
+    project_payload: dict[str, Any],
+    output_dir: Path,
+    *,
+    include_masks: bool = True,
+    create_zip: bool = True,
+) -> dict[str, Any]:
+    """Export platform-uploadable RefSeg/RefDet dataset files (annotations.json, masks/, descriptions/, dataset.zip)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    images_in = project_payload.get("images") or []
+    ann_images: list[dict[str, Any]] = []
+    mask_files: list[tuple[str, bytes]] = []
+    desc_files: list[tuple[str, str]] = []
+    desc_blocks: list[str] = []
+
+    masks_root = output_dir / "masks"
+    desc_root = output_dir / "descriptions"
+
+    for im in images_in:
+        im_id = str(im["id"])
+        im_name = str(im["name"])
+        w, h = int(im["width"]), int(im["height"])
+        desc_text = str(im.get("description") or "").strip()
+        if desc_text:
+            rel_desc = f"descriptions/{im_id}.txt"
+            desc_path = output_dir / rel_desc
+            desc_path.parent.mkdir(parents=True, exist_ok=True)
+            desc_path.write_text(desc_text + "\n", encoding="utf-8")
+            desc_files.append((rel_desc, desc_text + "\n"))
+            desc_blocks.append(f"# {im_name}\n{desc_text}")
+
+        ann_elements: list[dict[str, Any]] = []
+        for el in im.get("elements") or []:
+            el_id = str(el["id"])
+            entry: dict[str, Any] = {
+                "id": el_id,
+                "name": el["name"],
+                "color": el["color"],
+                "shapes": el["shapes"],
+            }
+            if include_masks:
+                rel_mask = f"masks/{im_id}/{el_id}.png"
+                png_bytes = render_element_mask_bytes(el, w, h)
+                mask_path = output_dir / rel_mask
+                mask_path.parent.mkdir(parents=True, exist_ok=True)
+                mask_path.write_bytes(png_bytes)
+                mask_files.append((rel_mask, png_bytes))
+                entry["mask"] = rel_mask
+            ann_elements.append(entry)
+
+        im_entry: dict[str, Any] = {
+            "id": im_id,
+            "file_name": im_name,
+            "width": w,
+            "height": h,
+            "status": im.get("status", "annotating"),
+            "description": desc_text,
+            "elements": ann_elements,
+            "expressions": im.get("expressions") or [],
+        }
+        if im.get("cost") is not None:
+            im_entry["cost"] = im["cost"]
+        ann_images.append(im_entry)
+
+    annotations_payload = {
+        "version": 1,
+        "coordinate_system": "image_pixels",
+        "task": "referring_segmentation",
+        "images": ann_images,
+    }
+    annotations_json_str = json.dumps(annotations_payload, ensure_ascii=False, indent=2) + "\n"
+    annotations_path = output_dir / "annotations.json"
+    annotations_path.write_text(annotations_json_str, encoding="utf-8")
+
+    merged_desc_text = ("\n\n---\n\n".join(desc_blocks) + "\n") if desc_blocks else ""
+    if merged_desc_text:
+        (output_dir / "descriptions.txt").write_text(merged_desc_text, encoding="utf-8")
+
+    readme_text = (
+        "Grounding Studio / Referring Detection & Segmentation Dataset\n\n"
+        "project.json: 可在 Grounding Studio 平台直接「导入」或通过 PUT /api/project 上传的完整项目（含嵌入图像）。\n"
+        "annotations.json: 图像、元素（支持 polygon / stroke / point / line）、与 9 类 Query 表达的多对多关联（含无目标/拒识空关联）。\n"
+        "masks/: 单元素原分辨率二值 PNG mask，白色(255)为前景、黑色(0)为背景。\n"
+        "descriptions/: 逐图与汇总的纯文本图像描述。\n"
+    )
+
+    zip_path: Path | None = None
+    if create_zip:
+        raw_name = str(project_payload.get("name") or "grounding-dataset").strip()
+        safe_name = re.sub(r'[\\/:*?"<>|\s]+', "-", raw_name).strip("-") or "grounding-dataset"
+        zip_path = output_dir / f"{safe_name}-refseg.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("project.json", json.dumps(project_payload, ensure_ascii=False, indent=2) + "\n")
+            zf.writestr("annotations.json", annotations_json_str)
+            zf.writestr("README.txt", readme_text)
+            if merged_desc_text:
+                zf.writestr("descriptions.txt", merged_desc_text)
+            for rel_d, txt in desc_files:
+                zf.writestr(rel_d, txt)
+            for rel_m, raw_png in mask_files:
+                zf.writestr(rel_m, raw_png)
+
+    return {
+        "annotations_json": str(annotations_path),
+        "masks_dir": str(masks_root) if include_masks else None,
+        "mask_count": len(mask_files),
+        "descriptions_dir": str(desc_root) if desc_files else None,
+        "dataset_zip": str(zip_path) if zip_path else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -774,7 +1333,7 @@ class StageTrace(BaseModel):
 class HarnessConfig(BaseModel):
     query_types: list[QueryTypeKey] | None = None
     extra_instruction: str = ""
-    max_queries: int = Field(default=10, ge=1, le=60)
+    max_queries: int = Field(default=24, ge=1, le=60)
     max_turns: int = Field(default=12, ge=2, le=30)
     max_cost_cny: float = Field(default=1.0, ge=0.01, le=50.0)
     enable_sam2: bool = True
@@ -1007,9 +1566,16 @@ def _build_agent_tools(
                 "function": {
                     "name": "run_python",
                     "description": (
-                        "在安全几何沙箱中执行纯 Python 代码合成精确轮廓/弧线/交点，返回 geometry_ref 供 upsert_annotation 直接引用。"
-                        "可用变量: width, height, bbox(像素tuple), math 及函数 ellipse_polygon, rounded_rect_polygon, regular_polygon, arc_points, bezier_curve, line_intersection, bbox_poly。"
-                        "必须把结果赋给 result（{'polygon': [...]} 或 {'points': [...], 'line_kind': 'path'} 或 {'point': (x, y)}）。"
+                        "通用 Python 视觉与几何代码工作台（自主编写代码处理图像、分析像素、生成视图或合成几何，无需受限于固定裁剪操作）。"
+                        "【坐标系注意】image/width/height 与 result 中所有几何坐标均为原图像素坐标 (0..width, 0..height)，切勿直接把 0-1000 归一化坐标写入 result；"
+                        "若需把 0-1000 归一化坐标转为像素，请调用 to_px(xn, yn)。"
+                        "内置变量：image(当前原图 PIL RGB 对象), width, height, bbox(可选像素tuple), annotations(已写标注只读快照), geometries(已有几何快照), "
+                        "Image/ImageDraw/ImageFilter/ImageOps/ImageEnhance/ImageStat/ImageChops, math, statistics, colorsys, json, re。"
+                        "内置函数：show_image(pil_img, caption) 可直接回传任意自定义裁图/坐标网格图/增强图/掩码叠加图供你肉眼检查；"
+                        "crop_norm(xmin, ymin, xmax, ymax, scale=2.0, grid=True), draw_grid(img, step=100), to_px(xn, yn), to_norm(xp, yp), "
+                        "mask_to_polygons(mask_img, threshold=128, min_area=16, simplify_eps=2.0) 可从二值掩码提取多边形轮廓；"
+                        "以及 ellipse_polygon, rounded_rect_polygon, regular_polygon, arc_points, bezier_curve, line_intersection, bbox_poly。"
+                        "输出：可仅调用 print()/show_image() 做探索分析，或给 result 赋单个几何（{'polygon'|'polygons'|'points'|'point'}）或批量几何（{'geometries': {'name1': {...}, 'name2': {...}}}）自动注册 geometry_ref。"
                     ),
                     "parameters": {
                         "type": "object",
@@ -1111,19 +1677,42 @@ def _build_agent_tools(
                     "description": (
                         "写入或修正某条 Query 的标注结果（重复调用同一 query_id 即覆盖修复）。"
                         "所有坐标为 0-1000 归一化整数（x 水平左到右，y 垂直上到下）。"
-                        "可通过 geometry_ref 引用 run_sam2、run_segment_image 或 run_python 返回的几何（文本分割每个实例一个引用）；或直接传 bbox / polygon / point / points。"
+                        "【推荐：一物多表批量绑定】同一个元素的多条不同表述（如空间、序数、状态、文本指代、基础类别等）"
+                        "可直接用 also_query_ids=['q2','q3','q4'] 在一次调用中全部绑定到同一个图元，或用 reuse_query_id（及可选 target_index）复用已有 Query 的图元，完全避免重复分割。"
+                        "几何来源支持 geometry_ref（run_python / run_sam2 / run_segment_image）或直接 bbox / polygon / point / points。"
                         "对于 no_target 拒识类，传 targets=[]。"
                     ),
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "query_id": {"type": "string"},
+                            "also_query_ids": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "推荐用于一物多表：将本次 targets 同步绑定到这些同几何类型的已规划 query_id，让同一个图元同时拥有多种表述",
+                            },
+                            "reuse_query_id": {
+                                "type": "string",
+                                "description": "可选：直接复用另一条已标注 Query 的全部目标（或配合 target_index 复用其中第 N 个目标），实现一物多表无需重复分割",
+                            },
+                            "target_index": {
+                                "type": "integer",
+                                "description": "配合顶层 reuse_query_id 使用，指定复用来源 Query 的第几个目标（0 开始）",
+                            },
                             "targets": {
                                 "type": "array",
                                 "items": {
                                     "type": "object",
                                     "properties": {
                                         "label": {"type": "string"},
+                                        "reuse_query_id": {
+                                            "type": "string",
+                                            "description": "可选：复用另一条已标注 Query 的目标几何（可配 target_index）",
+                                        },
+                                        "target_index": {
+                                            "type": "integer",
+                                            "description": "可选：指定复用 reuse_query_id 中的第几个目标（0 开始）",
+                                        },
                                         "tool": {
                                             "type": "string",
                                             "enum": [
@@ -1190,7 +1779,7 @@ def _build_agent_tools(
                                 },
                             },
                         },
-                        "required": ["query_id", "targets"],
+                        "required": ["query_id"],
                     },
                 },
             },
@@ -1251,7 +1840,7 @@ def _build_agent_system_prompt(
         )
     if cfg.enable_code_exec:
         tool_guidance.append(
-            "- 圆形/椭圆/圆角矩形/弧线/几何交点 → 调 `run_python` 写几何代码获得 `geometry_ref`（若报错可直接根据错误修正代码重试）"
+            "- **自主编程处理（优先推荐 `run_python`）**：你可以自由编写 Python 代码直接读取并处理原图像素 `image`——例如用 `draw_grid(image, step=100)` 或 `crop_norm(..., grid=True)` 加坐标尺细看细节、增强对比度/边缘、做颜色/亮度阈值分割并用 `mask_to_polygons()` 提取多边形轮廓、测量相对位置与排序、批量合成几何（`result={'geometries': {...}}`）、并通过 `show_image(img, caption)` 随时回传任何自定义图像给自己检查，不要局限于固定工具"
         )
     if sam2_available:
         tool_guidance.append(
@@ -1267,27 +1856,48 @@ def _build_agent_system_prompt(
         )
     if cfg.enable_crop_zoom:
         tool_guidance.append(
-            "- 小文字、精细局部部件（如灯芯、轮子、小标号）看不清时 → 先调 `crop_zoom` 裁切放大后再精标"
+            "- 若只需快速裁切放大，也可调 `crop_zoom`；需要坐标网格、图像增强或像素分析时优先直接写 `run_python`"
         )
 
-    return f"""你是一个自主闭环视觉标注 Agent（Referring Detection & Segmentation）。你拥有一组原子工具，可以在多轮循环中自主规划、调用工具、看图自查并修正错误。
+    rich_target = min(cfg.max_queries, max(12, int(cfg.max_queries * 0.75)))
+    return f"""你是一个自主闭环视觉标注 Agent（Referring Detection & Segmentation）。你拥有一组原子工具和完整的 Python 视觉代码工作台，可以在多轮循环中自主规划、编写代码分析与处理图像、调用分割工具、看图自查并修正错误。
 
 # 坐标系
-所有工具入参坐标均为 `0`–`1000` 归一化整数：`x` 水平从左到右，`y` 垂直从上到下。
+所有工具入参坐标均为 `0`–`1000` 归一化整数：`x` 水平从左到右，`y` 垂直从上到下。`run_python` 代码内使用原图像素坐标（可用 `to_px`/`to_norm` 互转）。
 
-# 允许的 Query 形式（总数 ≤ {cfg.max_queries} 条；严禁生成废弃的「外观属性」与「功能与常识推理」）
+# 允许的 Query 形式（总数上限 {cfg.max_queries} 条；严禁生成废弃的「外观属性」与「功能与常识推理」）
 {chr(10).join(spec_lines)}
+
+# 核心原则一：先定核心元素，再围绕每个元素穷举多种表述（一物多表，不是盲目多找元素！）
+- **严禁把额度浪费在找几十个互不相关的碎物体且每个只写 1 条表述！**
+- 正确做法是 **「少量核心元素 × 高密度多维表述」**：
+  1. 先精选画面中 **3–7 个最有代表性的核心实体/关键部件**（以及适用的关键几何点/线）；
+  2. **围绕每一个核心元素，尽可能穷举该元素的 3–6 条不同表述**指向这**同一个图元**！例如同一个核心元素可以同时拥有：
+     - `basic_category`（如 `"台灯"`，覆盖全部同类实例，包含该元素）
+     - 多条不同参照物的 `spatial`（如 `"床左侧床头柜上的台灯"`、`"挂画墙左下方的台灯"`）
+     - `ordinal`（如 `"从左数第一盏台灯"`、`"最高的那盏台灯"`）
+     - `state`（如 `"正在亮着灯光的台灯"` / `"放在桌面上的烧杯"`）
+     - `text_ref`（若图中有标号，如 `"小车A"` / `"试管①"`）
+  3. 再对关键物体补充 1–2 个局部 `part`（仅局部部件）与 1–2 条合理 `no_target` 拒识样本。
+- **目标密度**：总体规划约 **{rich_target}–{cfg.max_queries} 条** Query，但总图元数保持精炼，使得**核心图元平均每个对应 3 条以上不同表述（`expressions` 数量显著大于 `elements` 数量）**！
+- **零重复分割绑定**：精标一个核心元素后，直接在 `upsert_annotation` 中传 `also_query_ids=["q2", "q3", "q4"]` 一次性把它的多条表述全部绑定到**同一个图元**；若某条基础类别 Query 包含多个同类实例，单实例表述可用 `reuse_query_id="q1", target_index=0` 直接复用其中第 0 个实例。
+
+# 核心原则二：严格区分「文本指代 (`text_ref`)」与「召回文字 (`文本"xxx"`)」
+- **`text_ref`（文本指代）标注的是实体本身，不是文字！**
+  - 例如 `"小车A"`、`"小球B"`、`"试管①"`、`"开关S1"`：其中的 `A`、`B`、`①`、`S1` 只是用来定位具体哪一个物体的标号，**必须分割/框选整辆小车 / 整个小球 / 整支试管本身，严禁只框字符 `A` 或标号文字！**
+- **只有 Query 明确加上 `文本"xxx"` 时，才是召回文字本身！**
+  - 例如 `文本"A"`、`电压表的文本"U"`、`文本"100mL"`（归入 `basic_category`），此时才框选该文字区域的最小包围盒。只要 Query 中没有写 `文本"xxx"`，就绝不能只框文字本身！
 
 # 工具选择原则（由你自主判断，不要千篇一律）
 {chr(10).join(tool_guidance)}
-- `point` / `line` 直接在 `upsert_annotation` 中给出 `point` 或 `line_kind + points`；
+- `point` / `line` 直接在 `upsert_annotation` 中给出 `point` 或 `line_kind + points`（或由 `run_python` 精确计算后引用）；
 - `no_target`（无目标 / 拒识）传 `targets: []`。
 
 # 高效工作流程
 0. 每轮调用工具前，先在正文用 1–2 句简短中文说明你本轮的画面观察与计划调用的工具，便于前端流式展示你的思考与操作进展。
-1. 第 1 轮可并行调用 `save_description` 和 `plan_queries`（覆盖图中适用的多种形式，若允许 `no_target` 至少构造 1 条合理拒识样本）。
-2. 随后批量调用工具完成所有 Query 标注（同轮可并行发出多个工具调用节省轮次与成本）。
-3. 所有 Query 写完后，调用 `render_and_verify(visual_inspect=true)`：你会收到规则校验结果**以及把标注画回原图的预览图**。请仔细肉眼核查每个 `q1/q2/...` 标注是否偏位、漏框或部件框太大；发现问题就调用 `upsert_annotation`（或先 `crop_zoom`/`run_python`/`run_sam2`）修正。
+1. 第 1 轮并行调用 `save_description` 和 `plan_queries`：**先在心里锁定 3–7 个核心元素，再按「每个核心元素 3–6 条不同维度表述」规划丰富的 Query 清单**（复杂细节可先用 `run_python` 画坐标网格或放大检查）。
+2. 按需自主写 `run_python` 代码（裁图+坐标网格、像素颜色/阈值轮廓提取、几何计算、排序测量）或调用 `run_segment_image` / `run_sam2` 精标核心元素；调用 `upsert_annotation` 时积极使用 `also_query_ids` / `reuse_query_id`，一次精标即绑定该元素的全部多维表述！
+3. 所有 Query 写完后，调用 `render_and_verify(visual_inspect=true)`：检查校验结果与叠加预览图，同时核查是否满足「一物多表」与 `text_ref` 边界规则；发现偏位或表述单一就补充/修正。
 4. 确认无误后调用 `finish` 结束。最多 {cfg.max_turns} 轮，预算上限 ¥{cfg.max_cost_cny:.2f}。"""
 
 
@@ -1663,6 +2273,12 @@ class AutoLabelHarness:
                 elif fn_name in ("render_and_verify", "finish"):
                     stage_durations["verification"] += tool_ms
 
+                visual_list: list[tuple[str, str]] = []
+                if isinstance(visual_img, tuple):
+                    visual_list = [visual_img]
+                elif isinstance(visual_img, list):
+                    visual_list = [v for v in visual_img if isinstance(v, tuple) and len(v) == 2]
+
                 ok = bool(tool_out.get("ok", True))
                 result_summary = str(tool_out.get("summary") or tool_out.get("error") or ("ok" if ok else "failed"))[:180]
                 turn_tool_traces.append(
@@ -1672,7 +2288,7 @@ class AutoLabelHarness:
                         ok=ok,
                         result_summary=result_summary,
                         duration_ms=tool_ms,
-                        has_visual_feedback=visual_img is not None,
+                        has_visual_feedback=bool(visual_list),
                     )
                 )
                 tool_end_event: dict[str, Any] = {
@@ -1685,7 +2301,7 @@ class AutoLabelHarness:
                     "ok": ok,
                     "result_summary": result_summary,
                     "duration_ms": tool_ms,
-                    "has_visual_feedback": visual_img is not None,
+                    "has_visual_feedback": bool(visual_list),
                     "planned_count": len(state.planned),
                     "annotated_count": len(state.grounded),
                     "repair_count": state.repair_count,
@@ -1704,10 +2320,14 @@ class AutoLabelHarness:
                         for q in state.planned.values()
                     ]
                 if fn_name == "upsert_annotation" and ok:
-                    tool_end_event["query_id"] = str(args.get("query_id") or "").strip()
+                    primary_qid = str(args.get("query_id") or "").strip()
+                    bound_qids = tool_out.get("bound_query_ids")
+                    tool_end_event["query_id"] = primary_qid
+                    if isinstance(bound_qids, list) and bound_qids:
+                        tool_end_event["annotated_query_ids"] = bound_qids
                     tool_end_event["is_repair"] = state.repair_count > prev_repair_count
-                if visual_img is not None:
-                    tool_end_event["visual_preview"] = visual_img[1]
+                if visual_list:
+                    tool_end_event["visual_preview"] = visual_list[-1][1]
                 await emit(tool_end_event)
 
                 messages.append(
@@ -1717,8 +2337,9 @@ class AutoLabelHarness:
                         "content": json.dumps(tool_out, ensure_ascii=False),
                     }
                 )
-                if visual_img is not None and len(visual_attachments) < 3:
-                    visual_attachments.append(visual_img)
+                for vis_item in visual_list:
+                    if len(visual_attachments) < 6:
+                        visual_attachments.append(vis_item)
 
             # Deliver cropped zoom or rendered overlay preview as multimodal user observation
             if visual_attachments:
@@ -1993,43 +2614,143 @@ class AutoLabelHarness:
             if not code:
                 return {"ok": False, "error": "code 不能为空"}, None
             px_box = norm_box_to_px(args.get("bbox"))
+            pil_img = None
+            if Image is not None:
+                raw_bytes = image.decode_bytes()
+                if raw_bytes:
+                    try:
+                        pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                    except Exception:
+                        pil_img = None
+            ann_snapshot = {
+                qid: {
+                    "query": q.query,
+                    "category": q.category,
+                    "query_type": q.query_type,
+                    "targets": [
+                        {
+                            "label": t.label,
+                            "geometry": t.geometry,
+                            "bbox": t.bbox,
+                            "point": t.point,
+                            "points": t.points,
+                            "polygons": t.polygons,
+                        }
+                        for t in state.grounded.get(qid, [])
+                    ],
+                }
+                for qid, q in state.planned.items()
+            }
+            geom_snapshot = {
+                ref_k: {
+                    k: v
+                    for k, v in rec.items()
+                    if k in ("tool", "bbox", "point", "points", "line_kind", "polygons")
+                }
+                for ref_k, rec in state.geometry_store.items()
+            }
             try:
-                geom = execute_geometry_code(
-                    code, width=image.width, height=image.height, bbox=px_box
+                exec_out = execute_vision_python(
+                    code,
+                    width=image.width,
+                    height=image.height,
+                    bbox=px_box,
+                    pil_image=pil_img,
+                    annotations=ann_snapshot,
+                    geometries=geom_snapshot,
+                    require_geometry=False,
                 )
             except Exception as exc:
                 return (
                     {
                         "ok": False,
-                        "error": f"几何代码执行失败：{exc}。请修正代码后重试，或改用其他标注方式。",
+                        "error": f"Python 代码执行失败：{exc}。请修正代码后重试，或改用其他标注方式。",
                     },
                     None,
                 )
-            ref = state.put_geometry(
-                "geom",
-                {
-                    "tool": "code_exec",
-                    "code": code,
-                    "bbox": px_box,
-                    **geom,
-                },
-            )
-            summary_parts: list[str] = [f"geometry_ref={ref}"]
-            if "polygons" in geom:
-                verts = sum(len(p) for p in geom["polygons"])
-                summary_parts.append(f"{len(geom['polygons'])} polygon ({verts} 顶点)")
-            if "points" in geom:
-                summary_parts.append(f"line ({len(geom['points'])} 点)")
-            if "point" in geom:
-                summary_parts.append(f"point {geom['point']}")
-            return (
-                {
-                    "ok": True,
-                    "geometry_ref": ref,
-                    "summary": "代码执行成功：" + "，".join(summary_parts),
-                },
-                None,
-            )
+
+            def _geom_norm_bbox(g_dict: dict[str, Any]) -> dict[str, int] | None:
+                pts_all: list[tuple[float, float]] = []
+                if "point" in g_dict and g_dict["point"] is not None:
+                    pts_all.append(tuple(g_dict["point"]))
+                if "points" in g_dict and g_dict["points"]:
+                    pts_all.extend(tuple(p) for p in g_dict["points"])
+                if "polygons" in g_dict and g_dict["polygons"]:
+                    for poly in g_dict["polygons"]:
+                        pts_all.extend(tuple(p) for p in poly)
+                if not pts_all:
+                    return None
+                xs = [p[0] for p in pts_all]
+                ys = [p[1] for p in pts_all]
+                return {
+                    "xmin": round(min(xs) / image.width * 1000),
+                    "ymin": round(min(ys) / image.height * 1000),
+                    "xmax": round(max(xs) / image.width * 1000),
+                    "ymax": round(max(ys) / image.height * 1000),
+                }
+
+            payload_out: dict[str, Any] = {"ok": True}
+            summary_parts: list[str] = []
+
+            single_geom = exec_out.get("geometry")
+            if isinstance(single_geom, dict) and single_geom:
+                ref = state.put_geometry(
+                    "geom",
+                    {
+                        "tool": "code_exec",
+                        "code": code,
+                        "bbox": px_box,
+                        **single_geom,
+                    },
+                )
+                payload_out["geometry_ref"] = ref
+                nb = _geom_norm_bbox(single_geom)
+                if nb is not None:
+                    payload_out["bbox_norm"] = nb
+                summary_parts.append(f"geometry_ref={ref}")
+                if "polygons" in single_geom:
+                    verts = sum(len(p) for p in single_geom["polygons"])
+                    summary_parts.append(f"{len(single_geom['polygons'])} polygon ({verts} 顶点)")
+                if "points" in single_geom:
+                    summary_parts.append(f"line ({len(single_geom['points'])} 点)")
+                if "point" in single_geom:
+                    summary_parts.append(f"point {single_geom['point']}")
+
+            batch_geoms = exec_out.get("geometries") or {}
+            if batch_geoms:
+                refs_map: dict[str, str] = {}
+                bboxes_norm: dict[str, dict[str, int]] = {}
+                for g_name, g_val in batch_geoms.items():
+                    refs_map[g_name] = state.put_geometry(
+                        "geom",
+                        {
+                            "tool": "code_exec",
+                            "code": code,
+                            "bbox": px_box,
+                            **g_val,
+                        },
+                    )
+                    nb = _geom_norm_bbox(g_val)
+                    if nb is not None:
+                        bboxes_norm[g_name] = nb
+                payload_out["geometry_refs"] = refs_map
+                if bboxes_norm:
+                    payload_out["geometry_bboxes_norm"] = bboxes_norm
+                summary_parts.append(f"批量注册 {len(refs_map)} 个几何 ({', '.join(f'{k}={v}' for k, v in list(refs_map.items())[:4])})")
+
+            stdout_text = exec_out.get("stdout") or ""
+            if stdout_text:
+                payload_out["stdout"] = stdout_text
+                summary_parts.append(f"stdout({len(stdout_text)}字)")
+
+            visuals: list[tuple[str, str]] = exec_out.get("visuals") or []
+            if visuals:
+                payload_out["visual_count"] = len(visuals)
+                summary_parts.append(f"回传 {len(visuals)} 张视觉图")
+
+            payload_out["summary"] = "Python 执行成功：" + ("，".join(summary_parts) if summary_parts else "ok")
+            visual_ret: Any = visuals[0] if len(visuals) == 1 else (visuals if visuals else None)
+            return payload_out, visual_ret
 
         if name == "run_segment_image":
             if not cfg.enable_segment_image or segment_image is None:
@@ -2142,22 +2863,89 @@ class AutoLabelHarness:
                     "error": f"未知 query_id={qid}，请先在 plan_queries 中登记。",
                 }, None
             spec = QUERY_SPEC_BY_KEY[q.query_type]
-            raw_targets = args.get("targets")
-            if not isinstance(raw_targets, list):
-                return {"ok": False, "error": "targets 必须是数组"}, None
+            raw_also = args.get("also_query_ids")
+            extra_qids: list[str] = []
+            if raw_also is not None:
+                if not isinstance(raw_also, list):
+                    return {"ok": False, "error": "also_query_ids 必须是 query_id 字符串数组"}, None
+                for item in raw_also:
+                    eqid = str(item or "").strip()
+                    if not eqid or eqid == qid or eqid in extra_qids:
+                        continue
+                    eq = state.planned.get(eqid)
+                    if eq is None:
+                        return {"ok": False, "error": f"also_query_ids 中存在未规划的 query_id={eqid}"}, None
+                    if QUERY_SPEC_BY_KEY[eq.query_type].geometry != spec.geometry:
+                        return {
+                            "ok": False,
+                            "error": f"also_query_ids 中的 {eqid}({eq.category}) 与 {qid}({q.category}) 几何类型不一致",
+                        }, None
+                    extra_qids.append(eqid)
 
-            if qid in state.grounded:
+            top_reuse_qid = str(args.get("reuse_query_id") or "").strip()
+            raw_targets = args.get("targets")
+
+            all_qids = [qid, *extra_qids]
+            if any(target_qid in state.grounded for target_qid in all_qids):
                 state.repair_count += 1
 
             if spec.geometry == "none":
-                state.grounded[qid] = []
-                return {"ok": True, "summary": f"{qid}（拒识）已写入空目标 []"}, None
+                for target_qid in all_qids:
+                    state.grounded[target_qid] = []
+                return {
+                    "ok": True,
+                    "bound_query_ids": all_qids,
+                    "summary": f"{','.join(all_qids)}（拒识）已写入空目标 []",
+                }, None
+
+            if top_reuse_qid and raw_targets is None:
+                raw_targets = [
+                    {
+                        "reuse_query_id": top_reuse_qid,
+                        **(
+                            {"target_index": args["target_index"]}
+                            if args.get("target_index") is not None
+                            else {}
+                        ),
+                    }
+                ]
+
+            if not isinstance(raw_targets, list):
+                return {"ok": False, "error": "targets 必须是数组（或提供 reuse_query_id）"}, None
 
             parsed: list[GroundedTarget] = []
             errors: list[str] = []
             for idx, rt in enumerate(raw_targets):
                 if not isinstance(rt, dict):
                     continue
+                reuse_qid = str(rt.get("reuse_query_id") or "").strip()
+                if reuse_qid:
+                    src_targets = state.grounded.get(reuse_qid)
+                    if not src_targets:
+                        errors.append(f"target[{idx}] 复用的来源 query_id={reuse_qid} 尚未标注或无目标")
+                        continue
+                    t_idx_raw = rt.get("target_index")
+                    if t_idx_raw is not None:
+                        try:
+                            t_idx = int(t_idx_raw)
+                        except (TypeError, ValueError):
+                            errors.append(f"target[{idx}] target_index 必须是整数")
+                            continue
+                        if not (0 <= t_idx < len(src_targets)):
+                            errors.append(f"target[{idx}] target_index={t_idx} 超出 {reuse_qid} 目标数({len(src_targets)})")
+                            continue
+                        chosen_list = [src_targets[t_idx]]
+                    else:
+                        chosen_list = list(src_targets)
+                    compatible = [t.model_copy(deep=True) for t in chosen_list if t.geometry == spec.geometry]
+                    if not compatible:
+                        errors.append(f"target[{idx}] 复用的 {reuse_qid} 几何类型与 {q.category} 不匹配")
+                        continue
+                    if isinstance(rt.get("label"), str) and rt["label"].strip() and len(compatible) == 1:
+                        compatible[0].label = rt["label"].strip()
+                    parsed.extend(compatible)
+                    continue
+
                 label = str(rt.get("label") or q.query).strip()
                 reason = str(rt.get("tool_reason") or "").strip()
                 gref = str(rt.get("geometry_ref") or "").strip()
@@ -2310,12 +3098,21 @@ class AutoLabelHarness:
                     "error": f"{qid} 未能写入有效目标：" + "; ".join(errors or ["targets 为空"]),
                 }, None
 
-            state.grounded[qid] = parsed
+            for target_qid in all_qids:
+                state.grounded[target_qid] = (
+                    parsed if target_qid == qid else [t.model_copy(deep=True) for t in parsed]
+                )
+            bound_desc = (
+                f"{qid} 等 {len(all_qids)} 条表述（{','.join(all_qids)}）"
+                if len(all_qids) > 1
+                else f"{qid}({q.category})"
+            )
             return (
                 {
                     "ok": True,
+                    "bound_query_ids": all_qids,
                     "warnings": errors,
-                    "summary": f"{qid}({q.category}) 已写入 {len(parsed)} 个目标（{','.join(t.executed_tool for t in parsed)}）",
+                    "summary": f"{bound_desc} 已绑定 {len(parsed)} 个目标（{','.join(t.executed_tool for t in parsed)}）",
                 },
                 None,
             )
@@ -2509,6 +3306,50 @@ class AutoLabelHarness:
             if (apply_drop and cfg.drop_failed)
             else grounded
         )
+        # Check text_ref misuse: literal text recall requires 文本"xxx" under basic_category
+        for g in kept:
+            if g.query_type == "text_ref" and (
+                re.search(r'文本\s*["“\'「]', g.query) or g.query.strip().startswith(("文本", "文字", "字符"))
+            ):
+                issues.append(
+                    VerificationIssue(
+                        query_id=g.query_id,
+                        query=g.query,
+                        severity="warning",
+                        code="TEXT_REF_MISUSED_FOR_LITERAL_TEXT",
+                        message="文本指代(text_ref)用于通过标号定位实体对象本身（如“小车A”标小车）；若要召回文字本身，请归类为 basic_category 并写作 文本\"xxx\"",
+                    )
+                )
+
+        # Non-blocking richness check: ensure core elements have multiple diverse expressions (一物多表)
+        if (
+            cfg.max_queries >= 12
+            and len(state.active_keys) >= 3
+            and len(kept) > 0
+            and not apply_drop
+        ):
+            preview_elements, preview_exprs = self._to_studio_payload(kept, 0)
+            pos_exprs = [ex for ex in preview_exprs if ex.get("elementIds")]
+            el_expr_counts: dict[str, int] = {}
+            for ex in pos_exprs:
+                for eid in ex["elementIds"]:
+                    el_expr_counts[eid] = el_expr_counts.get(eid, 0) + 1
+            n_el = len(preview_elements)
+            n_pos = len(pos_exprs)
+            multi_el = sum(1 for c in el_expr_counts.values() if c >= 2)
+            if n_el >= 1 and (n_pos / n_el < 1.8 or multi_el == 0):
+                issues.append(
+                    VerificationIssue(
+                        query_id="global",
+                        query="一物多表丰富度检查",
+                        severity="warning",
+                        code="LOW_EXPRESSIONS_PER_ELEMENT",
+                        message=(
+                            f"当前 {n_el} 个图元仅对应 {n_pos} 条正向表述（仅 {multi_el}/{n_el} 个图元拥有≥2条表述，平均 {n_pos / n_el:.1f} 条/元素）。"
+                            "请勿盲目寻找更多碎元素，应围绕已有核心图元补充多维度表述（不同参照物的空间与方位、序数、状态、文本指代、基础类别等），并用 also_query_ids 或 reuse_query_id 绑定到同一图元"
+                        ),
+                    )
+                )
         error_count = sum(1 for i in issues if i.severity == "error")
         warning_count = sum(1 for i in issues if i.severity == "warning")
         valid_count = len([g for g in grounded if g.query_id not in failed_ids])
@@ -2625,7 +3466,12 @@ def _summarize_args(name: str, args: dict[str, Any]) -> str:
         return str(args.get("text", ""))[:100]
     if name == "upsert_annotation":
         ts = args.get("targets")
-        return f"{args.get('query_id', '')} ({len(ts) if isinstance(ts, list) else 0} 目标)"
+        also = args.get("also_query_ids")
+        also_suffix = f"+{len(also)}表" if isinstance(also, list) and also else ""
+        reuse = args.get("reuse_query_id")
+        if reuse and not isinstance(ts, list):
+            return f"{args.get('query_id', '')}{also_suffix} (复用 {reuse})"
+        return f"{args.get('query_id', '')}{also_suffix} ({len(ts) if isinstance(ts, list) else 0} 目标)"
     if name == "render_and_verify":
         return f"visual_inspect={args.get('visual_inspect', True)}"
     if name == "finish":
@@ -2651,7 +3497,7 @@ async def _run_cli() -> None:
     parser.add_argument("--preview", default="", help="Optional path to save overlay preview JPEG")
     parser.add_argument("--project-name", default="自动标注项目")
     parser.add_argument("--model", default=None, help="Override VLM model ID, e.g. gemini-4-hydrogen")
-    parser.add_argument("--max-queries", type=int, default=10)
+    parser.add_argument("--max-queries", type=int, default=24)
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--max-cost", type=float, default=1.0, help="Max RMB cost per image")
     parser.add_argument("--sam2-url", default=None)

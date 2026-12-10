@@ -16,14 +16,17 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
-PLUGIN_VERSION = "0.2.0"
+PLUGIN_VERSION = "0.4.0"
+REQUIRED_BACKEND_HELPERS = ("execute_vision_python", "export_studio_dataset_bundle")
 QUERY_TYPES = {"point", "line", "basic_category", "text_ref", "state", "spatial", "ordinal", "part", "no_target"}
 TOOLS = ("save_description", "plan_queries", "crop_zoom", "run_python", "run_sam2", "run_segment_image", "upsert_annotation", "render_and_verify", "confirm_visual_review", "finish")
 ROOT_MARKERS = ("backend/harness.py", "backend/refdet.py", "backend/segmentation.py")
@@ -72,7 +75,7 @@ def make_parser():
     init.add_argument("input")
     init.add_argument("--output-dir", required=True)
     init.add_argument("--query-types", type=query_types, default=sorted(QUERY_TYPES))
-    init.add_argument("--max-queries", type=integer_range(1, 60), default=10)
+    init.add_argument("--max-queries", type=integer_range(1, 60), default=24)
     init.add_argument("--project-name", default="Codex 自动标注项目")
     tool = subs.add_parser("tool", parents=[common])
     tool.add_argument("session")
@@ -88,11 +91,24 @@ def make_parser():
     export.add_argument("session")
     export.add_argument("--output-dir")
     export.add_argument("--allow-partial", action="store_true")
+    export.add_argument("--status", choices=("annotating", "done"), default="annotating")
+    export.add_argument("--no-masks", action="store_true", help="Skip binary PNG masks/")
+    export.add_argument("--no-zip", action="store_true", help="Skip platform uploadable *-refseg.zip")
     merge = subs.add_parser("merge", parents=[common])
     merge.add_argument("sessions", nargs="+")
     merge.add_argument("--output-dir", required=True)
     merge.add_argument("--project-name", default="Codex 批量标注项目")
     merge.add_argument("--allow-partial", action="store_true")
+    merge.add_argument("--status", choices=("annotating", "done"), default="annotating")
+    merge.add_argument("--no-masks", action="store_true", help="Skip binary PNG masks/")
+    merge.add_argument("--no-zip", action="store_true", help="Skip platform uploadable *-refseg.zip")
+    upload = subs.add_parser("upload", parents=[common])
+    upload.add_argument("source", help="Exported project.json, exported directory, or session directory/session.json")
+    upload.add_argument("--api-url", default="http://127.0.0.1:8174/api", help="Grounding Studio backend API base URL")
+    upload.add_argument("--merge-remote", action="store_true", help="Merge images into existing remote platform project instead of replacing")
+    upload.add_argument("--status", choices=("annotating", "done"), default=None,
+                        help="Override incoming image status; default preserves projects and uses annotating for sessions")
+    upload.add_argument("--allow-partial", action="store_true")
     return parser
 
 def dependencies():
@@ -119,7 +135,22 @@ def maybe_reexec(args, root, argv):
         return subprocess.run([str(interpreter), str(Path(__file__).resolve()), *argv], env={**os.environ, "GROUNDING_PLUGIN_REEXEC": "1", "PYTHONDONTWRITEBYTECODE": "1"}).returncode
     return None
 
-def load_backend(root):
+def missing_backend_helpers(backend):
+    missing = [name for name in REQUIRED_BACKEND_HELPERS if not callable(getattr(backend, name, None))]
+    # v0.3 also exposes the vision/export helpers but silently ignores fanout.
+    # Inspect the local tool schema without invoking its dispatcher or services.
+    try:
+        definitions = backend._build_agent_tools(sam2_available=False, enable_code_exec=True, enable_crop_zoom=True)
+        annotation = next(item["function"] for item in definitions if item.get("function", {}).get("name") == "upsert_annotation")
+        fanout = annotation["parameters"]["properties"]["also_query_ids"]
+        supported = fanout.get("type") == "array" and fanout.get("items", {}).get("type") == "string"
+    except (AttributeError, KeyError, TypeError, StopIteration):
+        supported = False
+    if not supported:
+        missing.append("upsert_annotation.also_query_ids")
+    return missing
+
+def load_backend(root, require_current=True):
     if not all(dependencies().values()):
         raise ValueError("Missing local dependencies; install backend/requirements.txt or use --python")
     sys.dont_write_bytecode = True
@@ -134,6 +165,9 @@ def load_backend(root):
     finally:
         refdet.load_dotenv_files = loader
     backend.load_dotenv_files = loader
+    missing = missing_backend_helpers(backend)
+    if require_current and missing:
+        raise ValueError(f"Backend incompatible with plugin {PLUGIN_VERSION}: missing {', '.join(missing)}; update the checkout or select a current --project-root")
     class ExternalLLMDisabled:
         def __getattr__(self, name):
             raise RuntimeError("External LLM access is disabled; current Codex agent chooses every tool")
@@ -275,38 +309,79 @@ def validate_args(name, args, state, cfg):
         if len(set(state.planned) | set(ids)) > cfg.max_queries:
             raise ValueError("Query count exceeds max_queries")
     elif name == "upsert_annotation":
-        query, targets = state.planned.get(args.get("query_id")), args.get("targets")
+        qid = args.get("query_id")
+        if not isinstance(qid, str) or not qid or qid != qid.strip():
+            raise ValueError("query_id must be a nonempty string without surrounding whitespace")
+        query, targets = state.planned.get(qid), args.get("targets")
+        top_reuse = args.get("reuse_query_id")
         if query is None:
             raise ValueError("Unknown query_id; first register it with plan_queries")
-        if not isinstance(targets, list):
-            raise ValueError("targets must be an array")
+        expected_geom = "none" if query.query_type == "no_target" else ("point" if query.query_type == "point" else "line" if query.query_type == "line" else "region")
+        raw_also = args.get("also_query_ids")
+        if "also_query_ids" in args:
+            if not isinstance(raw_also, list) or any(not isinstance(item, str) or not item.strip() for item in raw_also):
+                raise ValueError("also_query_ids must be an array of planned query_id strings")
+            canonical = []
+            for eqid in raw_also:
+                if eqid != eqid.strip():
+                    raise ValueError("also_query_ids must not contain leading or trailing whitespace")
+                if eqid == qid or eqid in canonical:
+                    continue
+                eq = state.planned.get(eqid)
+                if eq is None:
+                    raise ValueError("Unknown query_id in also_query_ids: " + eqid)
+                eq_geom = "none" if eq.query_type == "no_target" else ("point" if eq.query_type == "point" else "line" if eq.query_type == "line" else "region")
+                if eq_geom != expected_geom:
+                    raise ValueError("Incompatible geometry type in also_query_ids: " + eqid)
+                canonical.append(eqid)
+            args["also_query_ids"] = canonical
         if query.query_type == "no_target":
-            if targets:
+            if targets is not None and (not isinstance(targets, list) or targets):
+                raise ValueError("no_target must explicitly use targets=[]")
+            if targets is None:
                 raise ValueError("no_target must explicitly use targets=[]")
             return
+        if top_reuse is not None and targets is None:
+            targets = [{"reuse_query_id": top_reuse, **({"target_index": args["target_index"]} if "target_index" in args else {})}]
+        if not isinstance(targets, list):
+            raise ValueError("targets must be an array (or provide reuse_query_id)")
         if not targets:
             raise ValueError("Non-rejection queries require at least one target")
         expected = "point" if query.query_type == "point" else "points" if query.query_type == "line" else "polygons"
         for target in targets:
             if not isinstance(target, dict):
                 raise ValueError("Each target must be an object")
+            reuse_qid = target.get("reuse_query_id")
+            if reuse_qid:
+                src_targets = state.grounded.get(str(reuse_qid).strip())
+                if not src_targets:
+                    raise ValueError("reuse_query_id not yet annotated or empty: " + str(reuse_qid))
+                if "target_index" in target and target["target_index"] is not None:
+                    t_idx = target["target_index"]
+                    if isinstance(t_idx, bool) or not isinstance(t_idx, int) or not 0 <= t_idx < len(src_targets):
+                        raise ValueError("target_index out of range for " + str(reuse_qid))
+                    if src_targets[t_idx].geometry != expected_geom:
+                        raise ValueError("Incompatible geometry type in reuse_query_id: " + str(reuse_qid))
+                elif not any(t.geometry == expected_geom for t in src_targets):
+                    raise ValueError("Incompatible geometry type in reuse_query_id: " + str(reuse_qid))
+                continue
             ref = target.get("geometry_ref")
             if ref:
                 geometry = state.geometry_store.get(ref)
                 if geometry is None or expected not in geometry:
                     raise ValueError("Unknown or incompatible geometry_ref: " + str(ref))
             elif expected == "point" and "point" not in target:
-                raise ValueError("point Query requires point or geometry_ref")
+                raise ValueError("point Query requires point, geometry_ref, or reuse_query_id")
             elif expected == "points" and (not isinstance(target.get("points"), list) or len(target["points"]) < 2):
-                raise ValueError("line Query requires at least two points or geometry_ref")
+                raise ValueError("line Query requires at least two points, geometry_ref, or reuse_query_id")
             elif expected == "polygons" and "bbox" not in target and (not isinstance(target.get("polygon"), list) or len(target["polygon"]) < 3):
-                raise ValueError("Region Query requires bbox, polygon >=3 vertices or geometry_ref")
+                raise ValueError("Region Query requires bbox, polygon >=3 vertices, geometry_ref, or reuse_query_id")
             if "line_kind" in target and target["line_kind"] not in ("segment", "line", "path"):
                 raise ValueError("line_kind must be segment, line or path")
     elif name == "crop_zoom" and "bbox" not in args:
         raise ValueError("crop_zoom requires bbox")
     elif name == "run_python" and (not isinstance(args.get("code"), str) or not args["code"].strip()):
-        raise ValueError("run_python requires nonempty code assigning result")
+        raise ValueError("run_python requires nonempty Python code")
     elif name == "render_and_verify" and args.get("visual_inspect", True) is not True:
         raise ValueError("This workflow requires visual_inspect=true")
     elif name == "run_segment_image" and (not isinstance(args.get("text"), str) or not 1 <= len(args["text"].strip()) <= 4096):
@@ -322,7 +397,7 @@ def local_asset(folder, relative):
 
 def assess(session, state, runtime, cfg, folder):
     before = encode_state(state)["grounded"]
-    _, report = runtime._verify_deterministic(state, cfg, apply_drop=False)
+    verified, report = runtime._verify_deterministic(state, cfg, apply_drop=False)
     changed = before != encode_state(state)["grounded"]
     missing = sorted(set(state.planned) - set(state.grounded))
     reasons = []
@@ -340,11 +415,25 @@ def assess(session, state, runtime, cfg, folder):
     if not acknowledged: reasons.append("visual_review_acknowledgement_required")
     if not state.finished: reasons.append("finish_required")
     complete = not reasons
+    # Use the same shape deduplication as Studio: fanout aliases should count as
+    # several expressions for one element rather than repeated segmentation.
+    explicit = [query for query in verified if query.query_id in state.grounded]
+    elements, expressions = runtime._to_studio_payload(explicit, cfg.color_offset)
+    counts = {element["id"]: 0 for element in elements}
+    positives = [expression for expression in expressions if expression["elementIds"]]
+    for expression in positives:
+        for eid in set(expression["elementIds"]):
+            counts[eid] += 1
+    richness = {"element_count": len(elements), "positive_expression_count": len(positives),
+                "shared_element_count": sum(count >= 2 for count in counts.values()),
+                "expressions_per_element": round(sum(counts.values()) / len(elements), 3) if elements else 0.0,
+                "expression_counts": sorted(counts.values(), reverse=True)}
     return {"primary_model": "current_agent", "external_llm_required": False, "classification": "complete" if complete else "needs_review",
             "complete": complete, "semantic_review_required": not complete, "finished": state.finished,
             "content_revision": revision, "preview_revision": session.get("preview_revision"), "visual_review_acknowledged": acknowledged,
             "missing_query_ids": missing, "planned_count": len(state.planned), "annotated_count": len(state.grounded),
-            "verification": report.model_dump(), "reasons": reasons, "visual_path": str(preview) if preview else None}
+            "verification": report.model_dump(), "richness": richness,
+            "reasons": reasons, "visual_path": str(preview) if preview else None}
 
 async def initialize(args, backend):
     source, folder = resolve_path(args.input), resolve_path(args.output_dir)
@@ -370,7 +459,7 @@ async def initialize(args, backend):
 
 async def execute_tool(args, path, session, backend, runtime):
     if session["state"].get("finished"): raise ValueError("Session is finished; only review/export/merge are allowed")
-    name, original, visual_path, values = args.name, copy.deepcopy(session), None, {}
+    name, original, visual_path, visual_paths, values = args.name, copy.deepcopy(session), None, [], {}
     state, cfg = decode_state(session["state"], backend), config(session, backend)
     try:
         if args.args_file: values = read_json(resolve_path(args.args_file))
@@ -411,6 +500,15 @@ async def execute_tool(args, path, session, backend, runtime):
             # ones as warnings. A persistent agent action must be all-or-nothing.
             if name == "upsert_annotation" and result.get("warnings"):
                 raise ValueError("No targets written; fix all target diagnostics: " + "; ".join(map(str, result["warnings"])))
+            if name == "upsert_annotation" and result.get("ok", True) and "also_query_ids" in values:
+                expected_ids = [values["query_id"], *values["also_query_ids"]]
+                bound = result.get("bound_query_ids")
+                primary_targets = state.grounded.get(expected_ids[0])
+                actual = encode_state(state)["grounded"]
+                if bound != expected_ids or primary_targets is None or any(
+                    qid not in actual or actual[qid] != actual[expected_ids[0]] for qid in expected_ids
+                ):
+                    raise ValueError("No annotations written: backend did not atomically bind all requested also_query_ids; update the backend checkout")
             if result.get("ok", True) and name in ("save_description", "plan_queries", "upsert_annotation"):
                 if name == "plan_queries":
                     for key, item in state.planned.items():
@@ -420,12 +518,21 @@ async def execute_tool(args, path, session, backend, runtime):
                 if before_geometry != encode_state(state)["grounded"]: invalidate(session, state)
                 session["visual_ack"], session["preview_revision"] = None, None
                 session["latest_verification"] = runtime._verify_deterministic(state, cfg, apply_drop=False)[1].model_dump()
-            if visual is not None:
+            visual_items = []
+            if isinstance(visual, tuple) and len(visual) == 2:
+                visual_items = [visual]
+            elif isinstance(visual, list):
+                visual_items = [item for item in visual if isinstance(item, tuple) and len(item) == 2]
+            if visual_items:
                 visuals = path.parent / "visuals"
                 visuals.mkdir(exist_ok=True)
-                kind = "preview" if name == "render_and_verify" else "crop"
-                visual_path = visuals / f"{kind}-r{session['content_revision']}-e{len(session['events']) + 1}.jpg"
-                visual_path.write_bytes(base64.b64decode(visual[1].split(",", 1)[1]))
+                kind = "preview" if name == "render_and_verify" else ("py" if name == "run_python" else "crop")
+                for v_idx, (v_cap, v_url) in enumerate(visual_items, start=1):
+                    suffix_idx = f"-{v_idx}" if len(visual_items) > 1 else ""
+                    saved_path = visuals / f"{kind}-r{session['content_revision']}-e{len(session['events']) + 1}{suffix_idx}.jpg"
+                    saved_path.write_bytes(base64.b64decode(v_url.split(",", 1)[1]))
+                    visual_paths.append((v_cap, saved_path))
+                visual_path = visual_paths[-1][1]
                 if name == "render_and_verify":
                     session["latest_preview"] = str(visual_path.relative_to(path.parent))
                     if result.get("ok", True): session["preview_revision"] = session["content_revision"]
@@ -440,30 +547,39 @@ async def execute_tool(args, path, session, backend, runtime):
              "ok": bool(result.get("ok", True)), "result": result, "content_revision": session["content_revision"],
              "preview_revision": session.get("preview_revision"), "timestamp": time.time()}
     if visual_path: event["visual_path"] = str(visual_path.relative_to(path.parent))
+    if len(visual_paths) > 1:
+        event["visual_paths"] = [{"caption": cap, "path": str(vp.relative_to(path.parent))} for cap, vp in visual_paths]
     session["events"].append(event)
     atomic_json(path, session)
     response = {"ok": event["ok"], "result": result, "session": str(path), "content_revision": session["content_revision"],
                 "preview_revision": session.get("preview_revision"), "primary_model": "current_agent"}
     if visual_path: response["visual_path"] = str(visual_path)
+    if visual_paths:
+        response["visual_paths"] = [{"caption": cap, "path": str(vp)} for cap, vp in visual_paths]
     return response, 0 if event["ok"] else 2
 
-def image_record(state, runtime, cfg):
+def image_record(state, runtime, cfg, status="annotating"):
     # Verification filters targets on temporary GroundedQuery wrappers. Export
     # those returned wrappers, rather than the unfiltered persistent state.
     verified, _ = runtime._verify_deterministic(state, cfg.model_copy(update={"drop_failed": True}), apply_drop=True)
     verified = [query for query in verified if query.query_id in state.grounded]
     elements, expressions = runtime._to_studio_payload(verified, cfg.color_offset)
     return {"id": state.image.image_id, "name": state.image.name, "src": state.image.data_url, "width": state.image.width, "height": state.image.height,
-            "status": "annotating", "description": state.description.to_plain_text(state.image.name) if state.description else "", "elements": elements, "expressions": expressions}
+            "status": status, "description": state.description.to_plain_text(state.image.name) if state.description else "", "elements": elements, "expressions": expressions}
 
-def export_session(path, session, state, runtime, cfg, output, allow_partial):
+def export_session(path, session, state, runtime, cfg, output, allow_partial, backend, *, status="annotating", include_masks=True, create_zip=True):
     report = assess(session, state, runtime, cfg, path.parent)
+    require_session_status(report, status)
     if not report["complete"] and not allow_partial:
         raise ValueError("Session incomplete; finish first or explicitly use --allow-partial: " + ", ".join(report["reasons"]))
     output.mkdir(parents=True, exist_ok=True)
-    record = image_record(state, runtime, cfg)
-    atomic_json(output / "project.json", {"version": 1, "name": session["project_name"], "images": [record]})
+    record = image_record(state, runtime, cfg, status=status)
+    project_payload = {"version": 1, "name": session["project_name"], "images": [record]}
+    atomic_json(output / "project.json", project_payload)
     (output / "description.txt").write_text(record["description"] + "\n", encoding="utf-8")
+    bundle = backend.export_studio_dataset_bundle(
+        project_payload, output, include_masks=include_masks, create_zip=create_zip
+    )
     atomic_json(output / "trace.json", {"plugin_version": PLUGIN_VERSION, "primary_model": "current_agent",
                 "image": {key: value for key, value in session["state"]["image"].items() if key != "data_url"}, "review": report, "events": session["events"]})
     preview = local_asset(path.parent, session.get("latest_preview"))
@@ -475,19 +591,127 @@ def export_session(path, session, state, runtime, cfg, output, allow_partial):
         # Reusing an output directory must not pair today's geometry with a
         # previous revision's overlay. Original visuals remain in tool history.
         target.unlink()
-    return {"ok": True, "primary_model": "current_agent", "classification": report["classification"], "output_dir": str(output), "project_json": str(output / "project.json"), "preview_exported": preview_current, "review": report}
+    return {
+        "ok": True,
+        "primary_model": "current_agent",
+        "classification": report["classification"],
+        "output_dir": str(output),
+        "project_json": str(output / "project.json"),
+        "annotations_json": bundle["annotations_json"],
+        "masks_dir": bundle["masks_dir"],
+        "mask_count": bundle["mask_count"],
+        "dataset_zip": bundle["dataset_zip"],
+        "preview_exported": preview_current,
+        "review": report,
+    }
+
+
+def require_session_status(report, status):
+    if status == "done" and not report["complete"]:
+        raise ValueError("Incomplete local sessions cannot use --status done, including with --allow-partial; finish the session or use --status annotating")
+
+def platform_project_url(raw):
+    try:
+        parsed = urlsplit(raw.strip())
+        valid = parsed.scheme in ("http", "https") and bool(parsed.hostname)
+        parsed.port  # Reject malformed ports before any network request.
+    except (AttributeError, ValueError) as exc:
+        raise ValueError("--api-url must be a valid HTTP(S) origin or /api base URL") from exc
+    if not valid or parsed.query or parsed.fragment:
+        raise ValueError("--api-url must be an HTTP(S) origin or /api base URL without query or fragment")
+    path = parsed.path.rstrip("/")
+    components = [component.lower() for component in path.split("/") if component]
+    if any(left == right == "api" for left, right in zip(components, components[1:])):
+        raise ValueError("--api-url contains a repeated /api/api path; provide the origin or a single /api base")
+    if not path:
+        path = "/api/project"
+    elif path.endswith("/api"):
+        path += "/project"
+    elif not path.endswith("/api/project"):
+        raise ValueError("--api-url path must end in /api (or /api/project), or be empty for the server origin")
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+async def upload_to_platform(args, backend, runtime):
+    import httpx
+    main_mod = importlib.import_module("main")
+
+    project_url = platform_project_url(args.api_url)
+    src = resolve_path(args.source)
+    if src.is_dir():
+        src = src / ("session.json" if (src / "session.json").is_file() else "project.json")
+    raw_doc = read_json(src)
+    if isinstance(raw_doc, dict) and raw_doc.get("primary_model") == "current_agent" and "state" in raw_doc:
+        session = load_session(src)
+        state, cfg = decode_state(session["state"], backend), config(session, backend)
+        report = assess(session, state, runtime, cfg, src.parent)
+        status = args.status or "annotating"
+        require_session_status(report, status)
+        if not report["complete"] and not args.allow_partial:
+            raise ValueError("Session incomplete; finish first or use --allow-partial")
+        project_payload = {"version": 1, "name": session["project_name"], "images": [image_record(state, runtime, cfg, status=status)]}
+    else:
+        project_payload = copy.deepcopy(raw_doc)
+        if args.status is not None and isinstance(project_payload, dict) and isinstance(project_payload.get("images"), list):
+            for image in project_payload["images"]:
+                if isinstance(image, dict):
+                    image["status"] = args.status
+
+    validated = main_mod.Project.model_validate(project_payload)
+    payload_dict = json.loads(validated.model_dump_json())
+
+    async with httpx.AsyncClient(timeout=60) as client:
+        if args.merge_remote:
+            get_resp = await client.get(project_url)
+            if get_resp.status_code == 200:
+                remote = json.loads(main_mod.Project.model_validate(get_resp.json()).model_dump_json())
+                existing_images = remote["images"]
+                incoming_by_id = {im["id"]: im for im in payload_dict["images"]}
+                merged_images = [incoming_by_id.pop(im["id"], im) for im in existing_images]
+                merged_images.extend(incoming_by_id.values())
+                payload_dict = {
+                    "version": 1,
+                    "name": remote.get("name") or payload_dict["name"],
+                    "images": merged_images,
+                }
+                main_mod.Project.model_validate(payload_dict)
+            elif get_resp.status_code != 404:
+                get_resp.raise_for_status()
+
+        put_resp = await client.put(project_url, json=payload_dict)
+        put_resp.raise_for_status()
+        body = put_resp.json()
+
+    return {
+        "ok": True,
+        "uploaded": True,
+        "api_url": project_url,
+        "project_name": payload_dict["name"],
+        "images": len(payload_dict["images"]),
+        "merged_remote": bool(args.merge_remote),
+        "backend_response": body,
+        "primary_model": "current_agent",
+    }, 0
 
 async def execute(args, root):
     if args.command == "check":
         deps, ready = dependencies(), all(dependencies().values())
+        missing, compatibility_error = [], None
         if ready:
-            try: load_backend(root)
-            except (ImportError, AttributeError): ready = False
+            try:
+                backend, _ = load_backend(root, require_current=False)
+                missing = missing_backend_helpers(backend)
+                if missing:
+                    ready = False
+                    compatibility_error = "Update the backend checkout or select a current --project-root; missing " + ", ".join(missing)
+            except (ImportError, AttributeError, ValueError) as exc:
+                ready, compatibility_error = False, str(exc)
         return {"ready": ready, "project_root": str(root), "dependencies": deps, "primary_model": "current_agent", "external_llm_required": False,
+                "backend_compatible": ready, "missing_backend_helpers": missing, "compatibility_error": compatibility_error,
                 "network_checked": False, "segmentation_dotenv_checked": False,
                 "optional_segmentation_in_process_env": any(bool(os.environ.get(key, "").strip()) for key in ("SGLANG_URL", "SAM_SERVICE_URL", "SEGMENT_IMAGE_URL"))}, 0 if ready else 2
     backend, runtime = load_backend(root)
     if args.command == "init": return await initialize(args, backend), 0
+    if args.command == "upload": return await upload_to_platform(args, backend, runtime)
     if args.command == "merge":
         images, reviews, seen = [], [], set()
         for raw in args.sessions:
@@ -495,16 +719,33 @@ async def execute(args, root):
             session = load_session(path)
             state, cfg = decode_state(session["state"], backend), config(session, backend)
             report = assess(session, state, runtime, cfg, path.parent)
+            require_session_status(report, args.status)
             if not report["complete"] and not args.allow_partial: raise ValueError(f"Incomplete session {path}; finish or use --allow-partial")
             if state.image.image_id in seen: raise ValueError("Duplicate image session in merge: " + str(path))
             seen.add(state.image.image_id)
-            images.append(image_record(state, runtime, cfg))
+            images.append(image_record(state, runtime, cfg, status=args.status))
             reviews.append({"session": str(path), **report})
         output = resolve_path(args.output_dir)
-        atomic_json(output / "project.json", {"version": 1, "name": args.project_name, "images": images})
+        project_payload = {"version": 1, "name": args.project_name, "images": images}
+        atomic_json(output / "project.json", project_payload)
         atomic_json(output / "review.json", {"primary_model": "current_agent", "sessions": reviews})
         (output / "descriptions.txt").write_text("\n\n---\n\n".join(image["description"] for image in images) + "\n", encoding="utf-8")
-        return {"ok": True, "project_json": str(output / "project.json"), "image_count": len(images), "primary_model": "current_agent"}, 0
+        bundle = backend.export_studio_dataset_bundle(
+            project_payload,
+            output,
+            include_masks=not args.no_masks,
+            create_zip=not args.no_zip,
+        )
+        return {
+            "ok": True,
+            "project_json": str(output / "project.json"),
+            "annotations_json": bundle["annotations_json"],
+            "masks_dir": bundle["masks_dir"],
+            "mask_count": bundle["mask_count"],
+            "dataset_zip": bundle["dataset_zip"],
+            "image_count": len(images),
+            "primary_model": "current_agent",
+        }, 0
     path = session_path(args.session)
     session = load_session(path)
     if args.command == "tool": return await execute_tool(args, path, session, backend, runtime)
@@ -513,7 +754,29 @@ async def execute(args, root):
         report = assess(session, state, runtime, cfg, path.parent)
         return {"session": str(path), **report}, 0 if report["complete"] else 2
     output = resolve_path(args.output_dir) if args.output_dir else path.parent
-    return export_session(path, session, state, runtime, cfg, output, args.allow_partial), 0
+    return export_session(
+        path,
+        session,
+        state,
+        runtime,
+        cfg,
+        output,
+        args.allow_partial,
+        backend,
+        status=args.status,
+        include_masks=not args.no_masks,
+        create_zip=not args.no_zip,
+    ), 0
+
+def without_inline_images(value):
+    """Keep display output compact; actual projects and upload payloads retain images."""
+    if isinstance(value, str):
+        return re.sub(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]*", "[image data omitted]", value)
+    if isinstance(value, dict):
+        return {key: without_inline_images(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [without_inline_images(item) for item in value]
+    return value
 
 def main(argv=None):
     actual = sys.argv[1:] if argv is None else argv
@@ -523,10 +786,10 @@ def main(argv=None):
         status = maybe_reexec(args, root, actual)
         if status is not None: return status
         report, status = asyncio.run(execute(args, root))
-        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+        print(json.dumps(without_inline_images(report), ensure_ascii=False, indent=2, allow_nan=False))
         return status
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc), "primary_model": "current_agent"}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps(without_inline_images({"ok": False, "error": str(exc), "primary_model": "current_agent"}), ensure_ascii=False), file=sys.stderr)
         return 2
 
 if __name__ == "__main__":

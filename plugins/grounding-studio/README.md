@@ -2,13 +2,13 @@
 
 **当前 Codex Agent 是主模型。** 加载 `$auto-label` 后，由当前 Agent 直接看图、写图像描述、规划 Query、定位目标、选择工具、查看叠加结果并修正。插件把这套流程及本地工具带到当前会话，不另行启动语言模型代理。
 
-本地工具负责持久化、裁剪、几何计算、规则校验、叠加渲染及 Studio 项目导出。SAM2 / 文本分割是可选辅助能力，目标解释与最终检查由当前 Agent 完成。
+流程先选择少量核心元素，再围绕每个元素规划多种表述，通过 `also_query_ids` 一次绑定共享几何。本地工具支持 Python 图像处理、多图预览、规则校验、叠加自检和数据集导出。默认 Query 上限为 24；SAM2 / 文本分割是可选辅助能力。
 
 ## 结构与运行方式
 
 ```text
 grounding-studio/
-├── plugin.json                      # Agent Plugins 标准入口，版本 0.2.0
+├── plugin.json                      # Agent Plugins 标准入口，版本 0.4.0
 ├── .codex-plugin/plugin.json         # Codex 兼容入口
 ├── assets/icon.svg
 └── skills/auto-label/
@@ -16,6 +16,7 @@ grounding-studio/
     ├── agents/openai.yaml
     ├── references/workflow.md       # 类别、坐标、状态与完成规则
     ├── references/commands.md       # 工具参数和 JSON 示例
+    ├── references/vision-python.md  # 视觉代码、坐标、孔洞与复用约定
     └── scripts/run.py               # 持久化本地工具入口
 ```
 
@@ -43,15 +44,16 @@ codex plugin add grounding-studio@grounding-studio-local
 
 安装后在新聊天选择 Grounding Studio 并调用 `$auto-label`。插件会复制到 Codex 缓存，使用时提供项目绝对路径或设置 `GROUNDING_STUDIO_ROOT`。更新本地插件后刷新来源、重新加载插件/新聊天，按客户端提示重启。仓库创建插件本身不会自动修改用户安装配置。
 
-版本 `0.2.0` 将原先的 `single/batch` 外部模型调用入口替换为当前 Agent 的逐步工具入口；旧的模型、预算与轮次参数不适用于本插件。
+版本 `0.4.0` 同步核心元素优先规划、`also_query_ids` 批量绑定、文本/实体边界和表达密度诊断。`check` 会核对后端是否支持新版批量绑定；返回的绑定 ID 与实际状态不一致时整次回滚，避免旧后端忽略别名后仍报成功。已有会话保留其 Query 上限。
 
 ## 使用
 
 ```text
 使用 $auto-label，由你直接标注 /data/physics 中的图片。
 Grounding Studio 项目在 /path/to/mask-labeling，输出到 /data/labels。
-仅使用 point、line、part、text_ref、no_target。
-逐图查看原图与最新叠加预览，修正后保存会话并合并项目。
+先选核心元素，再围绕每个元素生成多条有依据的表达，用 also_query_ids 一次绑定。
+文本指代标实体本身；只有显式 文本"xxx"（basic_category）才标文字区域。
+逐图查看原图与最新叠加预览，修正相关表达后保存会话并合并项目。
 ```
 
 本仓库工具入口：
@@ -64,20 +66,26 @@ npm run plugin -- init frontend/public/images/bedroom.jpg --output-dir out/bedro
 `init` 只建立会话。随后当前 Agent 通过 `tool --name ... --args-file ...` 提交自己写的描述、规划、几何和自检确认，整个语义流程在当前聊天中完成：
 
 ```text
-save_description → plan_queries → 按需定位/分割 → upsert_annotation
+save_description → 核心元素与多种表达规划 → 按需定位/分割 → 批量绑定表达
     → render_and_verify → 当前 Agent 实际看图 → 修正或 confirm_visual_review
     → finish → export
 ```
 
 ```bash
 npm run plugin -- review out/bedroom
-npm run plugin -- export out/bedroom
-npm run plugin -- merge out/image-1 out/image-2 --output-dir out/combined
+npm run plugin -- export out/bedroom --status done
+npm run plugin -- merge out/image-1 out/image-2 --output-dir out/combined --status done
+# 用户要求上传时，将项目合并到指定后端（未提及的远端图像保留）
+npm run plugin -- upload out/combined --api-url http://127.0.0.1:8174/api --merge-remote
 ```
 
-详细参数、工具 JSON、裁剪/分割、看图确认与部分结果导出见 [commands.md](skills/auto-label/references/commands.md)，类别和坐标规范见 [workflow.md](skills/auto-label/references/workflow.md)。
+详细参数见 [commands.md](skills/auto-label/references/commands.md)，流程规范见 [workflow.md](skills/auto-label/references/workflow.md)。Python 视觉输出、裁剪 mask 坐标、孔洞限制及 `reuse_query_id` 的快照语义见 [vision-python.md](skills/auto-label/references/vision-python.md)。
 
-每次修改标注会使旧预览确认失效，必须重新渲染和看图。工具只能记录当前 Agent 的检查确认，不能自动证明语义正确。产物为 Studio `project.json`、描述、当前 Agent 工具轨迹和叠加图；状态保留 `annotating`，人工审核后可从 Studio 导出训练 ZIP。
+常规复杂场景可参考 3–7 个核心元素、每个 3–6 条表述；按用户范围和总上限取舍，不强凑数量。`text_ref` 如“小车A”指小车本身，`basic_category` 的 `文本"A"` 才指字母区域。`also_query_ids` 绑定完整目标集合；多实例类别与单实例表达应通过 `target_index` 分开关联。
+
+每次修改标注会使旧预览确认失效，必须重新渲染和看图。工具只能记录当前 Agent 的确认，不能自动证明语义正确。`export` / `merge` 输出 `project.json`、`annotations.json`、原分辨率二值 PNG masks、描述和数据集 ZIP；平台界面导入使用 `project.json`，ZIP 用于数据集交付。单图目录保留轨迹与预览，合并目录的 `review.json` 引用原会话；ZIP 不包含轨迹或叠加图。
+
+完整会话可用 `--status done` 标记完成；部分结果只能保留 `annotating`。`upload` 仅在用户要求上传时执行，支持会话、项目文件或导出目录。项目文件默认保留自身状态，会话默认 `annotating`，显式 `--status` 覆盖传入图像的状态。`--merge-remote` 保留未提及的图像并替换同 ID 图像，省略则替换远端整个项目。
 
 当前 Agent 的 Token 与费用属于当前会话，脚本没有精确 usage，不生成虚构的零费用或按图预算。辅助服务的成本依据其实际计费。
 
@@ -87,4 +95,4 @@ npm run plugin -- merge out/image-1 out/image-2 --output-dir out/combined
 npm run test:plugin
 ```
 
-测试使用临时合成图片和本地工具，验证外部语言模型调用被阻止、状态持久化、坐标与项目导出、看图确认随版本失效和未完成结果处理。包格式依据 [Codex 插件构建指南](https://developers.openai.com/codex/plugins/build) 与 [Agent Plugins manifest schema](https://agent-plugins.org/schemas/1.0.0/plugin.schema.json)。
+测试使用临时合成图片与模拟 HTTP，验证主模型调用被阻止、视觉输出、共享几何、看图确认、二值 masks/孔洞、ZIP 与上传合并；不连接实际模型或平台。包格式依据 [Codex 插件构建指南](https://developers.openai.com/codex/plugins/build) 与 [Agent Plugins manifest schema](https://agent-plugins.org/schemas/1.0.0/plugin.schema.json)。

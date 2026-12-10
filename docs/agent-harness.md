@@ -66,9 +66,9 @@
 | --- | --- | --- |
 | `sam2_box` / `sam2_point` | SAM2 框分割 / 点分割 | 复杂不规则自然物体或粘连边缘（配置了 SAM2 服务时按需调用） |
 | `segment_image` | 文本分割 | 按类别或描述查找未知位置目标、多个同类实例；保留孔洞和不连通区域 |
-| `code_exec` | Python 几何代码 | 圆形/椭圆器皿、圆角矩形、正多边形、弧线、贝塞尔路径、直线精确交点 |
+| `code_exec` | Python 视觉与几何代码 | 原图像素处理、坐标网格、对比度/阈值掩码 `mask_to_polygons`、圆形/椭圆、弧线、交点与自定义 `show_image()` 回图 |
 | `vlm_polygon` | VLM 轮廓描边 | 贴合语义边界的中等多边形轮廓，或精细局部部件（`part`） |
-| `bbox_direct` | 紧致 BBox | 文本区域（`text_ref`）、矩形仪器/看板/书本等轴对齐目标 |
+| `bbox_direct` | 紧致 BBox | 显式 `文本"xxx"` 的文字最小包围盒、矩形仪器/看板/书本等轴对齐目标 |
 | `vlm_point` | VLM 点定位 | `point` 类 Query（几何顶点、交点、中心点、标注点） |
 | `vlm_line` | VLM 线定位 | `line` 类 Query（`segment` 线段 / `line` 直线 / `path` 曲线路径） |
 | `none` | 无目标 | `no_target` 拒识样本 |

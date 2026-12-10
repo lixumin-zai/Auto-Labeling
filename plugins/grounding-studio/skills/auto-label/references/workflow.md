@@ -28,16 +28,16 @@
 | --- | --- | --- |
 | `init` | 选择图片、类别和输出目录，随后实际看图 | 载入并规范 EXIF 图像，建立会话，不生成标注 |
 | `save_description` | 写摘要、关键对象、文本标号、关系 | 保存结构化描述与纯文本 |
-| `plan_queries` | 选适用类型、文本和稳定 `query_id` | 按启用类别和数量上限登记 |
-| `crop_zoom` | 选局部并查看返回图 | 裁剪放大，返回本地文件路径 |
-| `run_python` | 写规则几何代码 | 在现有 AST 几何沙箱执行，结果赋给 `result` |
+| `plan_queries` | 先选核心元素，再为每个元素写多维表达和稳定 `query_id` | 按启用类别和总数上限登记 |
+| `crop_zoom` | 可选快捷局部裁切 | 裁剪放大，返回本地文件路径（需要坐标尺/图像增强时优先用 `run_python`） |
+| `run_python` | **自主编写 Python 视觉与几何代码**（处理原图像素、画坐标网格、对比度/阈值轮廓提取、测量排序、批量几何、调用 `show_image()`） | 在项目视觉执行器中运行，返回 `stdout`、`visual_paths` 与 `geometry_ref`/`geometry_refs` |
 | `run_sam2` | 提供框或服务支持的点提示 | 调用辅助分割服务，保存几何引用 |
 | `run_segment_image` | 提供目标描述并从结果中选择实例 | 调用文本分割，保留多个轮廓和孔洞 |
-| `upsert_annotation` | 提供目标几何；重复 ID 表示修正 | 写入或覆盖 Query 标注 |
+| `upsert_annotation` | 用 `also_query_ids` 一次绑定目标集合相同的表达；用 `reuse_query_id` 选择已有目标 | 整体写入/覆盖全部绑定 Query，失败时整体回滚，返回 `bound_query_ids` |
 | `render_and_verify` | 读取诊断并实际查看叠加图 | 规则校验，输出预览路径和 `preview_revision` |
 | `confirm_visual_review` | 看过最新图后写具体检查结论 | 校验 revision 并记录确认，不能代替看图 |
 | `finish` | 确认可以交付 | 检查所有条件，不满足则拒绝完成 |
-| `review / export / merge` | 核对覆盖范围并交付 | 复核状态、导出或合并项目 |
+| `review / export / merge / upload` | 核对覆盖范围、导出平台终稿数据集或直传平台 | 复核状态、导出 `project.json`/`annotations.json`/`masks/`/`*-refseg.zip`，或 `PUT /api/project` 上传平台 |
 
 普通工具不能修改已经完成的会话。需要重新标注时创建新会话，避免把已确认产物与后续修改混在一起。
 
@@ -47,15 +47,17 @@
 | --- | --- | --- |
 | `point` | point | 明确顶点、交点、中心点或标注点 |
 | `line` | line | 至少 2 个有序点；`segment/line/path` 表示线段、直线和路径 |
-| `basic_category` | region | 覆盖该类所有匹配实例，文本可用最小包围区域 |
-| `text_ref` | region | 文字/编号对应的对象，如“小球 A”，不能默认只框字符 A |
+| `basic_category` | region | 物体类别覆盖图中全部同类实例；**只有显式加了 `文本"xxx"` 时才召回该文字本身的最小包围盒** |
+| `text_ref` | region | **通过图中文字/标号定位的具体实体对象本身**（如「小车A」标的是小车本身，A 仅用于定位具体小车，严禁只框字符 A） |
 | `state` | region | 满足指定动作、物理状态或受力状态的对象 |
 | `spatial` | region | 含明确参照物与相对方位，目标满足该关系 |
 | `ordinal` | region | 按空间顺序或同类比较明确定位目标 |
 | `part` | region | 仅部件，不包含整件物体 |
 | `no_target` | none | 图中确实不存在的合理目标；显式 `targets: []`，导出 `elementIds: []` |
 
-不使用已废弃的“外观属性”“功能与常识推理”类别。不强凑图中不适用的类别；启用拒识时可构造合理负例。分割报错、超时或无法识别不能转换成 `no_target`。
+不使用已废弃的“外观属性”“功能与常识推理”类别。**核心原则是「少量核心元素 × 一物多表」**：常规复杂场景可精选 3–7 个核心元素，围绕每个元素写出 3–6 条有图像依据的表述，在总上限内取舍；小图或用户限制范围时相应缩减。用 `also_query_ids` / `reuse_query_id` / 同一 `geometry_ref` 绑定共享几何，部件、点、线和拒识在已启用且适用时补充。分割报错或无法识别不能转换成 `no_target`。
+
+数量为上限与参考，丰富度诊断是 warning，不强制凑满 24 条或所有类型。`also_query_ids` 和 `reuse_query_id` 均保存提交时的目标快照；之后仅修正来源不会传播到其他表达。修正时重新提交受影响的全部 ID。批量绑定要求几何类型相同且语义对应同一个**完整目标集合**，不能把全部同类实例绑定给一个单实例表达；完整语义与视觉代码限制见 [vision-python.md](vision-python.md)。
 
 ## 坐标与 Mask
 
@@ -69,6 +71,8 @@
 
 辅助分割结果保留多个外轮廓和孔洞；最终 Studio 区域按 `add/subtract` 表达，不只取首个轮廓。区域有效面积默认至少 `16px²`，点在图内，线至少 2 点。`part` 占全图超过 75% 会提示 warning；即使没有 warning，也要由当前 Agent 检查是否误框整件。
 
+Python `mask_to_polygons()` 与辅助分割不同：它仅返回外轮廓，忽略孔洞。带孔区域需提供显式 `holes`；裁剪 mask 需先恢复原图坐标，不能直接将缩放局部图当作原图 mask。
+
 ## 完成条件
 
 `finish` 要求：
@@ -80,7 +84,9 @@
 
 修改描述、规划或标注后，旧预览和确认会失效，需要重新渲染并看图。只生成预览不能自动获得确认；工具记录不能证明 Agent 的感知正确，最终结论由实际看图的当前 Agent 承担。不要把确认步骤写进无人查看图像的批处理脚本。
 
-`review` 返回当前版本是否完成及缺失项，退出码 `2` 表示需要继续处理。未完成会话默认不能作为完成结果导出；用户接受部分结果时，`export --allow-partial` 保留可用标注并明确披露缺口。合并时必须传入全部预期会话并核对数量，不能只合并成功项后宣称整批完整。
+`review.richness` 报告去重图元数、正向表达数、共享图元数及每图元表达关联数，辅助检查是否围绕核心元素充分表达。`LOW_EXPRESSIONS_PER_ELEMENT` 提醒已有图元的表达偏少，`TEXT_REF_MISUSED_FOR_LITERAL_TEXT` 提醒类别/文本措辞可能混淆；两者均不阻断结束，也不能证明目标几何正确。共享目标目前仍会在叠加图中逐 Query 重绘，需结合完整关联而不是只看图上最后一个标签。
+
+`review` 返回当前版本是否完成及缺失项，退出码 `2` 表示需要继续处理。未完成会话默认不能作为完成结果导出；用户接受部分结果时，`export --allow-partial` 保留可用标注并明确披露缺口，状态保持 `annotating`，不能再用 `--status done`。合并和会话上传遵守相同规则；合并时核对全部预期图片。
 
 ## 批量与恢复
 
@@ -88,10 +94,17 @@
 
 遵守用户给出的图片范围、Query 上限与尝试限制；`max_queries` 的工具范围为 `1..60`。模型 Token 和费用属于当前 Codex 会话，脚本无法获取精确 usage，不编造预算、缓存命中率或零费用。辅助服务失败时保留进度，由当前 Agent 决定修正提示或改用直接几何。
 
-## 产物与导出
+## 产物与平台上传导出
 
-`session.json` 保存状态，`trace.json` 保存当前 Agent 的工具事件；`description.txt`、`preview.jpg` 和 `project.json` 用于交付。图像记录包含 `description/elements/expressions`，状态为 `annotating`；费用字段在不可获取时省略。
+`session.json` 保存状态，`trace.json` 保存当前 Agent 的工具事件；`export` 与 `merge` 默认一键输出**可直接上传平台的最终数据集**：
 
-`project.json` 为 Studio `version:1` 格式，Query 与元素多对多关联。导入后检查图元类型、无孤立图元、非拒识均有关联、孔洞与标号准确，再标记完成并从前端导出 RefSeg / RefDet ZIP 和 PNG masks。插件不会自动把项目写入线上服务。
+- **`<项目名>-refseg.zip`**：RefSeg / RefDet 数据集归档，内置 `project.json`、`annotations.json`、masks、描述和 `README.txt`，使用与前端数据集导出相同的结构。原分辨率二值 masks 由后端渲染，不承诺与浏览器抗锯齿像素逐点相同。
+- **`project.json`**：Studio `version:1` 便携项目（含嵌入原图、多对多关联与描述），可直接通过前端「导入」按钮上传，或运行 `upload --api-url http://127.0.0.1:8174/api [--merge-remote]` 推送到平台后端 `PUT /api/project`。
+- **`annotations.json` + `masks/` + `descriptions/`**：解包后的标准标注文件、原分辨率二值 PNG mask（`add`/`subtract` 孔洞完整渲染）与图像描述纯文本。
+- **`--status done`**：默认保留 `annotating` 以便复核，确认终稿可直接传 `--status done`。
+
+平台界面导入使用 `project.json`，ZIP 用于数据集交付。单图目录额外保留工具轨迹与当前叠加图，合并目录保存 `review.json`，逐图轨迹/预览仍在原会话；ZIP 不包含这些审查文件。重复导出时以本次返回的 ZIP 和 `annotations.json` 引用为准，目录中可能存在旧导出遗留的未引用文件。
+
+仅在用户明确要求推送时执行 `upload`。输入可为会话、项目文件或导出目录；默认保留项目文件状态，会话则默认 `annotating`，显式 `--status` 覆盖传入图像。`--merge-remote` 保留其他远端图像并替换同 ID 图像，省略则替换整个远端项目。直接上传项目文件只能验证结构，不能重新证明原会话的视觉检查。
 
 维护时核对目标项目 `backend/harness.py` 中的工具实现、`backend/segmentation.py` 与 `frontend/src/model.ts`。当前桥接依赖这些本地接口；不能将旧版外部模型 Agent 的 trace 当作本插件当前会话的看图确认。
