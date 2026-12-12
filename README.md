@@ -1,9 +1,9 @@
 # Grounding Studio
 
-面向 **Referring Detection & Segmentation（RefDet / RefSeg）** 的可视化标注与闭环自动标注平台。
+面向 **Referring Detection & Segmentation（RefDet / RefSeg）** 与 **多页细粒度题目框选（Question Detection v1.0）** 的可视化标注与闭环自动标注平台。
 
-- **前端工作台**：`React 19 + TypeScript + Vite`（Optical Lightbox 交互界面），支持 **10 类显式 Query** 标注（点、线、独立文本类别、面级多维区域与无目标拒识）、多对多关联、图片描述文本管理、Token 成本统计，以及**实时可视化 Agent 执行控制台**。
-- **数据与推理后端**：`FastAPI + SQLite + httpx`，提供持久化存储、独立 SAM / SAM 2 分割转发、**Pi-Style 闭环多轮工具调用 Agent Harness**、NDJSON 实时事件流推送及本地高并发批量自动标注入口。
+- **前端工作台**：`React 19 + TypeScript + Vite`（Optical Lightbox 交互界面），支持 **10 类显式 Query** 标注（点、线、独立文本类别、面级多维区域与无目标拒识）、**多页题目框选工作台**（支持多边形精标、双视图 Macro/Fine 拼图与一键载入 25 类仿真）、多对多关联、图片描述文本管理、Token 成本统计，以及**实时可视化 Agent 执行控制台**。
+- **数据与推理后端**：`FastAPI + SQLite + httpx`，提供持久化存储、独立 SAM / SAM 2 分割转发、**Pi-Style 闭环多轮工具调用 Agent Harness**、**5 阶段多页题目框选闭环引擎（含跨页衔接与缺页防误连）**、NDJSON 实时事件流推送及本地高并发批量自动标注入口。
 
 ---
 
@@ -13,6 +13,7 @@
 - [10 类显式 Query 标注规范](#10-类显式-query-标注规范)
 - [前端交互工作台与快捷键](#前端交互工作台与快捷键)
 - [闭环自动标注 Agent Harness](#闭环自动标注-agent-harness) → 详见 [docs/agent-harness.md](docs/agent-harness.md)
+- [多页题目框选自动标注](#多页题目框选自动标注) → 详见 [docs/question-detection.md](docs/question-detection.md)
 - [本地批量自动标注](#本地批量自动标注) → 详见 [docs/agent-harness.md](docs/agent-harness.md#7-单图-cli-与本地批量自动标注)
 - [成本统计与图片描述保存](#成本统计与图片描述保存)
 - [API 与实时流式协议](#api-与实时流式协议) → 详见 [docs/api-protocol.md](docs/api-protocol.md)
@@ -28,18 +29,20 @@
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  Frontend (React 19 + Vite, :5174)                                      │
 │  • 标注画布 (点 / 线[线段·直线·曲线] / 多边形 / 画笔 / 橡皮 / SAM 提示)     │
-│  • 10 类 Query 管理面板 + 图片描述编辑器 (.txt 导出) + 累计成本统计        │
+│  • 10 类 Query 管理面板 + 多页题框工作台 (Macro/Fine 双视图 · 关系检视器)    │
 │  • 实时 Agent 控制台 (订阅 NDJSON 流：轮次 / 工具 / 缩略图 / 预算 / 停止)  │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ /api (Vite Proxy -> :8174)
 ┌───────────────────────────────▼─────────────────────────────────────────┐
 │  Backend (FastAPI + SQLite, :8174)                                      │
-│  • /api/project            SQLite 持久化与完整性校验                      │
-│  • /api/inference/sam      独立 SAM / SAM 2 HTTP 适配转发                │
-│  • /api/harness/auto-label & /stream   Pi-Style 闭环 Agent Harness       │
+│  • /api/project                 SQLite 持久化与完整性校验                │
+│  • /api/inference/sam           独立 SAM / SAM 2 HTTP 适配转发           │
+│  • /api/harness/auto-label*     Pi-Style 闭环 RefDet/RefSeg Agent        │
 │    └─ 9 个核心工具：save_description / plan_queries / crop_zoom /        │
 │       run_python(沙箱) / run_sam2 / run_segment_image / upsert_annotation /│
 │       render_and_verify(看图自检) / finish                               │
+│  • /api/question-det/*          5 阶段多页细粒度题目框选闭环引擎         │
+│    └─ 13 类多边形 · 8 类关系 · 7 类残缺 · 滑动窗口跨页衔接 · 双视图拼图  │
 └───────────────┬──────────────────────────────────┬──────────────────────┘
                 │ OpenAI-Compatible API            │ Optional HTTP
      ┌──────────▼───────────┐            ┌─────────▼──────────┐
@@ -170,6 +173,34 @@ npm run dev
 
 ---
 
+## 多页题目框选自动标注
+
+面向 K-12 教辅、试卷与作业本多页实拍图，平台内置了完整的 **Question Detection v1.0** 标注标准与 5 阶段闭环多页自动标注引擎（[backend/question_det.py](backend/question_det.py)）：
+
+- **多边形优先 + 双字段标识**：支持任意多边形精确贴合（矩形、L 形绕排、绕图手写）；采用 `q_label`（非唯一卷面展示编号，如 `Q1` / `Q2(1)` / `Q5-1`）+ `bind_id`（全局唯一跨栏/跨页/关系绑定键）双字段体系。
+- **13 类细粒度区域 × 8 类显式关系 × 7 类残缺状态**：
+  - 将大题拆解为 `question_stem` + `sub_question`（`sub_question_of`）；
+  - 将公共题干、共用图表与完形填空拆分为 `shared_stem` / `shared_figure` / `shared_table` + 子题绑定（`uses_shared_stem` / `uses_shared_figure`）；
+  - 将学生手写解答独立拆类为 `handwritten_answer`（`handwriting_of`），教辅例题与印刷解析拆为 `example_question` + `printed_solution`（`solution_of`）；
+  - 完整覆盖并排共用图带、跨栏分离配图、跨多页长题、双页连拍、**缺页断层防误连**及 6 类残缺状态（缺头/缺尾/边缘裁切/缺引用/孤立配图/遮挡模糊）。
+- **双视图拼图与前端无缝编辑**：自动输出样例同款 **Macro 总览图**（`overview_grid.jpg`）、**Fine 细粒度多边形图**（`overview_fine_grid.jpg`）、按题拼接裁切图（`crops/`）、`questions.json` 以及可直接导入前端画布微调顶点的 `project.json`。
+
+```bash
+# 零费用导出内置 6 页 · 25 类全场景仿真测试集与双视图拼图
+npm run question-det -- --simulate --output-dir ./qdet_sim --render-crops
+
+# 对真实多页试卷目录运行 5 阶段闭环自动标注
+npm run question-det -- ./my_exam_pages \
+  --output-dir ./qdet_out \
+  --model doubao-seed-2-1-pro-260915 \
+  --max-repair-turns 2 \
+  --render-crops
+```
+
+前端画布顶部点击 **「多页题框」** 即可上传多页图片、实时查看 5 阶段流式进度与双视图拼图，或一键 **「载入 25 类全场景仿真」**。完整规范、25 类场景矩阵、校验码与 CLI/API 参数见 **[docs/question-detection.md](docs/question-detection.md)**。
+
+---
+
 ## 本地批量自动标注
 
 除 Web 界面单图实时运行外，内置了高并发本地批量脚本 [backend/batch_label.py](backend/batch_label.py)，支持**断点续跑 (`--resume`)**、**并发控制 (`--concurrency`)**、**单图与整批人民币预算护栏**，产物可直接导入前端工作台：
@@ -224,7 +255,7 @@ npm run harness -- frontend/public/images/bedroom.jpg \
 
 ## API 与实时流式协议
 
-后端提供 13 个核心接口（交互式 Swagger 文档位于 `http://127.0.0.1:8174/docs`）：
+后端提供 18 个核心接口（交互式 Swagger 文档位于 `http://127.0.0.1:8174/docs`）：
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
@@ -241,6 +272,11 @@ npm run harness -- frontend/public/images/bedroom.jpg \
 | `POST` | `/api/inference/refdet` | 单次多模态 RefDet 推理（快速基线模式） |
 | `POST` | `/api/harness/auto-label` | 运行闭环 Agent Harness，同步返回完整标注、描述、轨迹与成本 |
 | `POST` | `/api/harness/auto-label/stream` | **NDJSON 流式接口**，实时推送每轮思考、工具执行、缩略图、成本与最终结果 |
+| `GET` | `/api/question-det/schema` | 返回多页题目框选 v1.0 规范（13 类细粒度区域、8 类关系、7 类残缺） |
+| `GET` | `/api/question-det/simulation` | 零费用返回内置 6 页 · 25 类全场景仿真测试集与 Macro/Fine 双视图拼图 |
+| `POST` | `/api/question-det/validate` | 对多页题目文档执行归一化、确定性校验与可选双视图重渲 |
+| `POST` | `/api/question-det/auto-label` | 同步运行 5 阶段多页题目框选自动标注 |
+| `POST` | `/api/question-det/auto-label/stream` | **NDJSON 流式接口**，实时推送多页检测、视觉自修与跨页衔接进度及结果 |
 
 完整请求/响应协议、NDJSON 事件列表、SAM2 适配规范及全部环境变量说明请参阅 **[docs/api-protocol.md](docs/api-protocol.md)**。
 
@@ -275,27 +311,35 @@ Project (project.json)
 # 前端 TypeScript 类型检查 + Vite 生产构建
 npm run build
 
-# 后端全套契约与单元测试（SQLite、Query、两种分割协议、孔洞、重试、计费、闭环 Agent 与 NDJSON）
+# 后端全套契约与单元测试（SQLite、Query、两种分割协议、孔洞、重试、计费、闭环 Agent、NDJSON 与多页题目检测 25 类仿真）
 npm run test:api
+
+# Codex 插件全套测试（$auto-label 与 $question-det）
+npm run test:plugin
 ```
 
 ## Codex 插件
 
-自动标注流程已封装为 [Grounding Studio Codex Plugin](plugins/grounding-studio/README.md)（v0.5.0）。加载 `$auto-label` 的**当前 Codex Agent 就是主模型**，直接看图、执行 **10 类 Query（点 / 线 / 文本 / 面级指代 / 拒识）与双层多粒度召回（宏观主体 + 物体内部细粒度关键子件）× 一物多表**。插件仅封装**读取本地 `.env` 的文本分割服务（`run_segment_image`，不含 SAM）**，调用后自动回传叠加预览图供模型验收（好则保留、不好再修改），结合 Python 视觉工作台与 `also_query_ids` 完成标注、自检、masks/ZIP 导出与按需上传。仓库插件目录位于 `.agents/plugins/marketplace.json`。
+自动标注流程已封装为 [Grounding Studio Codex Plugin](plugins/grounding-studio/README.md)（v0.6.0），内置两个由**当前 Codex Agent 主导**的技能：
+
+- **`$auto-label`**：10 类 Query（点 / 线 / 文本 / 面级指代 / 拒识）与双层多粒度召回 × 一物多表，封装本地 `.env` 文本分割服务（`run_segment_image`，不含 SAM）与 Python 视觉工作台。
+- **`$question-det`**：多页细粒度多边形题目框选（13 类区域、8 类关系、7 类残缺、跨页边界对照图、Macro/Fine 双视图拼图验收与导出）。
+
+仓库插件目录位于 `.agents/plugins/marketplace.json`。
 
 ```bash
-# 检查本地工具依赖，无需 REFDET 模型配置
+# 1) $auto-label（单图/多粒度 RefDet/RefSeg）
 npm run plugin -- check --project-root .
-
-# 初始化供当前 Agent 操作的持久化会话，不自动推理
-npm run plugin -- init frontend/public/images/bedroom.jpg \
-  --output-dir out/plugin-session
-
-# 当前 Agent 通过 tool 逐步提交描述、Query、几何、自检与确认
-# 参数示例见插件说明；review 检查当前会话的完成状态
+npm run plugin -- init frontend/public/images/bedroom.jpg --output-dir out/plugin-session
 npm run plugin -- review out/plugin-session
 
-# 插件入口与审查测试
+# 2) $question-det（多页题目框选）
+npm run plugin:qdet -- check --project-root .
+npm run plugin:qdet -- init ./my_exam_pages --output-dir out/qdet-session --document-name "七下数学"
+npm run plugin:qdet -- review out/qdet-session
+npm run plugin:qdet -- export out/qdet-session --render-crops --status done
+
+# 插件全套审查测试
 npm run test:plugin
 ```
 

@@ -8,16 +8,22 @@
 
 ```text
 grounding-studio/
-├── plugin.json                      # Agent Plugins 标准入口，版本 0.5.0
+├── plugin.json                      # Agent Plugins 标准入口，版本 0.6.0
 ├── .codex-plugin/plugin.json         # Codex 兼容入口
 ├── assets/icon.svg
-└── skills/auto-label/
-    ├── SKILL.md                     # 当前 Agent 的标注流程
-    ├── agents/openai.yaml
-    ├── references/workflow.md       # 类别、坐标、状态与完成规则
-    ├── references/commands.md       # 工具参数和 JSON 示例
-    ├── references/vision-python.md  # 视觉代码、坐标、孔洞与复用约定
-    └── scripts/run.py               # 持久化本地工具入口
+└── skills/
+    ├── auto-label/                  # $auto-label：10 类 Query 多粒度 RefDet/RefSeg
+    │   ├── SKILL.md                 # 当前 Agent 的标注流程
+    │   ├── agents/openai.yaml
+    │   ├── references/workflow.md   # 类别、坐标、状态与完成规则
+    │   ├── references/commands.md   # 工具参数和 JSON 示例
+    │   ├── references/vision-python.md
+    │   └── scripts/run.py           # 持久化本地工具入口
+    └── question-det/                # $question-det：多页细粒度多边形题目框选
+        ├── SKILL.md                 # 当前 Agent 的多页题框标注流程
+        ├── agents/openai.yaml
+        ├── references/spec.md       # 13 类区域、8 类关系、7 类残缺与全工具参数示例
+        └── scripts/run.py           # 多页持久化会话、校验、Macro/Fine 渲染与导出 CLI
 ```
 
 ```text
@@ -93,6 +99,17 @@ npm run plugin -- upload out/combined --api-url http://127.0.0.1:8174/api --merg
 
 ```bash
 npm run test:plugin
+```
+
+## 多页题目框选技能 (`$question-det`, v0.6.0)
+
+除 `$auto-label` 外，插件现新增 `$question-det` 技能（`skills/question-det/`），用于多页教辅/试卷的多边形细粒度题目框选（`q_label` + `bind_id` 双字段、小题拆分、分离配图、公共题干/完形拆框绑定、手写解答拆类、例题与印刷解析、跨页衔接与缺页防误连、残缺题定标及 Macro/Fine 双视图拼图导出）：
+
+```bash
+npm run plugin:qdet -- check --project-root .
+npm run plugin:qdet -- init ./my_exam_pages --output-dir out/qdet_session --document-name "七下数学"
+npm run plugin:qdet -- review out/qdet_session
+npm run plugin:qdet -- export out/qdet_session --render-crops --status done
 ```
 
 测试使用临时合成图片与模拟 HTTP，验证主模型调用被阻止、视觉输出、共享几何、看图确认、二值 masks/孔洞、ZIP 与上传合并；不连接实际模型或平台。包格式依据 [Codex 插件构建指南](https://developers.openai.com/codex/plugins/build) 与 [Agent Plugins manifest schema](https://agent-plugins.org/schemas/1.0.0/plugin.schema.json)。

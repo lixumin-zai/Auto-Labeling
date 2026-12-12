@@ -66,6 +66,7 @@ import {
 } from "lucide-react";
 import { AnnotationCanvas } from "./AnnotationCanvas";
 import type { CanvasHandle, SamPoint } from "./AnnotationCanvas";
+import { QuestionDetModal } from "./QuestionDetModal";
 import {
   COLORS,
   QUERY_GROUPS,
@@ -119,6 +120,7 @@ type ModalName =
   | "overview"
   | "project"
   | "refdet"
+  | "question-det"
   | null;
 type History = { project: Project; past: Project[]; future: Project[] };
 
@@ -2212,6 +2214,15 @@ export default function App() {
                 <Wand2 size={14} />
                 <span>自动标注</span>
               </button>
+              <button
+                type="button"
+                className="refdet-button qdet-toolbar-button"
+                onClick={() => setModal("question-det")}
+                title="多页题目框选自动标注（跨页、跨栏、分离配图、公共题干、小题与手写细粒度多边形拆分与关系绑定）"
+              >
+                <Layers size={14} />
+                <span>多页题框</span>
+              </button>
             </div>
           </div>
 
@@ -3099,6 +3110,7 @@ export default function App() {
                     overview: "项目数据概览",
                     project: "项目设置",
                     refdet: "闭环 Agent 自动标注（Pi-Style Loop）",
+                    "question-det": "多页题目框选自动标注（Question Detection v1.0）",
                   }[modal]
                 }
               </h2>
@@ -3312,6 +3324,29 @@ export default function App() {
                   </button>
                 </div>
               </form>
+            )}
+
+            {modal === "question-det" && (
+              <QuestionDetModal
+                project={project}
+                settings={settings}
+                modelCatalog={modelCatalog}
+                defaultModel={selectedModel || settings.refdetModel || modelCatalog.default_model}
+                onApplyProject={(nextProject) => {
+                  if (!validateProject(nextProject)) {
+                    notify("导出的多页题目项目格式校验失败", true);
+                    return;
+                  }
+                  commit(() => nextProject);
+                  switchImage(nextProject.images[0].id);
+                  setSelectedId(nextProject.images[0].elements[0]?.id ?? null);
+                  notify(
+                    `已应用多页题目标注「${nextProject.name}」（共 ${nextProject.images.length} 页，可在画布继续微调多边形）`,
+                  );
+                }}
+                onClose={() => setModal(null)}
+                notify={notify}
+              />
             )}
 
             {modal === "refdet" && (

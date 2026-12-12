@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "grounding-studio",
-  "version": "0.5.0",
-  "description": "当前 Codex Agent 主导的点/线/文本/面多粒度标注、一物多表批量绑定、本地 .env 文本分割验收修正（不含 SAM）与数据集导出工作流。",
+  "version": "0.6.0",
+  "description": "当前 Codex Agent 主导的点/线/文本/面多粒度标注（$auto-label）与多页题目多边形框选关系标注（$question-det）工作流。",
   "author": {
     "name": "Grounding Studio"
   },
@@ -10,6 +10,7 @@
     "annotation",
     "refdet",
     "refseg",
+    "question-detection",
     "segmentation",
     "sam2"
   ],

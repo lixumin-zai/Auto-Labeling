@@ -23,6 +23,11 @@
 | `POST` | `/api/inference/refdet` | `application/json` | 单次多模态 RefDet 预标注推理（返回图元、Query 与成本） |
 | `POST` | `/api/harness/auto-label` | `application/json` | 运行闭环 Agent Harness，完成后一次性返回 `HarnessRunResult` |
 | `POST` | `/api/harness/auto-label/stream` | `application/x-ndjson` | 运行闭环 Agent Harness 并**逐行实时推送**过程事件与最终结果 |
+| `GET` | `/api/question-det/schema` | `application/json` | 返回多页题目框选 v1.0 规范（13 类细粒度区域、8 类关系、7 类残缺与策略默认值） |
+| `GET` | `/api/question-det/simulation` | `application/json` | 零费用返回内置 6 页 · 25 类全场景仿真结果、Macro/Fine 双总览图与 Studio `project.json` |
+| `POST` | `/api/question-det/validate` | `application/json` | 对 `QuestionDetectionDocument` 执行归一化、确定性规则校验与可选双视图重渲 |
+| `POST` | `/api/question-det/auto-label` | `application/json` | 同步运行 5 阶段多页题目框选闭环流程，返回 `QuestionDetRunResult` |
+| `POST` | `/api/question-det/auto-label/stream` | `application/x-ndjson` | 运行 5 阶段多页题目框选闭环流程并**逐行实时推送**各阶段/逐页/跨页/费用事件与最终结果 |
 
 ---
 
@@ -95,7 +100,79 @@
 
 ---
 
-## 3. 独立 SAM / SAM 2 服务接入协议
+## 3. 多页题目框选接口（`/api/question-det/*`）
+
+面向多页教辅/试卷的细粒度多边形题目检测、跨页衔接与关系图构建（完整标注标准见 [docs/question-detection.md](question-detection.md)）。
+
+### 3.1 请求体 (`QuestionDetAPIRequest`)
+
+同时适用于 `POST /api/question-det/auto-label` 与 `POST /api/question-det/auto-label/stream`：
+
+```json
+{
+  "document_name": "七下数学第七章",
+  "pages": [
+    {
+      "id": "page-00",
+      "name": "page_0.jpg",
+      "image": "data:image/jpeg;base64,...",
+      "image_width": 784,
+      "image_height": 1280
+    }
+  ],
+  "policy": {
+    "split_sub_questions": true,
+    "split_handwriting": true,
+    "include_examples": true,
+    "include_printed_solutions": true,
+    "split_shared_materials": true,
+    "split_cloze_items": true,
+    "enable_cross_page": true,
+    "fragment_order_rule": "reference_hybrid",
+    "macro_include_handwriting": true
+  },
+  "extra_instruction": "",
+  "max_repair_turns": 1,
+  "concurrency": 2,
+  "max_cost_cny": 3.0,
+  "always_verify_page_boundaries": false,
+  "base_url": null,
+  "api_key": null,
+  "model": null
+}
+```
+
+### 3.2 流式事件协议 (`POST /api/question-det/auto-label/stream`)
+
+响应为 `application/x-ndjson`，按 5 阶段流水线实时推送：
+
+| `type` | 触发时机 | 关键字段 |
+| --- | --- | --- |
+| `start` | 任务初始化 | `document_name`, `page_count`, `model`, `max_cost_cny`, `pricing` |
+| `stage_start` | 切换阶段时 | `stage` (`ingest` / `detect` / `repair` / `cross_page` / `finalize`), `label` |
+| `page_ingested` | 单页摄取与栏线先验完成 | `page_index`, `name`, `width`, `height`, `layout_prior` |
+| `page_start` | 单页开始调用 VLM 初检 | `stage`, `page_index`, `name` |
+| `page_detected` | 单页初检解析完毕 | `page_index`, `name`, `region_count`, `layout_type`, `printed_page_no`, `cumulative_cost` |
+| `page_verified` | 单页完成一轮视觉自检返修 | `page_index`, `turn`, `applied_patches`, `review_note`, `cumulative_cost` |
+| `cross_page_checked` | 完成一对相邻页跨页核查 | `prev_page`, `next_page`, `pages_continuous`, `merged_count`, `discontinuity_reason`, `cumulative_cost` |
+| `result` | 全部阶段与渲染完成（末行） | `result`（完整 `QuestionDetRunResult`，含 `document`, `validation`, `overview_macro_image`, `overview_fine_image`, `page_macro_images`, `page_fine_images`, `studio_project`, `stages`, `repair_count`, `cross_page_decisions`, `cost`） |
+| `error` | 超时或异常中断 | `message` |
+
+### 3.3 校验与重渲 (`POST /api/question-det/validate`)
+
+```json
+{
+  "document": { "...": "QuestionDetectionDocument" },
+  "pages": [{ "name": "page_0.jpg", "image": "data:image/jpeg;base64,..." }],
+  "render_previews": true
+}
+```
+
+返回归一化后的 `document`、`validation`（`QuestionDetValidationReport`），以及（提供 `pages` 时）重渲的 `overview_macro_image`、`overview_fine_image` 与 `studio_project`。
+
+---
+
+## 4. 独立 SAM / SAM 2 服务接入协议
 
 后端不在本进程加载分割模型。Agent 通过 OpenAI function calling 自主选择以下两个工具，无固定调用顺序；前端交互分割 `/api/inference/sam` 也支持新的 SAM2 bbox 协议。
 
@@ -159,7 +236,7 @@ SGLANG_TIMEOUT=300
 
 ---
 
-## 4. 导出数据 Schema
+## 5. 导出数据 Schema
 
 ### `annotations.json`（ZIP 数据集内）
 
@@ -223,7 +300,7 @@ SGLANG_TIMEOUT=300
 
 ---
 
-## 5. 环境变量完整清单
+## 6. 环境变量完整清单
 
 后端启动时自动加载 `backend/.env` 与项目根目录 `.env`（不覆盖进程已有环境变量）：
 
@@ -242,6 +319,9 @@ SGLANG_TIMEOUT=300
 | `GEMINI_HYDROGEN_PRICE_INPUT_USD` | `1.05` | `gemini-4-hydrogen` 输入单价（美元 / 百万 Token，可选覆写） |
 | `GEMINI_HYDROGEN_PRICE_OUTPUT_USD` | `5.25` | `gemini-4-hydrogen` 输出单价（美元 / 百万 Token，可选覆写） |
 | `GEMINI_HYDROGEN_PRICE_CACHE_HIT_USD` | `0.053` | `gemini-4-hydrogen` 缓存命中单价（美元 / 百万 Token，可选覆写） |
+| `DOUBAO_GROUNDING_MODEL` | `doubao-seed-2-1-pro-260915` | 豆包一次性 Grounding 服务默认模型 |
+| `DOUBAO_BASE_URL` / `DOUBAO_API_KEY` | 回退 `REFDET_*` | 单独覆盖豆包一次性 Grounding 网关与密钥 |
+| `GROUNDING_API_URL` | `http://127.0.0.1:8174/api` | Codex Plugin / 外部代理调用主 FastAPI `/api/services/*` 的基地址 |
 | `SAM_SERVICE_URL` | 空 | 独立 SAM / SAM 2 推理服务完整 URL |
 | `SAM_API_KEY` | 空 | SAM 服务可选 Bearer Token |
 | `SGLANG_URL` | 空 | SGLang 基地址，派生 `/segment/image` 与 `/segment/sam2` |

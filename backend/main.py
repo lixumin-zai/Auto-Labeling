@@ -53,6 +53,20 @@ from refdet import (
     load_usd_to_cny_rate,
     resolve_pricing_for_model,
 )
+from question_det import (
+    QuestionDetConfig,
+    QuestionDetectionDocument,
+    QuestionDetectionHarness,
+    QuestionDetPolicy,
+    QuestionDetRunResult,
+    build_25_scenario_simulation_suite,
+    get_question_det_schema,
+    normalize_document,
+    render_overview_grid_pil,
+    to_studio_project,
+    validate_question_document,
+    _pil_to_data_url,
+)
 
 load_dotenv_files()
 
@@ -211,6 +225,34 @@ class RefDetRequest(BaseModel):
         return self
 
 
+class QuestionDetPageInput(BaseModel):
+    id: str | None = None
+    name: str = Field(default="page.jpg", max_length=200)
+    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image_width: int | None = Field(default=None, gt=0)
+    image_height: int | None = Field(default=None, gt=0)
+
+
+class QuestionDetAPIRequest(BaseModel):
+    document_name: str = Field(default="多页题目框选文档", max_length=120)
+    pages: list[QuestionDetPageInput] = Field(min_length=1, max_length=40)
+    policy: QuestionDetPolicy = Field(default_factory=QuestionDetPolicy)
+    extra_instruction: str = Field(default="", max_length=2000)
+    max_repair_turns: int = Field(default=1, ge=0, le=3)
+    concurrency: int = Field(default=2, ge=1, le=6)
+    max_cost_cny: float = Field(default=3.0, ge=0.05, le=100.0)
+    always_verify_page_boundaries: bool = False
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+
+
+class QuestionDetValidateRequest(BaseModel):
+    document: QuestionDetectionDocument
+    pages: list[QuestionDetPageInput] = Field(default_factory=list)
+    render_previews: bool = False
+
+
 class RefDetAPIResponse(BaseModel):
     items: list[RefDetQueryItem]
     elements: list[Element]
@@ -285,6 +327,34 @@ class HarnessRequest(BaseModel):
         if self.image_width * self.image_height > 48_000_000:
             raise ValueError("Image exceeds 48 megapixels")
         return self
+
+
+class QuestionDetPageInput(BaseModel):
+    id: str | None = None
+    name: str = Field(default="page.jpg", max_length=200)
+    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image_width: int | None = Field(default=None, gt=0)
+    image_height: int | None = Field(default=None, gt=0)
+
+
+class QuestionDetAPIRequest(BaseModel):
+    document_name: str = Field(default="多页题目框选文档", max_length=120)
+    pages: list[QuestionDetPageInput] = Field(min_length=1, max_length=40)
+    policy: QuestionDetPolicy = Field(default_factory=QuestionDetPolicy)
+    extra_instruction: str = Field(default="", max_length=2000)
+    max_repair_turns: int = Field(default=1, ge=0, le=3)
+    concurrency: int = Field(default=2, ge=1, le=6)
+    max_cost_cny: float = Field(default=3.0, ge=0.05, le=100.0)
+    always_verify_page_boundaries: bool = False
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+
+
+class QuestionDetValidateRequest(BaseModel):
+    document: QuestionDetectionDocument
+    pages: list[QuestionDetPageInput] = Field(default_factory=list)
+    render_previews: bool = False
 
 
 @contextmanager
@@ -644,6 +714,158 @@ async def stream_auto_label_harness(request: HarnessRequest):
             await queue.put({"type": "error", "message": f"自动标注 Agent 调用上游服务失败：{exc}"})
         except Exception as exc:
             await queue.put({"type": "error", "message": f"自动标注 Agent 执行失败：{exc}"})
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(worker())
+
+    async def ndjson_generator():
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        ndjson_generator(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+def _build_question_det_runtime(
+    request: QuestionDetAPIRequest,
+) -> tuple[QuestionDetectionHarness, QuestionDetConfig, list[dict]]:
+    base_url = (request.base_url or os.getenv("REFDET_BASE_URL", "")).strip()
+    if not base_url:
+        raise HTTPException(503, "尚未配置模型服务。请在服务设置或 .env 中配置 REFDET_BASE_URL。")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(422, "模型服务地址必须以 http:// 或 https:// 开头。")
+    api_key = (request.api_key or os.getenv("REFDET_API_KEY", "")).strip()
+    model = (request.model or os.getenv("REFDET_MODEL", "doubao-seed-2-1-pro-260915")).strip() or "doubao-seed-2-1-pro-260915"
+    vlm = RefDetAgent(base_url=base_url, api_key=api_key, model=model)
+    harness = QuestionDetectionHarness(vlm=vlm)
+    cfg = QuestionDetConfig(
+        policy=request.policy,
+        extra_instruction=request.extra_instruction,
+        max_repair_turns=request.max_repair_turns,
+        concurrency=request.concurrency,
+        max_cost_cny=request.max_cost_cny,
+        always_verify_page_boundaries=request.always_verify_page_boundaries,
+    )
+    pages_payload = [
+        {
+            "id": p.id or f"qdet-page-{idx:02d}",
+            "name": p.name,
+            "image": p.image,
+            "width": p.image_width,
+            "height": p.image_height,
+        }
+        for idx, p in enumerate(request.pages)
+    ]
+    return harness, cfg, pages_payload
+
+
+@app.get("/api/question-det/schema")
+def question_det_schema():
+    """Return full Question Detection v1.0 taxonomy (13 fine-grained categories, relations, completeness)."""
+    return get_question_det_schema()
+
+
+@app.get("/api/question-det/simulation", response_model=QuestionDetRunResult)
+def question_det_simulation():
+    """Return built-in 6-page 25-scenario synthetic simulation suite with Macro & Fine grids (0 API cost)."""
+    images, doc = build_25_scenario_simulation_suite()
+    validation = validate_question_document(doc)
+    macro_im = render_overview_grid_pil(images, doc, mode="macro")
+    fine_im = render_overview_grid_pil(images, doc, mode="fine")
+    studio_proj = to_studio_project(doc, images, status="done")
+    return QuestionDetRunResult(
+        document=doc,
+        validation=validation,
+        overview_macro_image=_pil_to_data_url(macro_im) if macro_im is not None else None,
+        overview_fine_image=_pil_to_data_url(fine_im) if fine_im is not None else None,
+        studio_project=studio_proj,
+        stages=[],
+    )
+
+
+@app.post("/api/question-det/validate")
+async def question_det_validate(request: QuestionDetValidateRequest):
+    """Normalize, validate, and optionally re-render Macro/Fine contact sheets for a QuestionDetectionDocument."""
+    doc = normalize_document(request.document)
+    validation = validate_question_document(doc)
+    overview_macro = None
+    overview_fine = None
+    studio_project = None
+    if request.pages:
+        images = [
+            await ingest_image(p.image, width=p.image_width, height=p.image_height, name=p.name)
+            for p in request.pages
+        ]
+        if request.render_previews:
+            m_im = render_overview_grid_pil(images, doc, mode="macro")
+            f_im = render_overview_grid_pil(images, doc, mode="fine")
+            overview_macro = _pil_to_data_url(m_im) if m_im is not None else None
+            overview_fine = _pil_to_data_url(f_im) if f_im is not None else None
+        studio_project = to_studio_project(doc, images, status="annotating")
+    return {
+        "document": doc.model_dump(),
+        "validation": validation.model_dump(),
+        "overview_macro_image": overview_macro,
+        "overview_fine_image": overview_fine,
+        "studio_project": studio_project,
+    }
+
+
+@app.post("/api/question-det/auto-label", response_model=QuestionDetRunResult)
+async def run_question_det_auto_label(request: QuestionDetAPIRequest):
+    """Run synchronous 5-stage multi-page question detection & relation-graph auto-labeling."""
+    harness, cfg, pages_payload = _build_question_det_runtime(request)
+    try:
+        return await harness.arun(
+            pages_payload,
+            document_name=request.document_name,
+            config=cfg,
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "多页题目检测调用模型超时，请稍后重试。") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"多页题目检测调用上游服务失败：{exc}") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(502, f"多页题目检测解析失败：{exc}") from exc
+
+
+@app.post("/api/question-det/auto-label/stream")
+async def stream_question_det_auto_label(request: QuestionDetAPIRequest):
+    """Stream real-time NDJSON progress events for 5-stage multi-page question detection."""
+    harness, cfg, pages_payload = _build_question_det_runtime(request)
+    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    async def on_event(evt: dict) -> None:
+        await queue.put(evt)
+
+    async def worker() -> None:
+        try:
+            await harness.arun(
+                pages_payload,
+                document_name=request.document_name,
+                config=cfg,
+                on_event=on_event,
+            )
+        except httpx.TimeoutException:
+            await queue.put({"type": "error", "message": "多页题目检测调用模型超时，请稍后重试。"})
+        except httpx.HTTPError as exc:
+            await queue.put({"type": "error", "message": f"多页题目检测调用上游服务失败：{exc}"})
+        except Exception as exc:
+            await queue.put({"type": "error", "message": f"多页题目检测执行失败：{exc}"})
         finally:
             await queue.put(None)
 

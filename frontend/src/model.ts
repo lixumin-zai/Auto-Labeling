@@ -247,11 +247,39 @@ export const QUERY_TYPES: QueryTypeSpec[] = [
 
 export const CATEGORIES = QUERY_TYPES.map((q) => q.label);
 
+export const QUESTION_DET_CATEGORIES = [
+  "独立题目",
+  "大题引导题干",
+  "小题",
+  "续接文本",
+  "独立选项区",
+  "独立/分离配图",
+  "独立/分离表格",
+  "公共题干/材料",
+  "共用配图",
+  "共用表格",
+  "手写解答",
+  "例题/典例",
+  "印刷解析/答案",
+] as const;
+
 export function getQuerySpec(category: string): QueryTypeSpec {
   const exact = QUERY_TYPES.find(
     (q) => q.label === category || q.key === category,
   );
   if (exact) return exact;
+  if ((QUESTION_DET_CATEGORIES as readonly string[]).includes(category)) {
+    return {
+      key: "basic_category",
+      label: category,
+      group: "region",
+      geometry: "region",
+      description: `多页题目框选细粒度类别：${category}`,
+      examples: [],
+      expectedOutput: "多边形区域与跨页/父子关系绑定",
+      shortHint: category,
+    };
+  }
   // Fallback mapping for legacy category names from older saved projects
   if (category === "空间方位") {
     return QUERY_TYPES.find((q) => q.key === "spatial") ?? QUERY_TYPES[0];

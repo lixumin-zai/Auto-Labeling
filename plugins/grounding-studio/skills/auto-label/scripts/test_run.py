@@ -46,7 +46,7 @@ class AgentToolIntegrationTests(unittest.TestCase):
         self.backend = self.project / "backend"
         self.backend.mkdir(parents=True)
         # Copy only implementation sources, never .env, credentials or sample assets.
-        for name in ("harness.py", "refdet.py", "segmentation.py", "main.py"):
+        for name in ("harness.py", "refdet.py", "segmentation.py", "question_det.py", "main.py"):
             shutil.copyfile(REPOSITORY / "backend" / name, self.backend / name)
         shutil.copytree(
             REPOSITORY / "backend" / "services",

@@ -690,3 +690,349 @@ function download(blob: Blob, name: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
+
+// ---------------------------------------------------------------------------
+// Multi-Page Question Detection Types & API Helpers
+// ---------------------------------------------------------------------------
+
+export type QuestionDetPolicy = {
+  split_sub_questions: boolean;
+  split_handwriting: boolean;
+  include_examples: boolean;
+  include_printed_solutions: boolean;
+  split_shared_materials: boolean;
+  split_cloze_items: boolean;
+  enable_cross_page: boolean;
+  fragment_order_rule: "reference_hybrid" | "logical_first" | "spatial";
+  macro_include_handwriting: boolean;
+};
+
+export const DEFAULT_QUESTION_DET_POLICY: QuestionDetPolicy = {
+  split_sub_questions: true,
+  split_handwriting: true,
+  include_examples: true,
+  include_printed_solutions: true,
+  split_shared_materials: true,
+  split_cloze_items: true,
+  enable_cross_page: true,
+  fragment_order_rule: "reference_hybrid",
+  macro_include_handwriting: true,
+};
+
+export type QuestionDetRegion = {
+  region_id: string;
+  page_index: number;
+  q_label: string;
+  bind_id: string;
+  root_bind_id: string;
+  parent_bind_id?: string | null;
+  category: string;
+  polygon_norm: [number, number][];
+  polygon_px: [number, number][];
+  bbox_norm: [number, number, number, number];
+  bbox_px: [number, number, number, number];
+  part_index: number;
+  part_total: number;
+  column_index: number;
+  printed_no?: string | null;
+  figure_caption?: string | null;
+  completeness: string;
+  incomplete_reason?: string | null;
+  color: string;
+  first_line_snippet?: string;
+  last_line_snippet?: string;
+};
+
+export type QuestionDetEntity = {
+  bind_id: string;
+  root_bind_id: string;
+  parent_bind_id?: string | null;
+  q_label: string;
+  entity_kind: string;
+  primary_category: string;
+  printed_no?: string | null;
+  color: string;
+  page_indices: number[];
+  is_cross_page: boolean;
+  is_cross_column: boolean;
+  has_detached_figure: boolean;
+  has_handwriting: boolean;
+  sub_question_bind_ids: string[];
+  shared_material_bind_ids: string[];
+  handwriting_bind_ids: string[];
+  figure_region_ids: string[];
+  solution_bind_ids: string[];
+  completeness: string;
+  incomplete_reason?: string | null;
+  region_refs: {
+    page_index: number;
+    region_id: string;
+    part_index: number;
+    category: string;
+  }[];
+  first_line_snippet?: string;
+  last_line_snippet?: string;
+};
+
+export type QuestionDetRelation = {
+  relation_id: string;
+  type: string;
+  source_bind_id: string;
+  target_bind_id: string;
+  source_region_id?: string | null;
+  target_region_id?: string | null;
+  cross_page: boolean;
+  note?: string;
+};
+
+export type QuestionDetPageAnnotation = {
+  page_index: number;
+  image_id: string;
+  image_name: string;
+  width: number;
+  height: number;
+  printed_page_no?: string | null;
+  layout_type: string;
+  column_splits_norm: number[];
+  section_titles: string[];
+  regions: QuestionDetRegion[];
+};
+
+export type QuestionDetDocument = {
+  schema_version: string;
+  document_id: string;
+  document_name: string;
+  policy: QuestionDetPolicy;
+  pages: QuestionDetPageAnnotation[];
+  entities: QuestionDetEntity[];
+  relations: QuestionDetRelation[];
+  macro_boxes: {
+    box_id: string;
+    page_index: number;
+    root_bind_id: string;
+    q_label: string;
+    display_tag: string;
+    entity_kind: string;
+    color: string;
+    is_cross_page: boolean;
+    completeness: string;
+  }[];
+};
+
+export type QuestionDetValidationIssue = {
+  severity: "error" | "warning";
+  code: string;
+  page_index?: number | null;
+  region_id?: string | null;
+  bind_id?: string | null;
+  message: string;
+};
+
+export type QuestionDetValidationReport = {
+  passed: boolean;
+  error_count: number;
+  warning_count: number;
+  total_pages: number;
+  total_regions: number;
+  total_entities: number;
+  total_relations: number;
+  cross_page_entities: number;
+  incomplete_entities: number;
+  issues: QuestionDetValidationIssue[];
+};
+
+export type QuestionDetRunResult = {
+  document: QuestionDetDocument;
+  validation: QuestionDetValidationReport;
+  overview_macro_image?: string | null;
+  overview_fine_image?: string | null;
+  page_macro_images?: (string | null)[];
+  page_fine_images?: (string | null)[];
+  studio_project: Project;
+  stages: {
+    stage: string;
+    label: string;
+    status: string;
+    duration_ms: number;
+    summary: string;
+  }[];
+  repair_count: number;
+  cross_page_decisions: {
+    prev_page: number;
+    next_page: number;
+    pages_continuous: boolean;
+    merged_count: number;
+    discontinuity_reason?: string | null;
+  }[];
+  cost?: CostSummary | null;
+};
+
+export type QuestionDetStreamEvent =
+  | {
+      type: "start";
+      document_name: string;
+      page_count: number;
+      model: string;
+      max_cost_cny: number;
+    }
+  | { type: "stage_start"; stage: string; label: string }
+  | {
+      type: "page_ingested";
+      page_index: number;
+      name: string;
+      width: number;
+      height: number;
+    }
+  | { type: "page_start"; stage: string; page_index: number; name: string }
+  | {
+      type: "page_detected";
+      page_index: number;
+      name: string;
+      region_count: number;
+      layout_type: string;
+      printed_page_no?: string | null;
+      cumulative_cost: number;
+    }
+  | {
+      type: "page_verified";
+      page_index: number;
+      turn: number;
+      applied_patches: number;
+      review_note?: string;
+      cumulative_cost: number;
+    }
+  | {
+      type: "cross_page_checked";
+      prev_page: number;
+      next_page: number;
+      pages_continuous: boolean;
+      merged_count: number;
+      discontinuity_reason?: string | null;
+      cumulative_cost: number;
+    }
+  | { type: "result"; result: QuestionDetRunResult }
+  | { type: "error"; message: string };
+
+export async function fetchQuestionDetSimulation(
+  settings: Settings,
+): Promise<QuestionDetRunResult> {
+  return requestAPI(settings, "/question-det/simulation", { method: "GET" }, 60000);
+}
+
+export async function streamQuestionDetAutoLabel(
+  settings: Settings,
+  pages: ImageRecord[],
+  options: {
+    documentName: string;
+    policy: QuestionDetPolicy;
+    extraInstruction?: string;
+    maxRepairTurns?: number;
+    concurrency?: number;
+    maxCostCny?: number;
+    alwaysVerifyPageBoundaries?: boolean;
+    model?: string;
+    signal?: AbortSignal;
+    onEvent?: (evt: QuestionDetStreamEvent) => void;
+  },
+): Promise<QuestionDetRunResult> {
+  const preparedPages = [];
+  for (const im of pages) {
+    const dataUrl = await imageAsDataURL(im.src);
+    preparedPages.push({
+      id: im.id,
+      name: im.name,
+      image: dataUrl,
+      image_width: im.width,
+      image_height: im.height,
+    });
+  }
+
+  const url = `${settings.apiUrl.replace(/\/$/, "")}/question-det/auto-label/stream`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: options.signal,
+    body: JSON.stringify({
+      document_name: options.documentName || "多页题目框选文档",
+      pages: preparedPages,
+      policy: options.policy,
+      extra_instruction: options.extraInstruction ?? "",
+      max_repair_turns: options.maxRepairTurns ?? 1,
+      concurrency: options.concurrency ?? 2,
+      max_cost_cny: options.maxCostCny ?? 3.0,
+      always_verify_page_boundaries: options.alwaysVerifyPageBoundaries ?? false,
+      base_url: settings.refdetUrl || undefined,
+      api_key: settings.refdetApiKey || undefined,
+      model: options.model || settings.refdetModel || undefined,
+    }),
+  });
+  if (!response.ok) {
+    let message = `多页题目检测请求失败 (${response.status})`;
+    try {
+      const body = await response.json();
+      if (typeof body.detail === "string") message = body.detail;
+    } catch {
+      /* fallback */
+    }
+    throw new Error(message);
+  }
+  if (!response.body) {
+    throw new Error("后端未返回流式响应体");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let finalResult: QuestionDetRunResult | null = null;
+  let streamError: string | null = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nl = buffer.indexOf("\n");
+    while (nl !== -1) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (line) {
+        try {
+          const evt = JSON.parse(line) as QuestionDetStreamEvent;
+          options.onEvent?.(evt);
+          if (evt.type === "result") finalResult = evt.result;
+          if (evt.type === "error") streamError = evt.message;
+        } catch {
+          /* ignore malformed chunk */
+        }
+      }
+      nl = buffer.indexOf("\n");
+    }
+  }
+  const tail = buffer.trim();
+  if (tail) {
+    try {
+      const evt = JSON.parse(tail) as QuestionDetStreamEvent;
+      options.onEvent?.(evt);
+      if (evt.type === "result") finalResult = evt.result;
+      if (evt.type === "error") streamError = evt.message;
+    } catch {
+      /* ignore */
+    }
+  }
+  if (streamError) throw new Error(streamError);
+  if (!finalResult) throw new Error("多页题目检测流提前结束，未收到最终结果");
+  return finalResult;
+}
+
+export function downloadJsonFile(data: unknown, filename: string) {
+  download(
+    new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
+    filename,
+  );
+}
+
+export function downloadDataUrl(dataUrl: string, filename: string) {
+  const a = document.createElement("a");
+  a.href = dataUrl;
+  a.download = filename;
+  a.click();
+}
