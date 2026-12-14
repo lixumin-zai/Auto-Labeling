@@ -54,6 +54,40 @@ npm run question-det -- --simulate --output-dir ./qdet_sim --render-crops
 
 模型调用会将图像及相关上下文发送到配置的服务。浏览器服务设置保存在本机，公共设备建议使用后端环境变量配置密钥。预算和计价说明见 [自动标注引擎](docs/agent-harness.md)，完整环境变量见 [API 协议](docs/api-protocol.md)。
 
+## Codex 插件安装与更新
+
+安装一次 Grounding Studio 插件即可使用 `$auto-label`（指代标注）和 `$question-det`（试卷框题）。插件复用本仓库的 Python 后端。先按[快速启动](#快速启动)安装后端依赖，再在仓库根目录执行以下命令。
+
+### 首次安装
+
+```bash
+codex plugin marketplace add .
+codex plugin add grounding-studio@grounding-studio-local
+codex plugin list --marketplace grounding-studio-local
+```
+
+列表中应显示 `installed, enabled`。打开新的 Codex 会话，输入 `$auto-label` 或 `$question-det` 选择对应技能。如果从其他目录启动 Codex，可以先在仓库根目录执行 `export GROUNDING_STUDIO_ROOT="$PWD"`，再从同一终端启动 Codex。
+
+### 更新插件
+
+从远端获取新版时，先在仓库根目录执行 `git pull --ff-only`。如果已经在本地修改了插件，直接执行以下命令即可刷新 Codex 缓存，即使插件版本号没有变化。
+
+```bash
+codex plugin add grounding-studio@grounding-studio-local
+codex plugin list --marketplace grounding-studio-local
+```
+
+核对列表中的版本和 `SOURCE` 路径，然后新建会话加载更新。若本次更新修改了 `backend/requirements.txt`，请重新执行 `backend/.venv/bin/pip install -r backend/requirements.txt`。
+
+### 检查两个技能的运行环境
+
+```bash
+npm run plugin -- check
+npm run plugin:qdet -- check --project-root .
+```
+
+指代标注返回 `"ready": true`、试卷框题返回 `"ok": true` 表示本地依赖检查通过。更多用法见[插件指南](plugins/grounding-studio/README.md)。
+
 ## 项目保存与迁移
 
 浏览器在当前站点的 IndexedDB 中按任务保存项目。切换任务可保留当前图片和撤销历史，刷新后从最近一次本地保存恢复项目。开启同步后，编辑会写入该任务在 SQLite 中的当前项目。首次连接已有服务时，请先「载入后端项目」核对内容，再保存同步设置。项目接口采用整份替换，多人协作前请约定写入顺序并留存 JSON。
