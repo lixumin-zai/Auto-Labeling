@@ -39,12 +39,15 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
 
 class QuestionDetPluginCLITests(unittest.TestCase):
     def test_check_init_tool_confirm_finish_export_workflow(self):
-        # 1. check
+        # 1. check (harmonized ok + ready + tools)
         res = _run_cli("check")
         self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
         chk = json.loads(res.stdout)
         self.assertTrue(chk["ok"])
+        self.assertTrue(chk["ready"])
         self.assertTrue(chk["question_det_available"])
+        self.assertIn("inspect_page", chk["tools"])
+        self.assertIn("crop_zoom", chk["tools"])
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -59,6 +62,28 @@ class QuestionDetPluginCLITests(unittest.TestCase):
             self.assertEqual(r_init.returncode, 0, msg=r_init.stderr + r_init.stdout)
             init_data = json.loads(r_init.stdout)
             self.assertEqual(init_data["page_count"], 2)
+
+            # 2b. inspect_page (0-1000 rulers) & crop_zoom
+            r_insp = _run_cli(
+                "tool", str(session_dir), "--name", "inspect_page",
+                "--args", json.dumps({"page_index": 0, "with_overlay": False}),
+            )
+            self.assertEqual(r_insp.returncode, 0, msg=r_insp.stderr + r_insp.stdout)
+            self.assertTrue(Path(json.loads(r_insp.stdout)["visual_path"]).is_file())
+
+            r_crop = _run_cli(
+                "tool", str(session_dir), "--name", "crop_zoom",
+                "--args", json.dumps({"page_index": 0, "bbox": [40, 100, 480, 350], "with_overlay": False}),
+            )
+            self.assertEqual(r_crop.returncode, 0, msg=r_crop.stderr + r_crop.stdout)
+            self.assertTrue(Path(json.loads(r_crop.stdout)["visual_path"]).is_file())
+
+            # Invalid page_index returns clean JSON error on stderr with exit code 2
+            r_err = _run_cli("tool", str(session_dir), "--name", "inspect_page", "--args", json.dumps({"page_index": 99}))
+            self.assertEqual(r_err.returncode, 2)
+            err_body = json.loads(r_err.stderr)
+            self.assertFalse(err_body["ok"])
+            self.assertEqual(err_body["skill"], "question-det")
 
             # 3. set_page_meta & upsert_page_regions (with sub-question, handwriting, cross-page tail/head)
             r_m0 = _run_cli(
@@ -108,14 +133,17 @@ class QuestionDetPluginCLITests(unittest.TestCase):
             self.assertEqual(r_link.returncode, 0, msg=r_link.stderr + r_link.stdout)
             self.assertEqual(json.loads(r_link.stdout)["merged_count"], 1)
 
-            # 5. render_and_verify
+            # 5. render_and_verify (returns Macro, Fine, and high-res per-page verify images)
             r_ver = _run_cli("tool", str(session_dir), "--name", "render_and_verify", "--args", "{}")
             self.assertEqual(r_ver.returncode, 0, msg=r_ver.stderr + r_ver.stdout)
             ver_out = json.loads(r_ver.stdout)
             self.assertTrue(ver_out["validation"]["passed"])
             self.assertEqual(ver_out["validation"]["cross_page_entities"], 1)
+            self.assertTrue(ver_out["pixel_audit_enabled"])
             self.assertTrue(Path(ver_out["overview_macro_path"]).is_file())
             self.assertTrue(Path(ver_out["overview_fine_path"]).is_file())
+            self.assertEqual(len(ver_out["page_verify_paths"]), 2)
+            self.assertTrue(all(Path(p).is_file() for p in ver_out["page_verify_paths"]))
 
             # 6. finish MUST fail before confirm_visual_review
             r_fin_early = _run_cli("tool", str(session_dir), "--name", "finish", "--args", "{}")
@@ -124,7 +152,12 @@ class QuestionDetPluginCLITests(unittest.TestCase):
             # 7. confirm_visual_review -> finish -> review -> export
             r_conf = _run_cli(
                 "tool", str(session_dir), "--name", "confirm_visual_review",
-                "--args", json.dumps({"preview_revision": ver_out["preview_revision"], "conclusion": "Macro与Fine均已核对准确"}),
+                "--args", json.dumps({
+                    "preview_revision": ver_out["preview_revision"],
+                    "checked_pages": [0, 1],
+                    "checked_cross_page": True,
+                    "conclusion": "Macro与Fine及逐页高清图均已核对准确",
+                }),
             )
             self.assertEqual(r_conf.returncode, 0, msg=r_conf.stderr + r_conf.stdout)
 

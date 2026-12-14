@@ -1,23 +1,26 @@
 {
   "name": "grounding-studio",
-  "version": "0.6.0",
-  "description": "当前 Codex Agent 主导的点/线/文本/面多粒度标注（$auto-label）与多页题目多边形框选关系标注（$question-det）工作流。",
+  "version": "0.7.0",
+  "description": "单插件双技能标注工具箱：$auto-label 用于自然/实验/图文场景的 10 类多粒度指代与分割精标；$question-det 用于多页教辅/试卷套卷的多边形题目框选、关系图与跨页衔接。",
   "author": {
     "name": "Grounding Studio"
   },
   "keywords": [
     "annotation",
+    "grounding",
     "refdet",
     "refseg",
+    "text-segmentation",
     "question-detection",
-    "segmentation",
-    "sam2"
+    "exam-paper",
+    "multi-page",
+    "polygon"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Grounding Studio",
-    "shortDescription": "点/线/文本/面多粒度精标 + 文本分割验收",
-    "longDescription": "由当前 Codex Agent 主导 10 类 Query（点、线、独立文本类别、面级多维指代与内部细粒度子件、拒识）标注，通过 also_query_ids 一次绑定共享几何。封装读取本地 .env 的文本分割服务（不含 SAM），调用后回传叠加预览图供模型判断保留或修改，支持 Python 视觉处理、原分辨率 masks、ZIP 与按需上传。",
+    "shortDescription": "双技能精标工具箱：$auto-label（多粒度指代分割）+ $question-det（多页试卷框题）",
+    "longDescription": "按任务清晰隔离的两套专业标注技能：1）$auto-label 面向通用/实验/图文图像的 10 类显式 Query（点、线、独立文本、面级多维指代、物体内部细粒度部件、拒识），内置防遮挡叠加与分层核验、文本分割验收、Python 视觉沙箱及 masks/ZIP 导出；2）$question-det 面向多页试卷/教辅套卷，支持 13 类细粒度多边形、8 类结构关系、0-1000 标尺巡检与局部放大、像素漏框审计、跨页衔接与缺页断层防护，导出 questions.json 与整套 project.json。",
     "developerName": "Grounding Studio",
     "category": "Productivity",
     "capabilities": [
@@ -28,9 +31,10 @@
     "logo": "./assets/icon.svg",
     "brandColor": "#0F6E6E",
     "defaultPrompt": [
-      "使用 $auto-label，由你选择核心元素，为每个元素规划多种表达，一次绑定、自检后导出数据集。",
-      "使用 $auto-label，借文字标号定位实体，明确区分实体与文本区域，使用 Python 辅助精确标注。",
-      "使用 $auto-label 继续已有会话，修正核心图元及关联表达，检查叠加预览并导出 masks 和 ZIP。"
+      "使用 $auto-label，对指定图片做点/线/文本/面及内部细粒度子件多维指代标注，通过 also_query_ids 一次绑定并自检导出 masks 与 ZIP。",
+      "使用 $auto-label，结合文本分割验收与 Python 视觉工具精确区分文字标号（text）与实体本身（text_ref），看图确认后导出。",
+      "使用 $question-det，对整套多页试卷图片完成细粒度多边形题目框选（小题拆解、分离配图、公共题干、手写拆类、跨页衔接），用标尺工具与像素审计验收并导出。",
+      "使用 $question-det 检查并修复已有试卷套卷会话，用 inspect_page / crop_zoom 核查边界与跨页断层后导出整套 project.json。"
     ]
   }
 }

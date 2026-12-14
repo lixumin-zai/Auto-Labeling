@@ -25,7 +25,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-PLUGIN_VERSION = "0.5.0"
+PLUGIN_VERSION = "0.7.0"
 REQUIRED_BACKEND_HELPERS = ("execute_vision_python", "export_studio_dataset_bundle")
 QUERY_TYPES = {"point", "line", "text", "basic_category", "text_ref", "state", "spatial", "ordinal", "part", "no_target"}
 TOOLS = ("save_description", "plan_queries", "crop_zoom", "inspect_region", "extract_region", "refine_mask", "run_python", "run_segment_image", "run_doubao_grounding", "upsert_annotation", "render_and_verify", "confirm_visual_review", "finish")
@@ -634,7 +634,11 @@ async def execute_tool(args, path, session, backend, runtime, root):
             preview, summary = local_asset(path.parent, session.get("latest_preview")), values.get("summary")
             if preview is None or not preview.is_file(): raise ValueError("Rendered preview is missing; render again")
             if not isinstance(summary, str) or not summary.strip(): raise ValueError("Visual review requires a nonempty summary of observed checks")
-            session["visual_ack"] = {"preview_revision": revision, "summary": summary.strip(), "actor": "current_agent"}
+            checked_items = values.get("checked_items")
+            ack_payload = {"preview_revision": revision, "summary": summary.strip(), "actor": "current_agent"}
+            if isinstance(checked_items, list):
+                ack_payload["checked_items"] = [str(item).strip() for item in checked_items if str(item).strip()]
+            session["visual_ack"] = ack_payload
             state.visual_inspected = True
             result = {"ok": True, "summary": "Current agent recorded visual review acknowledgement", "preview_revision": revision}
         elif name == "finish":
@@ -832,7 +836,7 @@ async def execute_tool(args, path, session, backend, runtime, root):
                     saved_path = visuals / f"{kind}-r{session['content_revision']}-e{len(session['events']) + 1}{suffix_idx}.jpg"
                     saved_path.write_bytes(base64.b64decode(v_url.split(",", 1)[1]))
                     visual_paths.append((v_cap, saved_path))
-                visual_path = visual_paths[-1][1]
+                visual_path = visual_paths[0][1] if name == "render_and_verify" else visual_paths[-1][1]
                 if name == "render_and_verify":
                     session["latest_preview"] = str(visual_path.relative_to(path.parent))
                     if result.get("ok", True): session["preview_revision"] = session["content_revision"]
@@ -1021,7 +1025,7 @@ async def execute(args, root):
             seg_cfg = resolve_text_segmentation_config(root)
         except ValueError as exc:
             seg_config_error = str(exc)
-        return {"ready": ready, "project_root": str(root), "dependencies": deps, "primary_model": "current_agent", "external_llm_required": False,
+        return {"ok": ready, "ready": ready, "plugin_version": PLUGIN_VERSION, "skill": "auto-label", "project_root": str(root), "dependencies": deps, "primary_model": "current_agent", "external_llm_required": False,
                 "backend_compatible": ready, "missing_backend_helpers": missing, "compatibility_error": compatibility_error,
                 "network_checked": False, "sam2_enabled": False,
                 "segmentation_dotenv_checked": True,

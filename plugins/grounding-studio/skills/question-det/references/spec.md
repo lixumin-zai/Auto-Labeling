@@ -1,6 +1,8 @@
-# `$question-det` 规范与命令参数参考
+# `$question-det` 规范与命令参数参考 (v0.7.0)
 
 完整标注标准（13 类细粒度类别、8 类关系、7 类残缺状态与 25 类全场景矩阵）请参阅仓库文档 [docs/question-detection.md](../../../../../docs/question-detection.md)。
+
+> **路由提醒**：本参考仅适用于**多页试卷/教辅套卷框题**。通用目标指代、点/线/文本/内部零件分割与二值 masks 导出请使用 `$auto-label`（[../auto-label/SKILL.md](../../auto-label/SKILL.md)）。
 
 ---
 
@@ -15,24 +17,42 @@
 
 ## 2. CLI 子命令总览
 
-可通过仓库快捷命令 `npm run plugin:qdet -- <subcommand> ...` 或直接运行 `python3 scripts/run.py <subcommand> ...`（脚本自动切入 `backend/.venv/bin/python`）：
+可通过仓库快捷命令 `npm run plugin:qdet -- <subcommand> ...` 或直接运行 `python3 scripts/run.py <subcommand> ...`（脚本自动切入 `backend/.venv/bin/python`，任何错误均向 stderr 输出 JSON 并以退出码 `2` 退出）：
 
 | 子命令 | 用途 | 关键参数 |
 | :--- | :--- | :--- |
 | `check` | 检查 Python/Pillow/Pydantic 与 `backend/question_det.py` 可用性 | `--project-root <dir>` |
-| `init` | 初始化多页持久化会话并计算每页版面分栏先验 | `<dir_or_images...>` `--output-dir <session_dir>` `--document-name <name>` |
+| `init` | 初始化多页套卷会话并计算每页版面分栏先验 | `<dir_or_images...>` `--output-dir <session_dir>` `--document-name <name>` |
 | `tool` | 执行单次确定性工具操作并持久化到 `session.json` | `<session_dir>` `--name <tool>` (`--args-file <json>` 或 `--args '<json>'`) |
 | `review` | 检查会话完成状态、校验错误与看图确认（未完成退出码 `2`） | `<session_dir>` |
 | `export` | 导出 `questions.json`、`project.json`、Macro/Fine 拼图、逐页图与可选裁切 | `<session_dir>` `[--output-dir <dir>]` `[--render-crops]` `[--status annotating\|done]` `[--allow-partial]` |
-| `upload` | 推送至 `PUT /api/projects/question-det`。`--merge-remote` 保留其他图片并替换整份题框文档 | `<session_or_export_dir>` `[--api-url http://127.0.0.1:8174/api]` `[--merge-remote]` |
-
-> 参数传递约定：`--args-file` 接收 **JSON 文件路径**（推荐用于较长的多边形列表）；`--args` 接收 **内联 JSON 字符串**（适合简短参数）。
+| `upload` | 推送至后端：默认 `PUT /api/projects/question-det`，加 `--as-workspace` 或 `--workspace-id <id>` 直接创建/更新独立套卷 | `<session_or_export_dir>` `[--api-url http://127.0.0.1:8174/api]` `[--as-workspace]` `[--workspace-id <id>]` `[--merge-remote]` |
 
 ---
 
-## 3. 全部 8 个会话工具参数示例
+## 3. 全部 10 个会话工具参数示例
 
-### 3.1 `set_page_meta`（设置单页版面与印刷页码）
+### 3.1 `inspect_page`（全页 0–1000 坐标标尺巡检图，v0.7.0 新增）
+
+无需自己写临时 Python 脚本！直接生成带 0–1000 X/Y 刻度尺的高清全页图（可选择叠加当前细粒度标注）：
+
+```bash
+python3 scripts/run.py tool out/qdet_session \
+  --name inspect_page \
+  --args '{"page_index": 0, "with_overlay": false, "max_side": 1800}'
+```
+
+### 3.2 `crop_zoom`（0–1000 标尺局部放大图，v0.7.0 新增）
+
+核查密集小题、小配图、绕图手写或像素告警（如 `UNCOVERED_INK_BLOCK` / `BORDER_INK_CLIP`）时直接放大目标区域：
+
+```bash
+python3 scripts/run.py tool out/qdet_session \
+  --name crop_zoom \
+  --args '{"page_index": 0, "bbox": [40, 520, 960, 880], "with_overlay": true, "padding_norm": 24}'
+```
+
+### 3.3 `set_page_meta`（设置单页版面与印刷页码）
 
 ```json
 {
@@ -44,7 +64,7 @@
 }
 ```
 
-### 3.2 `upsert_page_regions`（写入或追加单页细粒度多边形）
+### 3.4 `upsert_page_regions`（写入或追加单页细粒度多边形）
 
 - `mode`：`"replace"`（默认，整页覆盖）或 `"append"`（按 `region_id` 追加/更新）。
 - 每个区域支持 `polygon`（`0..1000` 归一化任意顶点列表）或 `bbox`（`[x1, y1, x2, y2]`）。
@@ -84,7 +104,7 @@
 }
 ```
 
-### 3.3 `upsert_relations`（写入显式关系边）
+### 3.5 `upsert_relations`（写入显式关系边）
 
 - `mode`：`"append"`（默认，自动去重）或 `"replace"`。
 
@@ -107,7 +127,7 @@
 }
 ```
 
-### 3.4 `render_boundary_strip`（生成相邻页底/顶跨页对照图）
+### 3.6 `render_boundary_strip`（生成相邻页底/顶跨页对照图）
 
 ```bash
 python3 scripts/run.py tool out/qdet_session \
@@ -115,9 +135,7 @@ python3 scripts/run.py tool out/qdet_session \
   --args '{"prev_page": 0, "next_page": 1}'
 ```
 
-返回 `visual_path`（`visuals/boundary_p0_p1.jpg`），打开该图对照印刷页码与首尾句判断是否真实跨页。
-
-### 3.5 `link_cross_page`（执行跨页合并、公共材料跨页绑定或残缺定标）
+### 3.7 `link_cross_page`（执行跨页合并、公共材料跨页绑定或残缺定标）
 
 ```json
 {
@@ -147,28 +165,33 @@ python3 scripts/run.py tool out/qdet_session \
 }
 ```
 
-### 3.6 `render_and_verify`（确定性校验 + 双视图拼图渲染）
+### 3.8 `render_and_verify`（结构校验 + 像素漏框审计 + 双总览与单页高清渲染）
 
 ```bash
-python3 scripts/run.py tool out/qdet_session --name render_and_verify --args '{}'
+python3 scripts/run.py tool out/qdet_session --name render_and_verify --args '{"enable_pixel_audit": true}'
 ```
 
-返回 `preview_revision`、`overview_macro_path`（Macro 样例同款图）、`overview_fine_path`（Fine 细粒度图）及 `validation` 诊断列表。**每次修改区域/关系/跨页都会使旧确认失效，必须重新调用并实际看图。**
+返回：
+- `preview_revision`
+- `overview_macro_path`（Macro 样例总览图，防遮挡标签）
+- `overview_fine_path`（Fine 细粒度总览图，防遮挡标签）
+- `page_verify_paths`（每页高清单页核验图列表）
+- `validation`（包含确定性错误 + 像素级 `UNCOVERED_INK_BLOCK` / `EXCESSIVE_WHITESPACE_BOX` / `BORDER_INK_CLIP` 提示）
 
-### 3.7 `confirm_visual_review`（提交看图验收结论）
+### 3.9 `confirm_visual_review`（提交看图验收结论）
 
 ```bash
 python3 scripts/run.py tool out/qdet_session \
   --name confirm_visual_review \
-  --args '{"preview_revision": 1, "conclusion": "已查看 Macro 与 Fine 双总览图，确认无重叠、配图归属及跨页衔接准确"}'
+  --args '{"preview_revision": 1, "checked_pages": [0, 1], "checked_cross_page": true, "conclusion": "已查看 Macro/Fine 总览图与逐页高清图，确认无漏框、无重叠、配图归属及跨页衔接准确"}'
 ```
 
-### 3.8 `finish`、`review`、`export` 与 `upload`
+### 3.10 `finish`、`review`、`export` 与 `upload`
 
 ```bash
 python3 scripts/run.py tool out/qdet_session --name finish --args '{}'
 python3 scripts/run.py review out/qdet_session
 python3 scripts/run.py export out/qdet_session --render-crops --status done
 # 仅在用户要求推送至后端平台时调用：
-python3 scripts/run.py upload out/qdet_session/export --api-url http://127.0.0.1:8174/api --merge-remote
+python3 scripts/run.py upload out/qdet_session/export --api-url http://127.0.0.1:8174/api --as-workspace
 ```

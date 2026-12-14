@@ -2,19 +2,24 @@
 
 [项目首页](../README.md) · [指代标注](grounding.md) · [试卷框题](question-detection.md) · [API 协议](api-protocol.md)
 
-## 项目边界
+## 项目边界与套卷层级（v1.1 升级）
 
-一个工作台管理一个当前项目。两个工作台可以同时打开，也可以在同一标签页内切换。编辑一个项目不会更改另一个项目的图片、标注、完成状态或撤销历史。切换工作台会关闭当前弹窗和临时绘图，请先完成正在绘制的图形。
+两个工作台按任务彻底隔离，仅挂载当前激活任务的工作台与服务设置，互不共享项目状态或模型配置：
+
+- **指代标注（`#/grounding`）**：支持在后端管理多个独立指代项目（`GET/POST/PUT/DELETE /api/workspaces?task=grounding`），每个项目下管理多张图像、搜索筛选与多选批量后台标注。
+- **试卷框题（`#/question-det`）**：严格按**「套卷（Exam Set）」层级**组织（`GET/POST/PUT/DELETE /api/workspaces?task=question-det`），每套试卷包含多张有序页面（支持拖拽或按钮调序、PDF 拆页、印刷页码、版面类型、Macro/Fine 双视图及整套结构+像素校验）。
 
 | 项目属性 | 指代标注 | 试卷框题 |
 | --- | --- | --- |
 | 浏览器入口 | `/#/grounding` | `/#/question-det` |
 | `project.json` 的 `task` | `grounding` | `question-det` |
+| 组织层级 | 多项目 × 多张图 | **多套卷（Exam Set）× 有序多页** |
 | 标注内容 | `images[].elements` 与 `images[].expressions` | `questionDocument.pages[].regions`、实体与关系 |
 | 完成状态 | `images[].status` | `questionDocument.pages[].review_status` |
-| 数据集范围 | 当前图像或整个项目 | 整份试卷 |
-| 项目同步 | `/api/projects/grounding` | `/api/projects/question-det` |
-| Codex 插件 | `$auto-label` | `$question-det` |
+| 多工作区同步 | `/api/workspaces?task=grounding`（兼容 `/api/projects/grounding`） | `/api/workspaces?task=question-det`（兼容 `/api/projects/question-det`） |
+| 图像存储 | 本地 `AssetStore`（`/api/assets/<id>` + `/thumb` 缩略图，可平滑替换远程文件服务器） | 同左（导出便携 JSON/ZIP 时自动内联） |
+| 后台异步任务 | `POST /api/jobs/grounding` | `POST /api/jobs/question-det` |
+| Codex 插件技能 | `$auto-label` | `$question-det` |
 
 `project.json` 是可继续编辑的项目文件，版本号为 `1`。前端导出时会嵌入原图。`annotations.json` 和 `questions.json` 面向下游使用，恢复编辑时请选择 ZIP 内的 `project.json`。
 

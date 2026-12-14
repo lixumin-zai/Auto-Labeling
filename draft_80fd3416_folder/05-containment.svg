@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="855" viewBox="0 0 1160 855">
+<rect x="0" y="0" width="1160" height="855" rx="18" stroke="#eff3f8" stroke-width="2" fill="#f6f8fc"/>
+<rect x="30" y="28" width="43" height="34" rx="8" stroke="#17243b" stroke-width="2" fill="#17243b"/>
+<text x="40" y="52" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="21" font-weight="600" fill="white">05</text>
+<text x="87" y="54" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="29" font-weight="600" fill="#17243b">包含框：先分清“同题补全”还是“误合多题”</text>
+<text x="30" y="92" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#65758b">虚线蓝框：先前候选。实线橙框：后来的大框。候选框不等于最终答案。</text>
+<text x="32" y="138" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="24" font-weight="600" fill="#17243b">场景 A｜一对一：同题小框被后续完整框覆盖</text>
+<rect x="30" y="155" width="344" height="262" rx="10" stroke="#d7e0ed" stroke-width="2" fill="white"/>
+<text x="48" y="188" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="600" fill="#65758b">候选框</text>
+<path d="M 70 200 H 313 L 335 222 V 384 H 70 Z" fill="#ffffff" stroke="#cbd6e6" stroke-width="2"/>
+<line x1="313" y1="200" x2="313" y2="222" stroke="#dce4ee" stroke-width="2"/>
+<line x1="313" y1="222" x2="335" y2="222" stroke="#dce4ee" stroke-width="2"/>
+<text x="95" y="268" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">12. 已知三角形 ABC，</text>
+<text x="95" y="299" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">求 ∠A 的度数。</text>
+<text x="95" y="330" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">请说明理由。</text>
+<rect x="82" y="212" width="236" height="151" rx="0" stroke="#da7806" stroke-width="2" fill="#da7806" fill-opacity="0.07"/>
+<rect x="82" y="212" width="84" height="26" rx="0" stroke="#da7806" stroke-width="2" fill="#da7806"/>
+<text x="87" y="232" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">完整候选</text>
+<rect x="90" y="224" width="213" height="48" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8" stroke-dasharray="8 6" fill-opacity="0.07"/>
+<rect x="90" y="224" width="66" height="26" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8"/>
+<text x="95" y="244" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">小候选</text>
+<rect x="408" y="155" width="344" height="262" rx="10" stroke="#d7e0ed" stroke-width="2" fill="white"/>
+<text x="426" y="188" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="600" fill="#cd4654">易错结果</text>
+<path d="M 448 200 H 691 L 713 222 V 384 H 448 Z" fill="#ffffff" stroke="#cbd6e6" stroke-width="2"/>
+<line x1="691" y1="200" x2="691" y2="222" stroke="#dce4ee" stroke-width="2"/>
+<line x1="691" y1="222" x2="713" y2="222" stroke="#dce4ee" stroke-width="2"/>
+<text x="473" y="268" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">12. 已知三角形 ABC，</text>
+<text x="473" y="299" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">求 ∠A 的度数。</text>
+<text x="473" y="330" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">请说明理由。</text>
+<rect x="460" y="212" width="236" height="151" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8" fill-opacity="0.07"/>
+<rect x="460" y="212" width="66" height="26" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8"/>
+<text x="465" y="232" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q12</text>
+<rect x="468" y="224" width="213" height="48" rx="0" stroke="#cd4654" stroke-width="2" fill="#cd4654" fill-opacity="0.07"/>
+<rect x="468" y="224" width="120" height="26" rx="0" stroke="#cd4654" stroke-width="2" fill="#cd4654"/>
+<text x="473" y="244" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">重复 Q12</text>
+<rect x="786" y="155" width="344" height="262" rx="10" stroke="#d7e0ed" stroke-width="2" fill="white"/>
+<text x="804" y="188" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="600" fill="#078a79">推荐结果</text>
+<path d="M 826 200 H 1069 L 1091 222 V 384 H 826 Z" fill="#ffffff" stroke="#cbd6e6" stroke-width="2"/>
+<line x1="1069" y1="200" x2="1069" y2="222" stroke="#dce4ee" stroke-width="2"/>
+<line x1="1069" y1="222" x2="1091" y2="222" stroke="#dce4ee" stroke-width="2"/>
+<text x="851" y="268" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">12. 已知三角形 ABC，</text>
+<text x="851" y="299" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">求 ∠A 的度数。</text>
+<text x="851" y="330" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">请说明理由。</text>
+<rect x="838" y="212" width="236" height="151" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8" fill-opacity="0.07"/>
+<rect x="838" y="212" width="156" height="26" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8"/>
+<text x="843" y="232" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q12 一题一份</text>
+<text x="38" y="448" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="21" font-weight="400" fill="#078a79">同一题且内容更完整：保留完整框，删除重复小框，不新增题号。</text>
+<text x="32" y="493" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="24" font-weight="600" fill="#17243b">场景 B｜一对多：一个粗框罩住两道独立题</text>
+<rect x="30" y="510" width="344" height="262" rx="10" stroke="#d7e0ed" stroke-width="2" fill="white"/>
+<text x="48" y="543" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="600" fill="#65758b">候选框</text>
+<path d="M 70 555 H 313 L 335 577 V 739 H 70 Z" fill="#ffffff" stroke="#cbd6e6" stroke-width="2"/>
+<line x1="313" y1="555" x2="313" y2="577" stroke="#dce4ee" stroke-width="2"/>
+<line x1="313" y1="577" x2="335" y2="577" stroke="#dce4ee" stroke-width="2"/>
+<text x="92" y="619" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">23. 计算右式的结果。</text>
+<text x="92" y="704" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">24. 判断下列说法。</text>
+<rect x="81" y="565" width="241" height="156" rx="0" stroke="#da7806" stroke-width="2" fill="#da7806" fill-opacity="0.07"/>
+<rect x="81" y="565" width="66" height="26" rx="0" stroke="#da7806" stroke-width="2" fill="#da7806"/>
+<text x="86" y="585" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">粗候选</text>
+<rect x="89" y="573" width="220" height="54" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8" stroke-dasharray="8 6" fill-opacity="0.07"/>
+<rect x="89" y="573" width="66" height="26" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8"/>
+<text x="94" y="593" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q23</text>
+<rect x="89" y="658" width="220" height="54" rx="0" stroke="#078a79" stroke-width="2" fill="#078a79" stroke-dasharray="8 6" fill-opacity="0.07"/>
+<rect x="89" y="658" width="66" height="26" rx="0" stroke="#078a79" stroke-width="2" fill="#078a79"/>
+<text x="94" y="678" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q24</text>
+<rect x="408" y="510" width="344" height="262" rx="10" stroke="#d7e0ed" stroke-width="2" fill="white"/>
+<text x="426" y="543" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="600" fill="#cd4654">易错结果</text>
+<path d="M 448 555 H 691 L 713 577 V 739 H 448 Z" fill="#ffffff" stroke="#cbd6e6" stroke-width="2"/>
+<line x1="691" y1="555" x2="691" y2="577" stroke="#dce4ee" stroke-width="2"/>
+<line x1="691" y1="577" x2="713" y2="577" stroke="#dce4ee" stroke-width="2"/>
+<text x="470" y="619" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">23. 计算右式的结果。</text>
+<text x="470" y="704" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">24. 判断下列说法。</text>
+<rect x="459" y="565" width="241" height="156" rx="0" stroke="#cd4654" stroke-width="2" fill="#cd4654" fill-opacity="0.07"/>
+<rect x="459" y="565" width="120" height="26" rx="0" stroke="#cd4654" stroke-width="2" fill="#cd4654"/>
+<text x="464" y="585" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">误合成一道题</text>
+<rect x="786" y="510" width="344" height="262" rx="10" stroke="#d7e0ed" stroke-width="2" fill="white"/>
+<text x="804" y="543" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="600" fill="#078a79">推荐结果</text>
+<path d="M 826 555 H 1069 L 1091 577 V 739 H 826 Z" fill="#ffffff" stroke="#cbd6e6" stroke-width="2"/>
+<line x1="1069" y1="555" x2="1069" y2="577" stroke="#dce4ee" stroke-width="2"/>
+<line x1="1069" y1="577" x2="1091" y2="577" stroke="#dce4ee" stroke-width="2"/>
+<text x="848" y="619" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">23. 计算右式的结果。</text>
+<text x="848" y="704" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#17243b">24. 判断下列说法。</text>
+<rect x="845" y="573" width="220" height="54" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8" fill-opacity="0.07"/>
+<rect x="845" y="573" width="66" height="26" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8"/>
+<text x="850" y="593" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q23</text>
+<rect x="845" y="658" width="220" height="54" rx="0" stroke="#078a79" stroke-width="2" fill="#078a79" fill-opacity="0.07"/>
+<rect x="845" y="658" width="66" height="26" rx="0" stroke="#078a79" stroke-width="2" fill="#078a79"/>
+<text x="850" y="678" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q24</text>
+<text x="38" y="803" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="21" font-weight="400" fill="#078a79">粗框跨越两个题号：保留两道独立题，舍弃巨框，题目数保持为 2。</text>
+</svg>

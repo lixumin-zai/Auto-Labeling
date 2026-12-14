@@ -41,6 +41,15 @@ from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel, Field
+from core.geometry import (
+    bbox_area as _core_bbox_area,
+    bbox_intersection_area as _core_bbox_inter,
+    bbox_of_polygon as _core_bbox_of_polygon,
+    polygon_contains_polygon as _core_polygon_contains,
+    polygon_self_intersects as _core_polygon_self_intersects,
+)
+from core.rendering import LabelPlacer as _LabelPlacer, load_font as _core_load_font
+from core.sandbox import arun_vision_python_isolated
 from services.vision import draw_pixel_polygon, image_tool_schemas, integer, process_region
 
 from services import (
@@ -164,21 +173,7 @@ def _probe_image_dimensions(raw: bytes) -> tuple[int, int]:
     raise ValueError("Unable to determine image dimensions from header bytes")
 
 
-class ImageInput(BaseModel):
-    image_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    name: str
-    data_url: str
-    width: int = Field(gt=0)
-    height: int = Field(gt=0)
-
-    def decode_bytes(self) -> bytes | None:
-        if "," not in self.data_url:
-            return None
-        try:
-            _, b64 = self.data_url.split(",", 1)
-            return base64.b64decode(b64)
-        except Exception:
-            return None
+from core.image_io import ImageInput, ingest_image as _core_ingest_image
 
 
 async def ingest_image(
@@ -189,70 +184,13 @@ async def ingest_image(
     name: str | None = None,
     timeout: float = 30.0,
 ) -> ImageInput:
-    """Normalize file path / data URL / HTTP URL into ImageInput with exact dimensions."""
-    raw_bytes: bytes | None = None
-    data_url: str
-    resolved_name = name or "image.jpg"
-
-    if isinstance(source, Path) or (
-        isinstance(source, str)
-        and not source.startswith(("data:image/", "http://", "https://"))
-    ):
-        path = Path(source)
-        if not path.is_file():
-            raise FileNotFoundError(f"Image file not found: {path}")
-        raw_bytes = path.read_bytes()
-        mime, _ = mimetypes.guess_type(path.name)
-        mime = mime or "image/jpeg"
-        encoded = base64.b64encode(raw_bytes).decode("ascii")
-        data_url = f"data:{mime};base64,{encoded}"
-        resolved_name = name or path.name
-    elif isinstance(source, str) and source.startswith("data:image/"):
-        data_url = source
-        if (width is None or height is None) and "," in source:
-            _, b64 = source.split(",", 1)
-            raw_bytes = base64.b64decode(b64)
-    else:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(str(source))
-            resp.raise_for_status()
-            raw_bytes = resp.content
-            mime = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
-            encoded = base64.b64encode(raw_bytes).decode("ascii")
-            data_url = f"data:{mime};base64,{encoded}"
-            resolved_name = name or Path(str(source).split("?")[0]).name or "remote_image.jpg"
-
-    # Match browser rendering and the segmentation server's EXIF-corrected coordinates.
-    if Image is not None:
-        try:
-            with Image.open(io.BytesIO(raw_bytes or base64.b64decode(data_url.split(",", 1)[1]))) as decoded:
-                if decoded.getexif().get(274, 1) in range(2, 9):
-                    oriented = ImageOps.exif_transpose(decoded)
-                    if oriented.mode not in ("RGB", "RGBA", "L", "LA", "P", "1", "I", "I;16"):
-                        oriented = oriented.convert("RGB")
-                    buffer = io.BytesIO()
-                    oriented.save(buffer, format="PNG")
-                    raw_bytes = buffer.getvalue()
-                    data_url = "data:image/png;base64," + base64.b64encode(raw_bytes).decode("ascii")
-                    width, height = oriented.size
-        except (ValueError, OSError, IndexError):
-            pass
-
-    if width is None or height is None:
-        if raw_bytes is None:
-            raise ValueError("Image width and height are required when raw bytes are unavailable")
-        probed_w, probed_h = _probe_image_dimensions(raw_bytes)
-        width = width or probed_w
-        height = height or probed_h
-
-    if width * height > 48_000_000:
-        raise ValueError("Image exceeds 48 megapixels limit")
-
-    return ImageInput(
-        name=resolved_name,
-        data_url=data_url,
-        width=int(width),
-        height=int(height),
+    """Normalize file path / asset URL / bundled sample / data URL / HTTP URL into ImageInput."""
+    return await _core_ingest_image(
+        source,
+        width=width,
+        height=height,
+        name=name,
+        timeout=timeout,
     )
 
 
@@ -363,54 +301,112 @@ def _render_overlay_preview(
                 draw_items.append((2, 0.0, order_seq, rgb, g, t))
     draw_items.sort(key=lambda item: (item[0], item[1], item[2]))
 
+    placer = _LabelPlacer(rw, rh, margin=2, padding=2)
+    tag_font = _core_load_font(12)
+    pending_tags: list[tuple[str, tuple[float, float, float, float], tuple[int, int, int]]] = []
+
     for _, _, _, rgb, g, t in draw_items:
-        anchor: tuple[float, float] | None = None
+        tag_box: tuple[float, float, float, float] | None = None
         if t.geometry == "region" and t.polygons:
             # A target-local layer prevents holes from erasing other targets.
             region = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
             region_draw = ImageDraw.Draw(region, "RGBA")
+            all_xs: list[float] = []
+            all_ys: list[float] = []
             for idx in sorted(range(len(t.polygons)), key=lambda i: _polygon_area(t.polygons[i]), reverse=True):
                 poly = t.polygons[idx]
                 if len(poly) < 3:
                     continue
                 pts = [(p[0] * sx, p[1] * sy) for p in poly]
-                region_draw.polygon(pts, fill=(rgb[0], rgb[1], rgb[2], 64))
-                region_draw.line(pts + [pts[0]], fill=(rgb[0], rgb[1], rgb[2], 240), width=3)
+                region_draw.polygon(pts, fill=(rgb[0], rgb[1], rgb[2], 54))
+                region_draw.line(pts + [pts[0]], fill=(rgb[0], rgb[1], rgb[2], 242), width=3)
                 for hole in t.polygon_holes[idx] if idx < len(t.polygon_holes) else []:
                     hole_pts = [(x * sx, y * sy) for x, y in hole]
                     region_draw.polygon(hole_pts, fill=(0, 0, 0, 0))
                     region_draw.line(hole_pts + [hole_pts[0]], fill=(*rgb, 240), width=2)
-                if anchor is None:
-                    anchor = (min(p[0] for p in pts), min(p[1] for p in pts))
+                all_xs.extend(p[0] for p in pts)
+                all_ys.extend(p[1] for p in pts)
             overlay.alpha_composite(region)
             draw = ImageDraw.Draw(overlay, "RGBA")
+            if all_xs and all_ys:
+                tag_box = (min(all_xs), min(all_ys), max(all_xs), max(all_ys))
         elif t.geometry == "point" and t.point is not None:
             px, py = t.point[0] * sx, t.point[1] * sy
             r = 9
             draw.ellipse((px - r, py - r, px + r, py + r), fill=(rgb[0], rgb[1], rgb[2], 95), outline=(rgb[0], rgb[1], rgb[2], 255), width=2)
             draw.line((px - 13, py, px + 13, py), fill=(255, 255, 255, 230), width=2)
             draw.line((px, py - 13, px, py + 13), fill=(255, 255, 255, 230), width=2)
-            anchor = (px + 10, max(4, py - 18))
+            tag_box = (px - r, py - r, px + r, py + r)
         elif t.geometry == "line" and t.points and len(t.points) >= 2:
             pts = [(p[0] * sx, p[1] * sy) for p in t.points]
             draw.line(pts, fill=(0, 0, 0, 170), width=6)
             draw.line(pts, fill=(rgb[0], rgb[1], rgb[2], 255), width=3)
             for end_pt in (pts[0], pts[-1]):
                 draw.ellipse((end_pt[0] - 4, end_pt[1] - 4, end_pt[0] + 4, end_pt[1] + 4), fill=(255, 255, 255, 255), outline=(rgb[0], rgb[1], rgb[2], 255), width=2)
-            anchor = (pts[0][0], max(4, pts[0][1] - 18))
+            tag_box = (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
 
-        if anchor is not None:
-            tag = g.query_id
-            tx = max(2, min(rw - 46, int(anchor[0])))
-            ty = max(2, min(rh - 20, int(anchor[1]) - 18))
-            draw.rectangle((tx, ty, tx + max(28, len(tag) * 9 + 10), ty + 18), fill=(rgb[0], rgb[1], rgb[2], 235))
-            draw.text((tx + 5, ty + 3), tag, fill=(255, 255, 255, 255))
+        if tag_box is not None:
+            pending_tags.append((g.query_id, tag_box, rgb))
+
+    # Draw all tags on top using 2D collision avoidance + leader lines so labels never pile up
+    for tag_text, box, rgb in pending_tags:
+        placer.place_and_draw(
+            draw,
+            tag_text,
+            box=box,
+            rgb=rgb,
+            font=tag_font,
+            prefer="top_left",
+            pad_x=5,
+            pad_y=2,
+            draw_leader=True,
+        )
 
     combined = Image.alpha_composite(base, overlay).convert("RGB")
     buf = io.BytesIO()
-    combined.save(buf, format="JPEG", quality=84)
+    combined.save(buf, format="JPEG", quality=86)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}"
+
+
+def _render_layered_verification_sheet(
+    image: ImageInput,
+    queries: list[GroundedQuery],
+    *,
+    max_side: int = 900,
+) -> str | None:
+    """When annotations are dense, render a 2-panel de-cluttered sheet: [Macro Regions] | [Fine Parts/Text/Point/Line]."""
+    if Image is None or ImageDraw is None:
+        return None
+    total_targets = sum(len(q.targets) for q in queries)
+    fine_queries = [q for q in queries if q.query_type in ("part", "text", "point", "line") and q.targets]
+    macro_queries = [q for q in queries if q.query_type not in ("part", "text", "point", "line", "no_target") and q.targets]
+    if total_targets < 10 or not fine_queries or not macro_queries:
+        return None
+
+    macro_url = _render_overlay_preview(image, macro_queries, max_side=max_side)
+    fine_url = _render_overlay_preview(image, fine_queries, max_side=max_side)
+    if not macro_url or not fine_url:
+        return None
+    try:
+        im_m = Image.open(io.BytesIO(base64.b64decode(macro_url.split(",", 1)[1]))).convert("RGB")
+        im_f = Image.open(io.BytesIO(base64.b64decode(fine_url.split(",", 1)[1]))).convert("RGB")
+    except Exception:
+        return None
+    header_h = 28
+    pad = 10
+    w = im_m.width + im_f.width + pad * 3
+    h = max(im_m.height, im_f.height) + header_h + pad * 2
+    canvas = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    font = _core_load_font(14)
+    draw.text((pad, 6), f"LEFT: 宏观目标层 ({len(macro_queries)} Query)", fill=(20, 40, 60), font=font)
+    draw.text((pad * 2 + im_m.width, 6), f"RIGHT: 细粒度部件/文本/点线层 ({len(fine_queries)} Query)", fill=(120, 40, 20), font=font)
+    canvas.paste(im_m, (pad, header_h))
+    canvas.paste(im_f, (pad * 2 + im_m.width, header_h))
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=86)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def _render_segmentation_preview(
@@ -1509,6 +1505,9 @@ class HarnessConfig(BaseModel):
     segment_image_url: str | None = None
     fallback_to_bbox: bool = True
     enable_vlm_verify: bool = True
+    enable_independent_verify: bool = False
+    verifier_model: str | None = None
+    isolate_python_sandbox: bool = True
     drop_failed: bool = True
     min_box_area_px: float = 16.0
     color_offset: int = 0
@@ -2365,7 +2364,7 @@ class AutoLabelHarness:
 
             turn_tool_traces: list[AgentToolCallTrace] = []
             visual_attachments: list[tuple[str, str]] = []
-            review_attachment = None
+            review_attachments: list[tuple[str, str]] = []
 
             for tc_idx, tc in enumerate(raw_tcs):
                 tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
@@ -2492,13 +2491,14 @@ class AutoLabelHarness:
                 )
                 for vis_item in visual_list:
                     if fn_name == "render_and_verify":
-                        review_attachment = vis_item
+                        review_attachments.append(vis_item)
                     elif len(visual_attachments) < 8:
                         visual_attachments.append(vis_item)
 
-            # Deliver cropped zoom or rendered overlay preview as multimodal user observation
-            if review_attachment and review_attachment[1] == state.last_preview:
-                visual_attachments = [review_attachment, *visual_attachments[:7]]
+            # Deliver cropped zoom or rendered overlay preview (+ optional layered view) as multimodal user observation
+            if review_attachments and any(item[1] == state.last_preview for item in review_attachments):
+                keep_cap = max(0, 8 - len(review_attachments))
+                visual_attachments = [*review_attachments, *visual_attachments[:keep_cap]]
             if visual_attachments:
                 obs_content: list[dict[str, Any]] = []
                 for caption_txt, data_url in visual_attachments:
@@ -2537,6 +2537,106 @@ class AutoLabelHarness:
         final_grounded, report = self._verify_deterministic(state, cfg)
         if state.last_preview is None and final_grounded and cfg.enable_visual_inspect:
             state.last_preview = _render_overlay_preview(image, final_grounded)
+
+        # Optional independent Judge VLM verification pass (cross-model or decoupled judge)
+        if (
+            cfg.enable_independent_verify
+            and final_grounded
+            and state.last_preview is not None
+            and round(sum(u.total_cost for u in usage_calls), 6) < cfg.max_cost_cny
+        ):
+            judge_model = (cfg.verifier_model or os.getenv("REFDET_VERIFIER_MODEL", "") or self.vlm.model).strip()
+            judge_agent = (
+                RefDetAgent(
+                    base_url=self.vlm.base_url,
+                    api_key=self.vlm.api_key,
+                    model=judge_model,
+                    timeout=self.vlm.timeout,
+                )
+                if judge_model != self.vlm.model
+                else self.vlm
+            )
+            judge_pricing = resolve_pricing_for_model(judge_agent.model)
+            legend_lines = "\n".join(
+                f"- {g.query_id} [{g.query_type}/{g.category}]: {g.query} -> {len(g.targets)} 目标"
+                for g in final_grounded
+            )
+            judge_sys = (
+                "你是独立的多模态指代标注质检裁判（Independent Visual Verifier）。"
+                "对照干净原图与带防遮挡编号的叠加标注图，严格排查：偏框/漏标、part 误框整体、"
+                "text 与 text_ref 混淆、spatial/ordinal 方位序数错误、no_target 误拒识。"
+                "仅输出合法 JSON：{\"passed\": bool, \"issues\": [{\"query_id\": \"q1\", \"severity\": \"warning\"|\"error\", \"code\": \"VLM_JUDGE_MISMATCH\", \"message\": \"具体问题描述\"}]}"
+            )
+            judge_user = (
+                f"请严格独立复核以下 {len(final_grounded)} 条标注（图1=叠加标注图，图2=干净原图）：\n{legend_lines}"
+            )
+            try:
+                content_j: list[dict[str, Any]] = [
+                    {"type": "text", "text": judge_user},
+                    {"type": "image_url", "image_url": {"url": state.last_preview}},
+                    {"type": "image_url", "image_url": {"url": image.data_url}},
+                ]
+                layered_j = _render_layered_verification_sheet(image, final_grounded)
+                if layered_j:
+                    content_j.append({"type": "image_url", "image_url": {"url": layered_j}})
+                async with httpx.AsyncClient(timeout=judge_agent.timeout) as j_client:
+                    j_resp = await j_client.post(
+                        judge_agent._endpoint(),
+                        json={
+                            "model": judge_agent.model,
+                            "temperature": 0.05,
+                            "messages": [
+                                {"role": "system", "content": judge_sys},
+                                {"role": "user", "content": content_j},
+                            ],
+                        },
+                        headers=judge_agent._headers(),
+                    )
+                    judge_agent._raise_for_status(j_resp)
+                    j_body = j_resp.json()
+                    j_raw = judge_agent._extract_message_content(j_body)
+                from refdet import _extract_json_payload as _parse_j, compute_token_usage as _calc_u
+
+                usage_calls.append(
+                    _calc_u(
+                        j_body.get("usage"),
+                        judge_pricing,
+                        stage="独立视觉裁判复核",
+                        model=str(j_body.get("model") or judge_agent.model),
+                    )
+                )
+                j_data = _parse_j(j_raw)
+                query_by_id = {g.query_id: g.query for g in final_grounded}
+                for ji in j_data.get("issues") or []:
+                    if not isinstance(ji, dict):
+                        continue
+                    jqid = str(ji.get("query_id") or "global")
+                    jsev = "error" if ji.get("severity") == "error" else "warning"
+                    report.issues.append(
+                        VerificationIssue(
+                            query_id=jqid,
+                            query=query_by_id.get(jqid, jqid),
+                            severity=jsev,
+                            code=str(ji.get("code") or "VLM_JUDGE_ISSUE"),
+                            message=f"[独立裁判] {str(ji.get('message') or '').strip()}",
+                        )
+                    )
+                report.error_count = sum(1 for i in report.issues if i.severity == "error")
+                report.warning_count = sum(1 for i in report.issues if i.severity == "warning")
+                report.passed = report.error_count == 0
+                report.vlm_verified = True
+                state.visual_inspected = True
+            except Exception as exc:
+                report.issues.append(
+                    VerificationIssue(
+                        query_id="global",
+                        query="独立视觉裁判复核",
+                        severity="warning",
+                        code="INDEPENDENT_VERIFY_FAILED",
+                        message=f"独立视觉复核调用失败（已保留规则校验结果）：{exc}",
+                    )
+                )
+                report.warning_count = sum(1 for i in report.issues if i.severity == "warning")
 
         description = state.description or ImageDescription(summary=f"图像 {image.name}")
         description_text = description.to_plain_text(image.name)
@@ -2830,16 +2930,28 @@ class AutoLabelHarness:
                 for ref_k, rec in state.geometry_store.items()
             }
             try:
-                exec_out = execute_vision_python(
-                    code,
-                    width=image.width,
-                    height=image.height,
-                    bbox=px_box,
-                    pil_image=pil_img,
-                    annotations=ann_snapshot,
-                    geometries=geom_snapshot,
-                    require_geometry=False,
-                )
+                if cfg.isolate_python_sandbox:
+                    exec_out = await arun_vision_python_isolated(
+                        code,
+                        width=image.width,
+                        height=image.height,
+                        bbox=px_box,
+                        pil_image=pil_img,
+                        annotations=ann_snapshot,
+                        geometries=geom_snapshot,
+                        require_geometry=False,
+                    )
+                else:
+                    exec_out = execute_vision_python(
+                        code,
+                        width=image.width,
+                        height=image.height,
+                        bbox=px_box,
+                        pil_image=pil_img,
+                        annotations=ann_snapshot,
+                        geometries=geom_snapshot,
+                        require_geometry=False,
+                    )
             except Exception as exc:
                 return (
                     {
@@ -3334,12 +3446,18 @@ class AutoLabelHarness:
         if name == "render_and_verify":
             _, report = self._verify_deterministic(state, cfg, apply_drop=False)
             visual_inspect = bool(args.get("visual_inspect", True)) and cfg.enable_visual_inspect
+            grounded_snapshot = state.grounded_list()
             preview_url = (
-                _render_overlay_preview(image, state.grounded_list())
+                _render_overlay_preview(image, grounded_snapshot)
                 if visual_inspect
                 else None
             )
-            visual_attachment: tuple[str, str] | None = None
+            layered_url = (
+                _render_layered_verification_sheet(image, grounded_snapshot)
+                if visual_inspect and preview_url is not None
+                else None
+            )
+            visual_attachments_out: list[tuple[str, str]] = []
             if preview_url is not None:
                 state.last_preview = preview_url
                 state.preview_delivered = False
@@ -3347,13 +3465,28 @@ class AutoLabelHarness:
                 legend = "；".join(
                     f"{q.query_id}={q.query}({q.category})" for q in state.planned.values()
                 )
-                visual_attachment = (
-                    f"[叠加预览图] 图上已用带编号色块/轮廓/点线标出当前全部结果（{legend}）。"
-                    "请仔细肉眼核查：1）是否存在偏框、框太小/太大；2）part 部件级是否误框整件物体；3）no_target 是否真的不存在。"
-                    "如有问题请用已启用工具修正并重新渲染，确认全部准确后调用 finish。",
-                    preview_url,
+                visual_attachments_out.append(
+                    (
+                        f"[叠加预览图（防遮挡标签）] 图上已用带编号色块/轮廓/点线标出当前全部结果（{legend}）。"
+                        "请对照原图逐项核查：1）是否存在偏框、框太小/太大；2）part 部件级是否误框整件物体；"
+                        "3）text 与 text_ref 边界是否混淆；4）spatial/ordinal 方位与顺序是否准确；5）no_target 是否确实不存在。"
+                        "如有问题请用已启用工具修正并重新渲染；确认全部准确后在 finish(summary=...) 中写出具体核查结论。",
+                        preview_url,
+                    )
                 )
+                if layered_url is not None:
+                    visual_attachments_out.append(
+                        (
+                            "[分层对比核验图] 左图为宏观目标层，右图为细粒度部件/文本/点线层，便于无遮挡核验小部件与文字边界。",
+                            layered_url,
+                        )
+                    )
 
+            visual_ret_verify: Any = (
+                visual_attachments_out[0]
+                if len(visual_attachments_out) == 1
+                else (visual_attachments_out if visual_attachments_out else None)
+            )
             return (
                 {
                     "ok": report.error_count == 0,
@@ -3362,10 +3495,12 @@ class AutoLabelHarness:
                     "total_queries": report.total_queries,
                     "issues": [i.model_dump() for i in report.issues],
                     "visual_preview_attached": preview_url is not None,
+                    "layered_preview_attached": layered_url is not None,
                     "summary": f"规则校验通过 {report.valid_queries}/{report.total_queries}（错误 {report.error_count}，警告 {report.warning_count}）"
-                    + (" + 已渲染叠加预览图" if preview_url else ""),
+                    + (" + 已渲染防遮挡叠加图" if preview_url else "")
+                    + (" + 分层对比图" if layered_url else ""),
                 },
-                visual_attachment,
+                visual_ret_verify,
             )
 
         if name == "finish":
@@ -3471,6 +3606,20 @@ class AutoLabelHarness:
                             )
                         )
                         continue
+                    if any(
+                        not (-2.0 <= p[0] <= image.width + 2.0 and -2.0 <= p[1] <= image.height + 2.0)
+                        for p in t.points
+                    ):
+                        issues.append(
+                            VerificationIssue(
+                                query_id=g.query_id,
+                                query=g.query,
+                                severity="error",
+                                code="VERTEX_OUT_OF_BOUNDS",
+                                message="线标注存在超出图像边界的顶点坐标",
+                            )
+                        )
+                        continue
                     seg_len = sum(
                         math.hypot(
                             t.points[i + 1][0] - t.points[i][0],
@@ -3490,10 +3639,68 @@ class AutoLabelHarness:
                         )
                     valid_targets.append(t)
                 elif spec.geometry == "region":
+                    if not t.polygons:
+                        issues.append(
+                            VerificationIssue(
+                                query_id=g.query_id,
+                                query=g.query,
+                                severity="error",
+                                code="REGION_AREA_TOO_SMALL",
+                                message="目标区域缺少有效多边形",
+                            )
+                        )
+                        continue
+                    oob = any(
+                        not (-2.0 <= p[0] <= image.width + 2.0 and -2.0 <= p[1] <= image.height + 2.0)
+                        for poly in t.polygons
+                        for p in poly
+                    )
+                    if oob:
+                        issues.append(
+                            VerificationIssue(
+                                query_id=g.query_id,
+                                query=g.query,
+                                severity="error",
+                                code="VERTEX_OUT_OF_BOUNDS",
+                                message="多边形存在超出图像边界的顶点坐标",
+                            )
+                        )
+                        continue
+                    if any(_core_polygon_self_intersects(p) for p in t.polygons):
+                        issues.append(
+                            VerificationIssue(
+                                query_id=g.query_id,
+                                query=g.query,
+                                severity="error",
+                                code="SELF_INTERSECTING_POLYGON",
+                                message="多边形边线存在自相交，请按顺时针或逆时针重排顶点",
+                            )
+                        )
+                        continue
+                    bad_hole = False
+                    for idx_p, poly in enumerate(t.polygons):
+                        holes = t.polygon_holes[idx_p] if idx_p < len(t.polygon_holes) else []
+                        for h in holes:
+                            if len(h) < 3 or _core_polygon_self_intersects(h) or not _core_polygon_contains(poly, h):
+                                bad_hole = True
+                                break
+                        if bad_hole:
+                            break
+                    if bad_hole:
+                        issues.append(
+                            VerificationIssue(
+                                query_id=g.query_id,
+                                query=g.query,
+                                severity="error",
+                                code="INVALID_HOLE_GEOMETRY",
+                                message="内部孔洞轮廓越出外轮廓或发生自相交，请重新提取掩码",
+                            )
+                        )
+                        continue
                     poly_area = sum(_polygon_area(p) for p in t.polygons) - sum(
                         _polygon_area(hole) for holes in t.polygon_holes for hole in holes
                     )
-                    if not t.polygons or poly_area < cfg.min_box_area_px:
+                    if poly_area < cfg.min_box_area_px:
                         issues.append(
                             VerificationIssue(
                                 query_id=g.query_id,
@@ -3504,17 +3711,44 @@ class AutoLabelHarness:
                             )
                         )
                         continue
-                    if spec.key == "part" and (poly_area / img_area) > 0.75:
+                    if spec.key == "part" and (poly_area / img_area) > 0.55:
                         issues.append(
                             VerificationIssue(
                                 query_id=g.query_id,
                                 query=g.query,
                                 severity="warning",
                                 code="PART_TOO_LARGE",
-                                message="部件级指代面积占全图超过 75%，请确认未误框整件物体",
+                                message="部件级指代面积占全图超过 55%，请确认未误框整件物体",
                             )
                         )
                     valid_targets.append(t)
+
+            # Duplicate target detection within the same query
+            if len(valid_targets) >= 2:
+                dup_found = False
+                for i_t in range(len(valid_targets)):
+                    for j_t in range(i_t + 1, len(valid_targets)):
+                        ta, tb = valid_targets[i_t], valid_targets[j_t]
+                        if ta.geometry == "point" and tb.geometry == "point" and ta.point and tb.point:
+                            if math.hypot(ta.point[0] - tb.point[0], ta.point[1] - tb.point[1]) < 3.0:
+                                dup_found = True
+                        elif ta.geometry == "region" and tb.geometry == "region" and ta.polygons and tb.polygons:
+                            ba = _core_bbox_of_polygon([p for poly in ta.polygons for p in poly])
+                            bb = _core_bbox_of_polygon([p for poly in tb.polygons for p in poly])
+                            inter = _core_bbox_inter(ba, bb)
+                            union = _core_bbox_area(ba) + _core_bbox_area(bb) - inter
+                            if union > 0 and inter / union > 0.90:
+                                dup_found = True
+                if dup_found:
+                    issues.append(
+                        VerificationIssue(
+                            query_id=g.query_id,
+                            query=g.query,
+                            severity="warning",
+                            code="DUPLICATE_TARGET_IN_QUERY",
+                            message="同一条 Query 下存在几乎完全重合的重复目标，请去重",
+                        )
+                    )
 
             g.targets = valid_targets
             if not g.targets:
@@ -3525,9 +3759,54 @@ class AutoLabelHarness:
             if (apply_drop and cfg.drop_failed)
             else grounded
         )
-        # Check literal-text vs text_ref / basic_category boundaries:
-        # Literal text recall belongs in the dedicated top-level `text` (文本) category.
+
+        # Cross-query semantic-geometric verification (no_target contradictions, part vs host,
+        # text_ref vs literal text overlap, spatial left/right consistency, text pixel contrast)
+        pos_texts = {g.query.strip(): g.query_id for g in kept if g.query_type != "no_target" and g.targets}
+        text_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+        macro_areas_by_name: dict[str, float] = {}
         for g in kept:
+            if g.query_type == "text":
+                for t in g.targets:
+                    if t.polygons:
+                        text_boxes.append((g.query_id, _core_bbox_of_polygon([p for poly in t.polygons for p in poly])))
+            elif g.query_type in ("basic_category", "text_ref", "spatial", "state", "ordinal") and len(g.targets) == 1:
+                t0 = g.targets[0]
+                if t0.polygons:
+                    macro_areas_by_name[g.query.strip()] = max(
+                        macro_areas_by_name.get(g.query.strip(), 0.0),
+                        sum(_polygon_area(p) for p in t0.polygons),
+                    )
+
+        # Decode image once for text-region blank contrast audit (skip uniform synthetic test images)
+        gray_img = None
+        img_has_texture = False
+        if Image is not None and ImageStat is not None and any(g.query_type == "text" for g in kept):
+            raw_im = image.decode_bytes()
+            if raw_im:
+                try:
+                    gray_img = Image.open(io.BytesIO(raw_im)).convert("L")
+                    img_std = ImageStat.Stat(gray_img).stddev[0]
+                    img_has_texture = img_std >= 12.0
+                except Exception:
+                    gray_img = None
+
+        spatial_left: dict[str, tuple[str, float]] = {}
+        spatial_right: dict[str, tuple[str, float]] = {}
+
+        # Check literal-text vs text_ref / basic_category boundaries & semantic-geometric consistency
+        for g in kept:
+            if g.query_type == "no_target" and g.query.strip() in pos_texts:
+                issues.append(
+                    VerificationIssue(
+                        query_id=g.query_id,
+                        query=g.query,
+                        severity="error",
+                        code="NO_TARGET_CONTRADICTION",
+                        message=f"拒识 Query 与已标注正向 Query ({pos_texts[g.query.strip()]}) 文本完全冲突",
+                    )
+                )
+
             looks_literal_text = bool(
                 re.search(r'文本\s*["“\'「]', g.query) or g.query.strip().startswith(("文本", "文字", "字符"))
             )
@@ -3551,6 +3830,94 @@ class AutoLabelHarness:
                         message="检测到文字区域 Query 写在基础类别(basic_category)中；已启用独立的「文本」(text) 类别（与点/线/面同级），建议改归类为 text",
                     )
                 )
+
+            # Check text_ref accidentally boxing the exact same rectangle as a literal text query
+            if g.query_type == "text_ref" and text_boxes:
+                for t in g.targets:
+                    if not t.polygons:
+                        continue
+                    rb = _core_bbox_of_polygon([p for poly in t.polygons for p in poly])
+                    for t_qid, tb in text_boxes:
+                        inter = _core_bbox_inter(rb, tb)
+                        union = _core_bbox_area(rb) + _core_bbox_area(tb) - inter
+                        if union > 0 and inter / union > 0.85:
+                            issues.append(
+                                VerificationIssue(
+                                    query_id=g.query_id,
+                                    query=g.query,
+                                    severity="warning",
+                                    code="TEXT_REF_DUPLICATES_TEXT_BOX",
+                                    message=f"文本指代 {g.query_id} 与纯文本框 {t_qid} 几乎完全重合（IoU>0.85），请核查是否误框字符本身而非对应实体/子件",
+                                )
+                            )
+                            break
+
+            # Check text region is not blank background on real textured photos
+            if g.query_type == "text" and gray_img is not None and img_has_texture:
+                for t in g.targets:
+                    if not t.polygons:
+                        continue
+                    bx1, by1, bx2, by2 = _core_bbox_of_polygon([p for poly in t.polygons for p in poly])
+                    c1 = max(0, int(math.floor(bx1)))
+                    c2 = max(0, int(math.floor(by1)))
+                    c3 = min(gray_img.width, int(math.ceil(bx2)))
+                    c4 = min(gray_img.height, int(math.ceil(by2)))
+                    if c3 - c1 >= 4 and c4 - c2 >= 4:
+                        roi_std = ImageStat.Stat(gray_img.crop((c1, c2, c3, c4))).stddev[0]
+                        if roi_std < 5.0:
+                            issues.append(
+                                VerificationIssue(
+                                    query_id=g.query_id,
+                                    query=g.query,
+                                    severity="warning",
+                                    code="TEXT_REGION_BLANK",
+                                    message=f"文本 Query {g.query_id} 框内像素对比度极低（std={roi_std:.1f}），疑似框偏至空白背景",
+                                )
+                            )
+                            break
+
+            # Check part area is strictly smaller than its named host object when both are annotated
+            if g.query_type == "part" and "的" in g.query and g.targets and g.targets[0].polygons:
+                host_prefix = g.query.split("的", 1)[0].strip()
+                host_area = macro_areas_by_name.get(host_prefix)
+                if host_area and host_area > 0:
+                    part_area = sum(_polygon_area(p) for p in g.targets[0].polygons)
+                    if part_area >= host_area * 0.92:
+                        issues.append(
+                            VerificationIssue(
+                                query_id=g.query_id,
+                                query=g.query,
+                                severity="warning",
+                                code="PART_NOT_SMALLER_THAN_HOST",
+                                message=f"部件 {g.query_id} 面积已接近或超过母体「{host_prefix}」，请确认仅框选内部局部子件而非整件物体",
+                            )
+                        )
+
+            # Track left/right spatial pairs on same noun stem for contradiction detection
+            if g.query_type in ("spatial", "ordinal") and len(g.targets) == 1 and g.targets[0].polygons:
+                bb = _core_bbox_of_polygon([p for poly in g.targets[0].polygons for p in poly])
+                cx = (bb[0] + bb[2]) * 0.5
+                q_clean = g.query.strip()
+                m_l = re.match(r"^(?:最)?(?:左|左侧|左边)的(.+)$", q_clean)
+                m_r = re.match(r"^(?:最)?(?:右|右侧|右边)的(.+)$", q_clean)
+                if m_l:
+                    spatial_left[m_l.group(1).strip()] = (g.query_id, cx)
+                elif m_r:
+                    spatial_right[m_r.group(1).strip()] = (g.query_id, cx)
+
+        for stem, (l_qid, l_cx) in spatial_left.items():
+            if stem in spatial_right:
+                r_qid, r_cx = spatial_right[stem]
+                if l_cx > r_cx + 10.0:
+                    issues.append(
+                        VerificationIssue(
+                            query_id=l_qid,
+                            query=f"左右方位一致性 ({l_qid} vs {r_qid})",
+                            severity="warning",
+                            code="SPATIAL_DIRECTION_INVERTED",
+                            message=f"「左边的{stem}」({l_qid}, x={l_cx:.0f}) 中心反而位于「右边的{stem}」({r_qid}, x={r_cx:.0f}) 右侧，请核对左右方位",
+                        )
+                    )
 
         # Non-blocking richness check: ensure core elements have multiple diverse expressions (一物多表)
         if (

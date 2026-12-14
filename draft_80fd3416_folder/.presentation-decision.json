@@ -1,0 +1,1 @@
+{"audience":"试卷与教辅框题标注人员、复核人员及自动标注验收人员","reader_task":"对照卷面判断题目边界、拆分、归属、跨栏跨页续接与重复候选，按统一口径交付","presentation_mode":"rich","visual_plan":{"reason":"用成对的错误与正确示意说明空间边界与归属；保留可编辑 SVG 画板，减少读者理解抽象规则的负担","blocks":[{"type":"whiteboard","min_count":6,"purpose":"展示紧致边界、题干小题拆分、跨栏跨页、公共材料、多框包含与已确认题保护"}]}}

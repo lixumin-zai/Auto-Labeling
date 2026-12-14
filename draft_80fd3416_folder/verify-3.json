@@ -1,0 +1,25 @@
+{
+  "ok": true,
+  "identity": "user",
+  "data": {
+    "document": {
+      "content": "<fragment mode=\"keyword\" keyword=\"重复候选与包含框|相邻题保护|72.5\"><segment><h1 id=\"doxcnj7b9asvDUepAKUSX5ALowb\" seq=\"auto\" seq-marker=\"6.\">重复候选与包含框：不是越大越好</h1><p id=\"doxcnyncuNpiQXSanFm4IJGeraf\">自动框题可能在不同窗口反复看到同一区域。<b>候选框</b>是待判断的结果，<b>已确认题框</b>是经核对保留的结果。此处的“小框、大框”指候选的几何大小，不等于“小题、大题”的教学层级。</p></segment><segment><h2 id=\"doxcnh6SekN13zIb7FQsUnFjVhd\" seq=\"auto\" seq-marker=\"6.5\">相邻题保护：题号与内容优先于几何相似</h2><p id=\"doxcn6WOiaUy32uKndqE1RaUcze\">同一行、同样大小、较高重叠率，都不能单独证明两个框属于同一题。特别是参考图中 Row 8 的情形，Q23、Q24 的配图可能与 Q25 的粗候选交错，三道题都必须按自身内容保留。</p></segment><segment><p id=\"doxcnDlTS3oeuetnkdl62wOa6Xf\"><b>关于参考图中的覆盖率阈值：</b>72.5%、75% 以及 IoU 等数值用于说明候选冲突，不能直接当作人工删题规则。本标准以同题证据、内容完整性和邻题保护为最终依据；调整自动去重阈值时，应另行明确指标分母、适用场景和验证样例。</p></segment></fragment>",
+      "document_id": "AqwjdwNg0owo58xfFp8cAnZNnwy",
+      "revision_id": 13
+    }
+  },
+  "_notice": {
+    "skills": {
+      "command": "lark-cli update",
+      "current": "1.0.94",
+      "message": "lark-cli skills 1.0.94 out of sync with binary 1.0.100, run: lark-cli update",
+      "target": "1.0.100"
+    },
+    "update": {
+      "command": "lark-cli update",
+      "current": "1.0.100",
+      "latest": "1.0.101",
+      "message": "lark-cli 1.0.101 available, current 1.0.100, run: lark-cli update"
+    }
+  }
+}

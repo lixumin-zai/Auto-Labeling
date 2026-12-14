@@ -1,4 +1,4 @@
 interface:
-  display_name: "Grounding Studio 多页题目框选"
-  short_description: "当前 Agent 主导的多页多边形题目框选、小题/公共题干/手写拆解、跨页衔接与拼图验收"
-  default_prompt: "使用 $question-det，对多页试卷图片完成细粒度多边形题目标注（小题拆分、分离配图、公共题干/完形、手写拆类、例题解析、跨页衔接与残缺标定），实际看图验收并导出。"
+  display_name: "多页试卷框题 ($question-det)"
+  short_description: "仅用于多页试卷/教辅套卷框题：13 类细粒度多边形、小题/配图/公共题干/手写关系、标尺放大与像素漏框审计（目标指代请用 $auto-label）"
+  default_prompt: "使用 $question-det，对整套多页试卷图片完成细粒度多边形题目框选（小题拆解、分离配图、公共题干、手写拆类、跨页衔接），使用 inspect_page/crop_zoom 与像素审计验收后导出。"

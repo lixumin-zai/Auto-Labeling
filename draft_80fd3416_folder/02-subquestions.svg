@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="645" viewBox="0 0 1160 645">
+<rect x="0" y="0" width="1160" height="645" rx="18" stroke="#eff3f8" stroke-width="2" fill="#f6f8fc"/>
+<rect x="30" y="28" width="43" height="34" rx="8" stroke="#17243b" stroke-width="2" fill="#17243b"/>
+<text x="40" y="52" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="21" font-weight="600" fill="white">02</text>
+<text x="87" y="54" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="29" font-weight="600" fill="#17243b">拆分：可独立作答的小题，要保留独立身份</text>
+<text x="30" y="92" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="19" font-weight="400" fill="#65758b">题干、小题和解题步骤是三种不同内容。不要只因出现序号就拆题。</text>
+<rect x="30" y="116" width="535" height="480" rx="10" stroke="#d7e0ed" stroke-width="2" fill="white"/>
+<text x="48" y="149" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="600" fill="#078a79">需要拆：公共题干 + 两个独立设问</text>
+<path d="M 62 171 H 509 L 531 193 V 513 H 62 Z" fill="#ffffff" stroke="#cbd6e6" stroke-width="2"/>
+<line x1="509" y1="171" x2="509" y2="193" stroke="#dce4ee" stroke-width="2"/>
+<line x1="509" y1="193" x2="531" y2="193" stroke="#dce4ee" stroke-width="2"/>
+<text x="85" y="232" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="20" font-weight="400" fill="#17243b">2. 已知长方形的长为 9 厘米，</text>
+<text x="85" y="263" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="20" font-weight="400" fill="#17243b">   宽为 6 厘米，回答下列问题。</text>
+<rect x="77" y="185" width="430" height="88" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8" fill-opacity="0.07"/>
+<rect x="77" y="185" width="102" height="26" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8"/>
+<text x="82" y="205" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q2 题干</text>
+<text x="90" y="338" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="400" fill="#17243b">（1）求长方形的周长。</text>
+<rect x="77" y="289" width="430" height="65" rx="0" stroke="#078a79" stroke-width="2" fill="#078a79" fill-opacity="0.07"/>
+<rect x="77" y="289" width="102" height="26" rx="0" stroke="#078a79" stroke-width="2" fill="#078a79"/>
+<text x="82" y="309" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q2(1)</text>
+<text x="90" y="429" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="400" fill="#17243b">（2）求长方形的面积。</text>
+<rect x="77" y="380" width="430" height="65" rx="0" stroke="#8057d5" stroke-width="2" fill="#8057d5" fill-opacity="0.07"/>
+<rect x="77" y="380" width="102" height="26" rx="0" stroke="#8057d5" stroke-width="2" fill="#8057d5"/>
+<text x="82" y="400" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q2(2)</text>
+<text x="48" y="552" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="21" font-weight="400" fill="#078a79">两道小题都关联 Q2；题干只框一次。</text>
+<rect x="595" y="116" width="535" height="480" rx="10" stroke="#d7e0ed" stroke-width="2" fill="white"/>
+<text x="613" y="149" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="22" font-weight="600" fill="#17243b">保持一题：题内列举、步骤和作答空格</text>
+<path d="M 627 171 H 1074 L 1096 193 V 513 H 627 Z" fill="#ffffff" stroke="#cbd6e6" stroke-width="2"/>
+<line x1="1074" y1="171" x2="1074" y2="193" stroke="#dce4ee" stroke-width="2"/>
+<line x1="1074" y1="193" x2="1096" y2="193" stroke="#dce4ee" stroke-width="2"/>
+<text x="652" y="240" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="20" font-weight="400" fill="#17243b">3. 按下列步骤测量一片树叶的面积。</text>
+<text x="652" y="271" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="20" font-weight="400" fill="#17243b">① 在方格纸上描出轮廓。</text>
+<text x="652" y="302" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="20" font-weight="400" fill="#17243b">② 数出完整方格。</text>
+<text x="652" y="333" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="20" font-weight="400" fill="#17243b">③ 估算剩余部分，写出面积。</text>
+<rect x="642" y="190" width="430" height="243" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8" fill-opacity="0.07"/>
+<rect x="642" y="190" width="52" height="26" rx="0" stroke="#356be8" stroke-width="2" fill="#356be8"/>
+<text x="647" y="210" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="17" font-weight="600" fill="white">Q3</text>
+<text x="653" y="407" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="21" font-weight="400" fill="#17243b">结果：________ 平方厘米。</text>
+<text x="613" y="552" font-family="PingFang SC, Noto Sans SC, sans-serif" font-size="21" font-weight="400" fill="#17243b">只有一个作答目标；步骤不自动变成小题。</text>
+</svg>

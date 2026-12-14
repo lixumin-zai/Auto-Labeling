@@ -39,7 +39,16 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
-from harness import ImageInput, ingest_image
+from core.geometry import polygon_self_intersects
+from core.image_io import ImageInput, ingest_image
+from core.rendering import (
+    LabelPlacer,
+    draw_wrapped_footer,
+    hex_to_rgb as _core_hex_to_rgb,
+    load_font as _core_load_font,
+    open_pil_image as _core_open_pil_image,
+    pil_to_data_url as _core_pil_to_data_url,
+)
 from refdet import (
     CostSummary,
     PricingConfig,
@@ -363,6 +372,7 @@ class RegionAnnotation(BaseModel):
     last_line_snippet: str = ""
     color: str = "#2563eb"
     confidence: float | None = None
+    raw_coord_clamped: bool = False
 
 
 class RelationEdge(BaseModel):
@@ -457,6 +467,7 @@ class QuestionDetValidationIssue(BaseModel):
     page_index: int | None = None
     region_id: str | None = None
     bind_id: str | None = None
+    bbox_norm: tuple[int, int, int, int] | None = None
     message: str
 
 
@@ -480,6 +491,8 @@ class QuestionDetConfig(BaseModel):
     concurrency: int = Field(default=2, ge=1, le=6)
     max_cost_cny: float = Field(default=3.0, ge=0.05, le=100.0)
     always_verify_page_boundaries: bool = False
+    enable_pixel_audit: bool = True
+    verifier_model: str | None = None
     render_crops: bool = False
     temperature: float = Field(default=0.1, ge=0.0, le=1.0)
 
@@ -727,18 +740,69 @@ def analyze_page_layout_prior(image: ImageSource) -> dict[str, Any]:
                 hi = min(tw - 2, int(tw * hi_frac))
                 if hi <= lo:
                     return None
-                # 5-pixel sliding window average ink density
-                best_x = None
-                best_val = 999.0
+                # 5-pixel sliding window average ink density; pick center of min-ink plateau
+                window_vals: list[tuple[int, float]] = []
                 for x in range(lo, hi):
                     val = sum(col_ink[max(0, x - 2) : min(tw, x + 3)]) / 5.0
-                    if val < best_val:
-                        best_val = val
-                        best_x = x
+                    window_vals.append((x, val))
+                if not window_vals:
+                    return None
+                best_val = min(v for _, v in window_vals)
+                plateau = [x for x, v in window_vals if v <= best_val + 0.002]
+                best_x = plateau[len(plateau) // 2] if plateau else None
                 mean_ink = sum(col_ink[int(tw * 0.08) : int(tw * 0.92)]) / max(1, int(tw * 0.84))
-                if best_x is not None and best_val < min(0.035, mean_ink * 0.35):
-                    return int(round(best_x / tw * 1000))
-                return None
+                if best_x is None or best_val >= min(0.032, mean_ink * 0.30):
+                    return None
+                # Verify real multi-column structure: both left and right sides of the gutter must
+                # carry meaningful ink across multiple vertical bands (prevents single-column pages
+                # with short lines on the right from being falsely flagged as double_column!).
+                left_lo = max(1, int(tw * 0.08))
+                left_hi = max(left_lo + 1, best_x - 4)
+                right_lo = min(tw - 2, best_x + 5)
+                right_hi = max(right_lo + 1, int(tw * 0.92))
+                band_count = 6
+                band_h = max(4, span_y // band_count)
+                both_active_bands = 0
+                for b in range(band_count):
+                    by0 = y_start + b * band_h
+                    by1 = min(y_end, by0 + band_h)
+                    if by1 <= by0:
+                        continue
+                    l_ink = sum(
+                        1
+                        for y in range(by0, by1)
+                        for x in range(left_lo, left_hi)
+                        if pixels[y * tw + x] < ink_thresh
+                    ) / max(1, (by1 - by0) * (left_hi - left_lo))
+                    r_ink = sum(
+                        1
+                        for y in range(by0, by1)
+                        for x in range(right_lo, right_hi)
+                        if pixels[y * tw + x] < ink_thresh
+                    ) / max(1, (by1 - by0) * (right_hi - right_lo))
+                    if l_ink >= 0.015 and r_ink >= 0.015:
+                        both_active_bands += 1
+                if both_active_bands < 3:
+                    return None
+                # Real multi-column gutters must NOT be crossed repeatedly by full-width text lines.
+                text_rows = 0
+                gutter_hit_rows = 0
+                bridging_rows = 0
+                for y in range(y_start, y_end):
+                    if not any(pixels[y * tw + x] < ink_thresh for x in range(left_lo, right_hi)):
+                        continue
+                    text_rows += 1
+                    if any(pixels[y * tw + x] < ink_thresh for x in range(max(0, best_x - 3), min(tw, best_x + 4))):
+                        gutter_hit_rows += 1
+                    near_l = any(pixels[y * tw + x] < ink_thresh for x in range(max(0, best_x - 6), best_x + 1))
+                    near_r = any(pixels[y * tw + x] < ink_thresh for x in range(best_x, min(tw, best_x + 7)))
+                    if near_l and near_r:
+                        bridging_rows += 1
+                if text_rows > 0 and (
+                    gutter_hit_rows / text_rows > 0.07 or bridging_rows / text_rows > 0.05
+                ):
+                    return None
+                return int(round(best_x / tw * 1000))
 
             if aspect >= 1.18:
                 mid = _find_gutter(0.45, 0.55)
@@ -784,10 +848,36 @@ def assign_column_index(bbox_norm: tuple[int, int, int, int], splits: list[int])
 # 4. Normalization, Graph Coloring, Entity Aggregation & Macro Merging
 # ---------------------------------------------------------------------------
 
-_FIGURE_NO_RE = re.compile(r"第\s*(\d+)\s*(?:题|小题)?\s*图")
+_FIGURE_RANGE_RE = re.compile(r"第\s*(\d+)\s*[~～\-—至到、,，]\s*(\d+)\s*(?:题|小题)?\s*图")
+_FIGURE_NO_RE = re.compile(r"(?:第\s*(\d+)\s*(?:题|小题)?\s*图|(?<![0-9])题\s*(\d+)\s*图)")
 _MENTIONS_FIGURE_RE = re.compile(r"(?:如图|下图|上图|如图所示|见图|右图|左图|图\s*[（(]?\s*1|图\s*\d)")
 _MENTIONS_SHARED_RE = re.compile(r"(?:根据上文|结合上述材料|阅读下面|结合材料|由上表|根据材料)")
 _RANGE_SCOPE_RE = re.compile(r"(\d+)\s*[~～\-—至到、,，]\s*(\d+)\s*题")
+_PAGE_NO_INT_RE = re.compile(r"(\d+)")
+
+
+def _parse_printed_page_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    m = _PAGE_NO_INT_RE.search(str(raw).strip())
+    return int(m.group(1)) if m else None
+
+
+def _extract_caption_question_numbers(caption: str) -> set[int]:
+    """Extract question number(s) referenced by a figure caption (handles single & range captions)."""
+    nums: set[int] = set()
+    m_range = _FIGURE_RANGE_RE.search(caption)
+    if m_range:
+        lo, hi = int(m_range.group(1)), int(m_range.group(2))
+        if lo <= hi and hi - lo <= 20:
+            nums.update(range(lo, hi + 1))
+            return nums
+    m_single = _FIGURE_NO_RE.search(caption)
+    if m_single:
+        val = m_single.group(1) or m_single.group(2)
+        if val:
+            nums.add(int(val))
+    return nums
 
 
 def _entity_kind_for_category(category: RegionCategory) -> EntityKind:
@@ -1019,6 +1109,33 @@ def build_macro_boxes(doc: QuestionDetectionDocument) -> list[MacroDisplayBox]:
                             break
                     if merged:
                         break
+
+            # Avoid emitting noisy standalone macro boxes for tiny isolated handwriting fragments
+            # that couldn't merge only because a shared material sat in between; fold them into
+            # the nearest same-page non-handwriting cluster of the same root when overlapping/close,
+            # or drop them from the Macro summary view (they remain fully visible in Fine view).
+            non_hw_clusters = [
+                cl for cl in clusters if any(r.category != "handwritten_answer" for r in cl)
+            ]
+            if non_hw_clusters:
+                cleaned_clusters: list[list[RegionAnnotation]] = []
+                for cl in clusters:
+                    if all(r.category == "handwritten_answer" for r in cl):
+                        # If it overlaps an existing non-hw cluster of the same root, fold without expanding bbox past foreigns
+                        cl_bb = _cluster_bbox(cl)
+                        attached = False
+                        for target_cl in non_hw_clusters:
+                            t_bb = _cluster_bbox(target_cl)
+                            if bbox_intersection_area(cl_bb, t_bb) > 0:
+                                target_cl.extend(cl)
+                                attached = True
+                                break
+                        if not attached:
+                            # Keep handwriting in Fine view; don't clutter Macro view with duplicate Q8-3/Q8-4 pills
+                            continue
+                    else:
+                        cleaned_clusters.append(cl)
+                clusters = cleaned_clusters
 
             for cl in clusters:
                 bb = _cluster_bbox(cl)
@@ -1337,8 +1454,186 @@ def normalize_document(doc: QuestionDetectionDocument) -> QuestionDetectionDocum
 # ---------------------------------------------------------------------------
 
 
-def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetValidationReport:
-    """Run comprehensive deterministic checks across all pages, polygons, captions, and relations."""
+def audit_exam_page_pixels(
+    image: ImageSource,
+    page: PageAnnotation,
+) -> list[QuestionDetValidationIssue]:
+    """Pixel-level exam verification: detect uncovered ink blocks, excessive answer whitespace, and border ink clipping."""
+    if Image is None or ImageDraw is None or page.layout_type == "non_question":
+        return []
+    base = _core_open_pil_image(image)
+    if base is None:
+        return []
+
+    issues: list[QuestionDetValidationIssue] = []
+    gray = base.convert("L")
+    tw = 250
+    th = max(80, int(round(gray.height * (tw / max(1, gray.width)))))
+    small = gray.resize((tw, th), Image.Resampling.BILINEAR)
+    px = list(small.tobytes())
+
+    # Adaptive ink threshold ignoring light paper grain / bleed-through
+    y_body0 = int(th * 0.10)
+    y_body1 = int(th * 0.92)
+    x_body0 = int(tw * 0.04)
+    x_body1 = int(tw * 0.96)
+    body_vals = sorted(
+        px[y * tw + x] for y in range(y_body0, y_body1) for x in range(x_body0, x_body1)
+    )
+    if not body_vals:
+        return []
+    bg_p75 = body_vals[int(len(body_vals) * 0.75)]
+    ink_thresh = max(55, min(195, int(bg_p75 * 0.76)))
+
+    # Build ink bitmap on downsampled grid
+    ink_grid = [1 if v < ink_thresh else 0 for v in px]
+
+    # 1. Check per-region excessive trailing whitespace & border ink clipping
+    sx = tw / 1000.0
+    sy = th / 1000.0
+    covered_mask = Image.new("L", (tw, th), 0)
+    cdraw = ImageDraw.Draw(covered_mask)
+
+    for reg in page.regions:
+        pts_s = [(p[0] * sx, p[1] * sy) for p in reg.polygon_norm]
+        if len(pts_s) >= 3:
+            cdraw.polygon(pts_s, fill=255)
+            cdraw.line(pts_s + [pts_s[0]], fill=255, width=4)
+
+        if reg.category in ("question", "question_stem", "sub_question", "example_question"):
+            bx1 = max(0, min(tw - 1, int(round(reg.bbox_norm[0] * sx))))
+            by1 = max(0, min(th - 1, int(round(reg.bbox_norm[1] * sy))))
+            bx2 = max(bx1 + 1, min(tw, int(round(reg.bbox_norm[2] * sx))))
+            by2 = max(by1 + 1, min(th, int(round(reg.bbox_norm[3] * sy))))
+            bh = by2 - by1
+            bw = bx2 - bx1
+            # Check bottom 35% blank space on tall question boxes (>16% page height)
+            if (reg.bbox_norm[3] - reg.bbox_norm[1]) >= 160 and bh >= 24 and bw >= 20:
+                tail_y0 = by1 + int(bh * 0.65)
+                tail_total = max(1, (by2 - tail_y0) * bw)
+                tail_ink = sum(
+                    ink_grid[y * tw + x] for y in range(tail_y0, by2) for x in range(bx1, bx2)
+                )
+                if tail_ink / tail_total < 0.0025:
+                    issues.append(
+                        QuestionDetValidationIssue(
+                            severity="warning",
+                            code="EXCESSIVE_WHITESPACE_BOX",
+                            page_index=page.page_index,
+                            region_id=reg.region_id,
+                            bind_id=reg.bind_id,
+                            bbox_norm=reg.bbox_norm,
+                            message=f"区域 {reg.region_id} ({reg.q_label}) 底部 35% 几乎无文字墨迹，疑似框入大块空白答题区，请收紧底边",
+                        )
+                    )
+            # Check dense ink sitting directly on top/bottom/left/right edge (clipped text)
+            if bw >= 12 and bh >= 10:
+                clipped_sides: list[str] = []
+                top_ink = sum(ink_grid[by1 * tw + x] for x in range(bx1, bx2)) / max(1, bw)
+                bot_ink = sum(ink_grid[(by2 - 1) * tw + x] for x in range(bx1, bx2)) / max(1, bw)
+                left_ink = sum(ink_grid[y * tw + bx1] for y in range(by1, by2)) / max(1, bh)
+                right_ink = sum(ink_grid[y * tw + (bx2 - 1)] for y in range(by1, by2)) / max(1, bh)
+                if top_ink > 0.22:
+                    clipped_sides.append("上边")
+                if bot_ink > 0.22:
+                    clipped_sides.append("下边")
+                if left_ink > 0.26:
+                    clipped_sides.append("左边")
+                if right_ink > 0.26:
+                    clipped_sides.append("右边")
+                if clipped_sides:
+                    issues.append(
+                        QuestionDetValidationIssue(
+                            severity="warning",
+                            code="BORDER_INK_CLIP",
+                            page_index=page.page_index,
+                            region_id=reg.region_id,
+                            bind_id=reg.bind_id,
+                            bbox_norm=reg.bbox_norm,
+                            message=f"区域 {reg.region_id} ({reg.q_label}) 的{'/'.join(clipped_sides)}压在密集笔画上，请确认未切字或切图",
+                        )
+                    )
+
+    # 2. Find substantial uncovered ink blocks inside the page body (missed questions / figures!)
+    cov = list(covered_mask.tobytes())
+    uncovered = [
+        1 if (ink_grid[i] and not cov[i]) else 0 for i in range(tw * th)
+    ]
+    # Coarse 10x8 block pooling to find contiguous unboxed text/figure blocks cleanly
+    cell_w, cell_h = 8, 8
+    gw, gh = (tw + cell_w - 1) // cell_w, (th + cell_h - 1) // cell_h
+    active_cells: set[tuple[int, int]] = set()
+    cell_ink_counts: dict[tuple[int, int], int] = {}
+    for gy in range(gh):
+        py0 = max(y_body0, gy * cell_h)
+        py1 = min(y_body1, (gy + 1) * cell_h)
+        if py1 <= py0:
+            continue
+        for gx in range(gw):
+            px0 = max(x_body0, gx * cell_w)
+            px1 = min(x_body1, (gx + 1) * cell_w)
+            if px1 <= px0:
+                continue
+            cnt = sum(uncovered[y * tw + x] for y in range(py0, py1) for x in range(px0, px1))
+            if cnt >= 4:
+                active_cells.add((gx, gy))
+                cell_ink_counts[(gx, gy)] = cnt
+
+    visited: set[tuple[int, int]] = set()
+    body_area = max(1, (x_body1 - x_body0) * (y_body1 - y_body0))
+    uncovered_blocks: list[tuple[int, tuple[int, int, int, int]]] = []
+    for cell in active_cells:
+        if cell in visited:
+            continue
+        stack = [cell]
+        comp: list[tuple[int, int]] = []
+        visited.add(cell)
+        while stack:
+            cx, cy = stack.pop()
+            comp.append((cx, cy))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    nb = (cx + dx, cy + dy)
+                    if nb in active_cells and nb not in visited:
+                        visited.add(nb)
+                        stack.append(nb)
+        total_ink = sum(cell_ink_counts[c] for c in comp)
+        gx1 = min(c[0] for c in comp) * cell_w
+        gy1 = min(c[1] for c in comp) * cell_h
+        gx2 = min(tw, (max(c[0] for c in comp) + 1) * cell_w)
+        gy2 = min(th, (max(c[1] for c in comp) + 1) * cell_h)
+        comp_area = (gx2 - gx1) * (gy2 - gy1)
+        # Skip small marks/section headers/single stamps; flag substantial unboxed content blocks
+        if total_ink >= 90 and comp_area >= body_area * 0.025 and (gy2 - gy1) >= int(th * 0.04):
+            bn = (
+                max(0, min(999, int(round(gx1 / tw * 1000)))),
+                max(0, min(999, int(round(gy1 / th * 1000)))),
+                max(1, min(1000, int(round(gx2 / tw * 1000)))),
+                max(1, min(1000, int(round(gy2 / th * 1000)))),
+            )
+            uncovered_blocks.append((total_ink, bn))
+
+    uncovered_blocks.sort(key=lambda item: -item[0])
+    for _, bn in uncovered_blocks[:3]:
+        issues.append(
+            QuestionDetValidationIssue(
+                severity="warning",
+                code="UNCOVERED_INK_BLOCK",
+                page_index=page.page_index,
+                bbox_norm=bn,
+                message=f"Page {page.page_index} 区域 bbox={list(bn)} 存在大片未框选墨迹，请核查是否漏标题目/小题/配图/手写（若为标题或水印可忽略）",
+            )
+        )
+
+    return issues
+
+
+def validate_question_document(
+    doc: QuestionDetectionDocument,
+    *,
+    images: list[ImageSource] | None = None,
+) -> QuestionDetValidationReport:
+    """Run comprehensive deterministic checks across all pages, polygons, captions, relations, and optional pixels."""
     issues: list[QuestionDetValidationIssue] = []
     entity_map = {e.bind_id: e for e in doc.entities}
     region_map: dict[str, RegionAnnotation] = {}
@@ -1354,6 +1649,11 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
             issues.append(QuestionDetValidationIssue(
                 severity="error", code="NON_QUESTION_REGIONS", page_index=index,
                 message="非题目页应留空，请检查版面类型或清除误标区域",
+            ))
+        if page.layout_type != "non_question" and not page.regions:
+            issues.append(QuestionDetValidationIssue(
+                severity="error", code="EMPTY_QUESTION_PAGE", page_index=index,
+                message=f"Page {index} 未标出任何题框；若该页确实不含题目，请将 layout_type 设为 non_question",
             ))
         for reg in page.regions:
             if not reg.region_id.strip() or reg.region_id in region_map:
@@ -1373,7 +1673,7 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
         regs = page.regions
         for reg in regs:
             area = polygon_area(reg.polygon_norm)
-            if len(reg.polygon_norm) < 3 or area < 25.0:
+            if len(reg.polygon_norm) < 3:
                 issues.append(
                     QuestionDetValidationIssue(
                         severity="error",
@@ -1381,18 +1681,60 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                         page_index=page.page_index,
                         region_id=reg.region_id,
                         bind_id=reg.bind_id,
-                        message=f"区域 {reg.region_id} ({reg.q_label}) 多边形顶点不足或面积过小 ({area:.1f})",
+                        bbox_norm=reg.bbox_norm,
+                        message=f"区域 {reg.region_id} ({reg.q_label}) 多边形顶点不足 3 个",
+                    )
+                )
+            elif polygon_self_intersects(reg.polygon_norm):
+                issues.append(
+                    QuestionDetValidationIssue(
+                        severity="error",
+                        code="SELF_INTERSECTING_POLYGON",
+                        page_index=page.page_index,
+                        region_id=reg.region_id,
+                        bind_id=reg.bind_id,
+                        bbox_norm=reg.bbox_norm,
+                        message=f"区域 {reg.region_id} ({reg.q_label}) 多边形边线自相交，请按顺时针或逆时针重新整理顶点",
+                    )
+                )
+            elif area < 25.0:
+                issues.append(
+                    QuestionDetValidationIssue(
+                        severity="error",
+                        code="INVALID_POLYGON",
+                        page_index=page.page_index,
+                        region_id=reg.region_id,
+                        bind_id=reg.bind_id,
+                        bbox_norm=reg.bbox_norm,
+                        message=f"区域 {reg.region_id} ({reg.q_label}) 多边形面积过小 ({area:.1f})",
                     )
                 )
 
-            # Figure caption vs linked printed_no consistency check
+            if reg.raw_coord_clamped:
+                issues.append(
+                    QuestionDetValidationIssue(
+                        severity="warning",
+                        code="OUT_OF_BOUNDS_CLAMPED",
+                        page_index=page.page_index,
+                        region_id=reg.region_id,
+                        bind_id=reg.bind_id,
+                        bbox_norm=reg.bbox_norm,
+                        message=f"区域 {reg.region_id} ({reg.q_label}) 原始预测坐标明显超出 0..1000 边界已被截断，请复核定位是否漂移",
+                    )
+                )
+
+            # Figure caption vs linked printed_no consistency check (handles single & range captions)
             if reg.figure_caption:
-                m = _FIGURE_NO_RE.search(reg.figure_caption)
-                if m:
-                    cap_no = m.group(1)
+                cap_nums = _extract_caption_question_numbers(reg.figure_caption)
+                if cap_nums:
                     target_ent = entity_map.get(reg.root_bind_id) or entity_map.get(reg.bind_id)
-                    if target_ent and target_ent.printed_no and target_ent.printed_no.isdigit():
-                        if target_ent.printed_no != cap_no:
+                    if (
+                        target_ent
+                        and target_ent.entity_kind != "shared_material"
+                        and target_ent.printed_no
+                        and target_ent.printed_no.isdigit()
+                    ):
+                        if int(target_ent.printed_no) not in cap_nums:
                             issues.append(
                                 QuestionDetValidationIssue(
                                     severity="error",
@@ -1400,8 +1742,9 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                                     page_index=page.page_index,
                                     region_id=reg.region_id,
                                     bind_id=reg.bind_id,
+                                    bbox_norm=reg.bbox_norm,
                                     message=(
-                                        f"配图 {reg.region_id} 图题为「{reg.figure_caption}」(题号 {cap_no})，"
+                                        f"配图 {reg.region_id} 图题为「{reg.figure_caption}」(题号 {sorted(cap_nums)})，"
                                         f"但绑定到了题号 {target_ent.printed_no} ({target_ent.q_label})"
                                     ),
                                 )
@@ -1417,6 +1760,7 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                         page_index=page.page_index,
                         region_id=reg.region_id,
                         bind_id=reg.bind_id,
+                        bbox_norm=reg.bbox_norm,
                         message=f"区域 {reg.region_id} ({reg.q_label}) 紧贴图像边缘 {touching}，请确认是否被裁切残缺",
                     )
                 )
@@ -1435,6 +1779,7 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                             page_index=page.page_index,
                             region_id=reg.region_id,
                             bind_id=reg.bind_id,
+                            bbox_norm=reg.bbox_norm,
                             message=f"小题 {reg.region_id} ({reg.q_label}) 尚未关联大题题干或公共题干",
                         )
                     )
@@ -1451,6 +1796,7 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                             page_index=page.page_index,
                             region_id=reg.region_id,
                             bind_id=reg.bind_id,
+                            bbox_norm=reg.bbox_norm,
                             message=f"手写解答 {reg.region_id} ({reg.q_label}) 未绑定对应的题目/小题",
                         )
                     )
@@ -1467,6 +1813,7 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                             page_index=page.page_index,
                             region_id=reg.region_id,
                             bind_id=reg.bind_id,
+                            bbox_norm=reg.bbox_norm,
                             message=f"印刷解析 {reg.region_id} ({reg.q_label}) 未绑定对应例题",
                         )
                     )
@@ -1490,6 +1837,7 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                             page_index=page.page_index,
                             region_id=rb.region_id,
                             bind_id=rb.bind_id,
+                            bbox_norm=rb.bbox_norm,
                             message=f"区域 {ra.region_id} 与 {rb.region_id} 高度重复 (IoU={iou:.2f})",
                         )
                     )
@@ -1505,8 +1853,30 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                 ):
                     continue
 
-                # Allowed overlap: inline figure or sub_question nested inside its own root_bind_id
+                # Same root_bind_id: allow inline figure/table nested inside its own question/stem/sub_question,
+                # BUT catch overlapping sibling sub_questions or question_stem overlapping sub_question!
                 if ra.root_bind_id == rb.root_bind_id:
+                    same_family_aux = (
+                        (ra.category in AUXILIARY_CATEGORIES and rb.category in QUESTION_TEXT_CATEGORIES)
+                        or (rb.category in AUXILIARY_CATEGORIES and ra.category in QUESTION_TEXT_CATEGORIES)
+                    )
+                    if same_family_aux or ra.bind_id == rb.bind_id:
+                        continue
+                    if min_ov > 0.15:
+                        issues.append(
+                            QuestionDetValidationIssue(
+                                severity="error",
+                                code="SUB_QUESTION_OVERLAP",
+                                page_index=page.page_index,
+                                region_id=ra.region_id,
+                                bind_id=ra.bind_id,
+                                bbox_norm=ra.bbox_norm,
+                                message=(
+                                    f"同大题内子区域发生重叠：{ra.region_id}({ra.q_label}) 与 "
+                                    f"{rb.region_id}({rb.q_label}) 重叠占比 {min_ov:.0%}，请拆清题干与小题边界"
+                                ),
+                            )
+                        )
                     continue
 
                 # Disallowed foreign overlap (e.g., L-shape swallowing neighbor question's figure!)
@@ -1518,12 +1888,17 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                             page_index=page.page_index,
                             region_id=ra.region_id,
                             bind_id=ra.bind_id,
+                            bbox_norm=ra.bbox_norm,
                             message=(
                                 f"不同实体框发生重叠：{ra.region_id}({ra.q_label}) 与 "
                                 f"{rb.region_id}({rb.q_label}) 重叠占比 {min_ov:.0%}，请拆框或收紧多边形"
                             ),
                         )
                     )
+
+        # Optional pixel-level audit when page images are available
+        if images is not None and 0 <= page.page_index < len(images):
+            issues.extend(audit_exam_page_pixels(images[page.page_index], page))
 
     # 2. Relation graph integrity checks
     for rel in doc.relations:
@@ -1594,10 +1969,31 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                 )
             )
 
-    # 4. Cross-page boundary sanity check
+    # 4. Cross-page boundary & printed page-number gap sanity checks
     for idx in range(len(doc.pages) - 1):
         p_cur = doc.pages[idx]
         p_nxt = doc.pages[idx + 1]
+        n_cur = _parse_printed_page_int(p_cur.printed_page_no)
+        n_nxt = _parse_printed_page_int(p_nxt.printed_page_no)
+        page_gap = n_cur is not None and n_nxt is not None and n_nxt != n_cur + 1
+        if page_gap:
+            cur_binds = {r.bind_id for r in p_cur.regions}
+            nxt_binds = {r.bind_id for r in p_nxt.regions}
+            merged_across_gap = cur_binds & nxt_binds
+            for bid in sorted(merged_across_gap):
+                issues.append(
+                    QuestionDetValidationIssue(
+                        severity="error",
+                        code="CROSS_PAGE_ON_PAGE_GAP",
+                        page_index=p_cur.page_index,
+                        bind_id=bid,
+                        message=(
+                            f"印刷页码跳号（Page {p_cur.page_index} 为第 {n_cur} 页 → Page {p_nxt.page_index} 为第 {n_nxt} 页），"
+                            f"严禁将实体 {bid} 跨缺页合并，请拆开并标记残缺"
+                        ),
+                    )
+                )
+
         cur_non_hw = [r for r in p_cur.regions if r.category != "handwritten_answer"]
         nxt_non_hw = [r for r in p_nxt.regions if r.category != "handwritten_answer"]
         if cur_non_hw and nxt_non_hw:
@@ -1617,6 +2013,7 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
                         page_index=p_cur.page_index,
                         region_id=tail.region_id,
                         bind_id=tail.bind_id,
+                        bbox_norm=tail.bbox_norm,
                         message=(
                             f"Page {p_cur.page_index} 末尾 {tail.q_label} 未完且 "
                             f"Page {p_nxt.page_index} 顶部 {head.q_label} 似为续段，但既未跨页合并也未标记缺页残缺"
@@ -1800,10 +2197,18 @@ def render_page_overlay_pil(
             overlay.alpha_composite(layer)
 
         draw = ImageDraw.Draw(overlay, "RGBA")
+        placer = LabelPlacer(rw, rh, margin=2, padding=2)
         for b in boxes:
             rgb = _hex_to_rgb(b.color)
-            x1, y1, x2, _ = b.bbox_px
-            _draw_corner_pill(draw, b.display_tag, x2 * sx, y1 * sy, rw, rh, rgb, font)
+            x1, y1, x2, y2 = b.bbox_px
+            placer.place_and_draw(
+                draw,
+                b.display_tag,
+                box=(x1 * sx, y1 * sy, x2 * sx, y2 * sy),
+                rgb=rgb,
+                font=font,
+                prefer="top_right",
+            )
     else:
         page = next((p for p in doc.pages if p.page_index == page_index), None)
         regs = list(page.regions) if page else []
@@ -1818,7 +2223,7 @@ def render_page_overlay_pil(
             pts = [(x * sx, y * sy) for x, y in r.polygon_px]
             layer = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
             ldraw = ImageDraw.Draw(layer, "RGBA")
-            fill_alpha = 38 if r.category == "handwritten_answer" else 28
+            fill_alpha = 34 if r.category == "handwritten_answer" else 24
             ldraw.polygon(pts, fill=(rgb[0], rgb[1], rgb[2], fill_alpha))
             _draw_styled_polyline(ldraw, pts, (rgb[0], rgb[1], rgb[2], 242), max(2, stroke_w - 1), style)
             overlay.alpha_composite(layer)
@@ -1846,6 +2251,7 @@ def render_page_overlay_pil(
                     draw.ellipse((sc[0] - 4, sc[1] - 4, sc[0] + 4, sc[1] + 4), fill=(rgb[0], rgb[1], rgb[2], 220))
 
         small_font = _load_font(max(11, font_size - 2))
+        placer = LabelPlacer(rw, rh, margin=2, padding=2)
         for r in regs:
             rgb = _hex_to_rgb(r.color)
             spec = CATEGORY_SPEC_MAP.get(r.category)
@@ -1856,9 +2262,18 @@ def render_page_overlay_pil(
                 tag = f"{r.q_label}·{short_tag}"
                 if r.completeness != "complete":
                     tag += "[残]"
-            x1, y1, x2, _ = r.bbox_px
-            align_left = x1 * sx if r.category == "handwritten_answer" else None
-            _draw_corner_pill(draw, tag, x2 * sx, y1 * sy, rw, rh, rgb, small_font, align_left_x=align_left)
+            x1, y1, x2, y2 = r.bbox_px
+            prefer = "top_left" if r.category == "handwritten_answer" else "top_right"
+            placer.place_and_draw(
+                draw,
+                tag,
+                box=(x1 * sx, y1 * sy, x2 * sx, y2 * sy),
+                rgb=rgb,
+                font=small_font,
+                prefer=prefer,
+                pad_x=5,
+                pad_y=2,
+            )
 
     return Image.alpha_composite(base, overlay).convert("RGB")
 
@@ -1893,14 +2308,25 @@ def render_overview_grid_pil(
     cell_h = max(im.height for im, _ in rendered_pages)
     header_h = 34
     pad = 16
-    footer_h = 32
+    title_font = _load_font(18)
+    footer_font = _load_font(13)
 
+    mode_lbl = "样例总览视图 (Macro)" if mode == "macro" else "细粒度拆解视图 (Fine: 小题/配图/公共题干/手写/例题解析)"
+    summary_txt = (
+        f"{doc.document_name} · {mode_lbl} · {len(doc.pages)} 页 / "
+        f"{len(doc.entities)} 逻辑实体 / {sum(len(p.regions) for p in doc.pages)} 细粒度区域 / "
+        f"{len(doc.relations)} 关联关系 · 虚线=公共题干/解析 · 点线/[残]=残缺题 · →P/←P=跨页"
+    )
     total_w = grid_cols * cell_w + (grid_cols + 1) * pad
+    # Measure wrapped footer lines cleanly so footer text is never clipped on narrow grids
+    tmp_draw = ImageDraw.Draw(Image.new("RGB", (max(200, total_w), 40)))
+    from core.rendering import wrap_text_lines as _wrap_lines
+
+    footer_lines = _wrap_lines(tmp_draw, summary_txt, footer_font, max(180, total_w - pad * 2))
+    footer_h = max(32, len(footer_lines) * 19 + 14)
     total_h = grid_rows * (cell_h + header_h) + (grid_rows + 1) * pad + footer_h
     canvas = Image.new("RGB", (total_w, total_h), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
-    title_font = _load_font(18)
-    footer_font = _load_font(13)
 
     for idx, (im, title) in enumerate(rendered_pages):
         r = idx // grid_cols
@@ -1920,13 +2346,16 @@ def render_overview_grid_pil(
         canvas.paste(im, (ix, iy))
         draw.rectangle((ix - 1, iy - 1, ix + im.width, iy + im.height), outline=(216, 222, 226), width=1)
 
-    mode_lbl = "样例总览视图 (Macro)" if mode == "macro" else "细粒度拆解视图 (Fine: 小题/配图/公共题干/手写/例题解析)"
-    summary_txt = (
-        f"{doc.document_name} · {mode_lbl} · {len(doc.pages)} 页 / "
-        f"{len(doc.entities)} 逻辑实体 / {sum(len(p.regions) for p in doc.pages)} 细粒度区域 / "
-        f"{len(doc.relations)} 关联关系 · 虚线=公共题干/解析 · 点线/[残]=残缺题 · →P/←P=跨页"
+    draw_wrapped_footer(
+        draw,
+        summary_txt,
+        x=pad,
+        y=total_h - footer_h + 7,
+        max_width=max(180, total_w - pad * 2),
+        font=footer_font,
+        fill=(88, 102, 115),
+        line_height=19,
     )
-    draw.text((pad, total_h - footer_h + 7), summary_txt, fill=(88, 102, 115), font=footer_font)
     return canvas
 
 
@@ -2037,21 +2466,87 @@ def render_cross_page_boundary_strip(
     return _pil_to_data_url(canvas, quality=86)
 
 
-def render_region_zoom_crop(image: ImageSource, bbox_norm: tuple[int, int, int, int], pad_norm: int = 45) -> str | None:
-    """Zoom crop around a flagged region for Stage 2 visual self-repair."""
-    base = _open_pil_image(image)
+def render_page_with_rulers_pil(
+    image: ImageSource,
+    *,
+    bbox_norm: tuple[int, int, int, int] | None = None,
+    doc: QuestionDetectionDocument | None = None,
+    page_index: int | None = None,
+    overlay_mode: Literal["none", "fine", "verify", "macro"] = "none",
+    grid_step: int = 100,
+    max_side: int = 1400,
+) -> Any:
+    """Render a full page or zoomed crop with crisp 0..1000 normalized coordinate rulers & optional overlay."""
+    if Image is None or ImageDraw is None:
+        return None
+    if doc is not None and page_index is not None and overlay_mode != "none":
+        base = render_page_overlay_pil(image, doc, page_index, mode=overlay_mode, max_side=max_side)
+    else:
+        raw_base = _open_pil_image(image)
+        base = raw_base.convert("RGB") if raw_base is not None else None
     if base is None:
         return None
-    x1 = max(0, int((bbox_norm[0] - pad_norm) / 1000.0 * base.width))
-    y1 = max(0, int((bbox_norm[1] - pad_norm) / 1000.0 * base.height))
-    x2 = min(base.width, int((bbox_norm[2] + pad_norm) / 1000.0 * base.width))
-    y2 = min(base.height, int((bbox_norm[3] + pad_norm) / 1000.0 * base.height))
+
+    x0_n, y0_n, x1_n, y1_n = (0, 0, 1000, 1000)
+    if bbox_norm is not None:
+        x0_n = max(0, min(999, int(bbox_norm[0])))
+        y0_n = max(0, min(999, int(bbox_norm[1])))
+        x1_n = max(x0_n + 1, min(1000, int(bbox_norm[2])))
+        y1_n = max(y0_n + 1, min(1000, int(bbox_norm[3])))
+        px1 = int(round(x0_n / 1000.0 * base.width))
+        py1 = int(round(y0_n / 1000.0 * base.height))
+        px2 = max(px1 + 2, int(round(x1_n / 1000.0 * base.width)))
+        py2 = max(py1 + 2, int(round(y1_n / 1000.0 * base.height)))
+        base = base.crop((px1, py1, px2, py2))
+
+    scale = min(2.4, max_side / max(base.width, base.height, 1)) if bbox_norm is not None else min(1.0, max_side / max(base.width, base.height, 1))
+    if abs(scale - 1.0) > 0.05:
+        base = base.resize(
+            (max(64, int(round(base.width * scale))), max(64, int(round(base.height * scale)))),
+            Image.Resampling.LANCZOS,
+        )
+
+    margin_l, margin_t = 38, 26
+    canvas = Image.new("RGB", (base.width + margin_l + 6, base.height + margin_t + 6), (248, 250, 252))
+    canvas.paste(base, (margin_l, margin_t))
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay, "RGBA")
+    draw = ImageDraw.Draw(canvas)
+    font = _load_font(11)
+
+    span = max(x1_n - x0_n, y1_n - y0_n)
+    step = max(10, min(250, grid_step if grid_step > 0 else (25 if span <= 200 else (50 if span <= 450 else 100))))
+
+    # Vertical gridlines & top X ticks
+    gx = ((x0_n + step - 1) // step) * step
+    while gx <= x1_n:
+        px = margin_l + int(round((gx - x0_n) / max(1, x1_n - x0_n) * base.width))
+        odraw.line([(px, margin_t), (px, margin_t + base.height)], fill=(37, 99, 235, 72), width=1)
+        draw.text((max(margin_l, px - 12), 6), str(gx), fill=(30, 64, 175), font=font)
+        gx += step
+
+    # Horizontal gridlines & left Y ticks
+    gy = ((y0_n + step - 1) // step) * step
+    while gy <= y1_n:
+        py = margin_t + int(round((gy - y0_n) / max(1, y1_n - y0_n) * base.height))
+        odraw.line([(margin_l, py), (margin_l + base.width, py)], fill=(37, 99, 235, 72), width=1)
+        draw.text((4, max(margin_t, py - 6)), str(gy), fill=(30, 64, 175), font=font)
+        gy += step
+
+    return Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+
+
+def render_region_zoom_crop(image: ImageSource, bbox_norm: tuple[int, int, int, int], pad_norm: int = 45) -> str | None:
+    """Zoom crop around a flagged region with coordinate rulers for Stage 2 visual self-repair."""
+    x1 = max(0, bbox_norm[0] - pad_norm)
+    y1 = max(0, bbox_norm[1] - pad_norm)
+    x2 = min(1000, bbox_norm[2] + pad_norm)
+    y2 = min(1000, bbox_norm[3] + pad_norm)
     if x2 <= x1 or y2 <= y1:
         return None
-    crop = base.crop((x1, y1, x2, y2)).convert("RGB")
-    if max(crop.width, crop.height) < 640:
-        scale = min(2.2, 640.0 / max(crop.width, crop.height))
-        crop = crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.Resampling.LANCZOS)
+    crop = render_page_with_rulers_pil(image, bbox_norm=(x1, y1, x2, y2), grid_step=0, max_side=780)
+    if crop is None:
+        return None
     return _pil_to_data_url(crop, quality=88)
 
 
@@ -2191,49 +2686,69 @@ def build_stage1_system_prompt(policy: QuestionDetPolicy) -> str:
 ```"""
 
 
+def build_stage2_system_prompt(policy: QuestionDetPolicy) -> str:
+    """Dedicated Stage 2 visual QA & patch repair system prompt (eliminates Stage 1 schema conflicts!)."""
+    return f"""你是顶级 K-12 试卷与教辅文档题框**视觉质检与增量返修专家**（Verifier & Repair Judge）。
+你会同时看到：
+1. **图 1：带 `region_id:q_label(类别)` 标签的叠加标注图**；
+2. **图 2：无遮挡干净原图**（用于核查被框线/角标遮住的文字、切字、遗漏题目或手写）；
+3. **图 3+（如有）：自动诊断定位的问题区域带 0..1000 标尺放大图**（含重叠区、未框选墨迹块、切字边缘）。
+
+你的唯一职责是严格核查并输出**增量修复补丁 JSON**（严禁重新输出 Stage 1 的整页 schema！）：
+- 所有坐标归一化到 `0..1000`，支持任意多边形 `polygon: [[x,y], ...]` 或矩形 `bbox: [x1,y1,x2,y2]`。
+- 当前拆分策略：小题拆开={policy.split_sub_questions}、手写拆开={policy.split_handwriting}、公共材料拆开={policy.split_shared_materials}、例题={policy.include_examples}、印刷解析={policy.include_printed_solutions}。
+- 存在任何 `ERROR` 级别诊断时，**必须给出实质性修复 patch**，禁止直接返回 `ok: true`！
+- 对于像素审计提示的 `UNCOVERED_INK_BLOCK` / `EXCESSIVE_WHITESPACE_BOX` / `BORDER_INK_CLIP`，请对照干净原图逐一核实：确实漏标/包入空白/切字就立即修补，若确为页眉标题/水印/答题横线则在 `review_note` 说明原因。
+
+严格只输出单个合法 JSON 对象（不要加解释文字）：
+```json
+{{
+  "ok": false,
+  "review_note": "简述发现的问题与核查结论",
+  "resolved_issues": ["FOREIGN_OVERLAP", "UNCOVERED_INK_BLOCK"],
+  "patches": [
+    {{"op": "update", "region_id": "p0_r05", "polygon": [[x,y], ...], "category": "figure", "q_label": "Q5-2", "bind_id": "bind_p0_L_q5", "completeness": "complete"}},
+    {{"op": "delete", "region_id": "p0_r09"}},
+    {{"op": "add", "region": {{ "q_label": "Q6-2", "local_bind_key": "bind_p0_L_q6", "parent_local_key": null, "shared_material_keys": [], "category": "figure", "polygon": [[x,y], ...], "figure_caption": "(第6题图)" }}}},
+    {{"op": "rebind", "region_id": "p0_r08", "bind_id": "bind_p0_L_q5", "parent_bind_id": null, "q_label": "Q5-2"}},
+    {{"op": "add_relation", "type": "handwriting_of", "source_bind_id": "bind_p0_hw1", "target_bind_id": "bind_p0_q1", "note": "手写归属"}},
+    {{"op": "delete_relation", "relation_id": "rel_p0_001"}}
+  ]
+}}
+```
+仅当无任何未解 `ERROR` 且对照干净原图确认无漏题、无错绑、无切字、无大块空白区时，返回 `{{"ok": true, "review_note": "已对照原图核查通过", "resolved_issues": [], "patches": []}}`。"""
+
+
 def build_stage2_repair_prompt(
     page_index: int,
     issues: list[QuestionDetValidationIssue],
     regions: list[RegionAnnotation],
 ) -> str:
     issue_lines = "\n".join(
-        f"- [{it.severity.upper()}] {it.code} ({it.region_id or it.bind_id or '-'}): {it.message}"
+        f"- [{it.severity.upper()}] {it.code} ({it.region_id or it.bind_id or (f'bbox={list(it.bbox_norm)}' if it.bbox_norm else '-')}): {it.message}"
         for it in issues
-    ) or "- 无确定性规则报错，请肉眼重点核查：是否漏标题目/小题/手写、边界是否切字或吃进标题/二维码、并排配图是否绑错题号。"
+    ) or "- 无确定性规则报错，请对照**干净原图**与**叠加图**逐项核查：是否漏标题目/小题/手写、边界是否切字或包入大块空白答题区、是否误框标题/二维码、并排配图是否绑错题号。"
 
     reg_summary = "\n".join(
-        f"- {r.region_id}: label={r.q_label}, bind={r.bind_id}, cat={r.category}, bbox={list(r.bbox_norm)}, cap={r.figure_caption}, comp={r.completeness}"
+        f"- {r.region_id}: label={r.q_label}, bind={r.bind_id}, parent={r.parent_bind_id}, cat={r.category}, bbox={list(r.bbox_norm)}, cap={r.figure_caption}, comp={r.completeness}"
         for r in regions
     )
 
-    return f"""请对照叠加标注图（Page {page_index}）与以下诊断结果进行**视觉自检与精准返修**：
+    return f"""请对照 **图1（Page {page_index} 叠加标注图）**、**图2（无遮挡原图）** 及附带的局部标尺放大图，结合以下清单与自动诊断执行**精准质检与返修**：
 
 ### 当前区域清单
 {reg_summary or '(无区域)'}
 
-### 自动校验诊断
+### 自动规则与像素审计诊断
 {issue_lines}
 
-### 核查重点
-1. 是否有不同题目的框发生重叠（尤其是并排配图带 `(第X题图)` 与 `(第Y题图)` 被合框吞并）？
-2. 是否有边界切掉题号、最后一行选项、图题或误包含了「知识点」标题 / 二维码 / 页脚？
-3. 是否有漏标的题目、大题小题 `(1)(2)`、分离配图、公共题干或学生手写解答？
-4. 跨栏题或跨栏配图的 `bind_id` 是否一致？
+### 强制核查项
+1. 所有 `[ERROR]` 项必须全部修复（重叠、自相交、图题不匹配、悬挂关系、空页等）；
+2. 对照干净原图检查所有 `UNCOVERED_INK_BLOCK` 是否为漏标题目/小题/配图/手写；
+3. 检查所有 `EXCESSIVE_WHITESPACE_BOX` / `BORDER_INK_CLIP` 是否包入大块空白或切到笔画；
+4. 检查同大题的小题、手写、公共材料关系绑定是否完整无遗漏。
 
-若画面标注完全准确且无 error，请返回 `{{"ok": true, "patches": []}}`；
-若发现任何问题，请仅输出需要变更的增量操作 JSON（不要附加解释）：
-```json
-{{
-  "ok": false,
-  "review_note": "简短说明发现的问题",
-  "patches": [
-    {{"op": "update", "region_id": "p0_r05", "polygon": [[x,y], ...], "category": "figure", "q_label": "Q5-2", "bind_id": "bind_p0_L_q5", "completeness": "complete"}},
-    {{"op": "delete", "region_id": "p0_r09"}},
-    {{"op": "add", "region": {{ "q_label": "Q6-2", "local_bind_key": "bind_p0_L_q6", "parent_local_key": null, "category": "figure", "polygon": [[x,y], ...], "figure_caption": "(第6题图)" }}}},
-    {{"op": "rebind", "region_id": "p0_r08", "bind_id": "bind_p0_L_q5", "parent_bind_id": null, "q_label": "Q5-2"}}
-  ]
-}}
-```"""
+请严格按 system prompt 的增量 patch JSON 格式输出。"""
 
 
 def build_stage3_cross_page_prompt(
@@ -2383,26 +2898,39 @@ def _coerce_relation_type(raw: Any) -> RelationType:
     return "part_of"
 
 
-def _extract_polygon_from_entry(entry: dict[str, Any]) -> list[tuple[float, float]] | None:
+def _extract_polygon_with_clamped_flag(entry: dict[str, Any]) -> tuple[list[tuple[float, float]] | None, bool]:
     raw_poly = entry.get("polygon") or entry.get("polygon_norm")
     if isinstance(raw_poly, list) and len(raw_poly) >= 3:
         pts: list[tuple[float, float]] = []
+        clamped_far = False
         for p in raw_poly:
             if isinstance(p, (list, tuple)) and len(p) >= 2:
-                pts.append((float(p[0]), float(p[1])))
+                fx, fy = float(p[0]), float(p[1])
             elif isinstance(p, dict) and "x" in p and "y" in p:
-                pts.append((float(p["x"]), float(p["y"])))
+                fx, fy = float(p["x"]), float(p["y"])
+            else:
+                continue
+            if fx < -15.0 or fx > 1015.0 or fy < -15.0 or fy > 1015.0:
+                clamped_far = True
+            pts.append((fx, fy))
         cleaned = clamp_polygon_norm(pts)
         if len(cleaned) >= 3:
-            return cleaned
+            return cleaned, clamped_far
     raw_bb = entry.get("bbox") or entry.get("bbox_norm")
     if isinstance(raw_bb, (list, tuple)) and len(raw_bb) == 4:
-        return clamp_polygon_norm(bbox_to_polygon([float(v) for v in raw_bb]))
+        vals = [float(v) for v in raw_bb]
+        clamped_far = any(v < -15.0 or v > 1015.0 for v in vals)
+        return clamp_polygon_norm(bbox_to_polygon(vals)), clamped_far
     if isinstance(raw_bb, dict) and all(k in raw_bb for k in ("xmin", "ymin", "xmax", "ymax")):
-        return clamp_polygon_norm(
-            bbox_to_polygon([raw_bb["xmin"], raw_bb["ymin"], raw_bb["xmax"], raw_bb["ymax"]])
-        )
-    return None
+        vals = [float(raw_bb["xmin"]), float(raw_bb["ymin"]), float(raw_bb["xmax"]), float(raw_bb["ymax"])]
+        clamped_far = any(v < -15.0 or v > 1015.0 for v in vals)
+        return clamp_polygon_norm(bbox_to_polygon(vals)), clamped_far
+    return None, False
+
+
+def _extract_polygon_from_entry(entry: dict[str, Any]) -> list[tuple[float, float]] | None:
+    poly, _ = _extract_polygon_with_clamped_flag(entry)
+    return poly
 
 
 def parse_stage1_page_response(
@@ -2446,7 +2974,7 @@ def parse_stage1_page_response(
     for idx, entry in enumerate(raw_regions, start=1):
         if not isinstance(entry, dict):
             continue
-        poly = _extract_polygon_from_entry(entry)
+        poly, clamped_far = _extract_polygon_with_clamped_flag(entry)
         if poly is None:
             continue
         category = _coerce_category(entry.get("category"))
@@ -2495,6 +3023,7 @@ def parse_stage1_page_response(
             ends_incomplete=bool(entry.get("ends_incomplete", False)),
             first_line_snippet=str(entry.get("first_line_snippet") or "").strip(),
             last_line_snippet=str(entry.get("last_line_snippet") or "").strip(),
+            raw_coord_clamped=clamped_far,
         )
         sync_region_geometry(reg, width, height)
         if col_splits:
@@ -2610,17 +3139,56 @@ def apply_stage2_patches(
             reg = next((r for r in page.regions if r.region_id == rid), None)
             if reg is None:
                 continue
-            poly = _extract_polygon_from_entry(patch)
+            old_bind = reg.bind_id
+            old_parent = reg.parent_bind_id
+            poly, clamped_far = _extract_polygon_with_clamped_flag(patch)
             if poly is not None:
                 reg.polygon_norm = poly
+                reg.raw_coord_clamped = clamped_far
             if patch.get("category"):
                 reg.category = _coerce_category(patch["category"])
             if patch.get("q_label"):
                 reg.q_label = str(patch["q_label"]).strip()
             if patch.get("bind_id"):
-                reg.bind_id = str(patch["bind_id"]).strip()
+                new_bind = str(patch["bind_id"]).strip()
+                if new_bind and new_bind != old_bind:
+                    reg.bind_id = new_bind
+                    still_has_old = any(
+                        r.bind_id == old_bind for part in doc.pages for r in part.regions
+                    )
+                    for edge in doc.relations:
+                        if edge.source_region_id == rid or (not still_has_old and edge.source_bind_id == old_bind):
+                            edge.source_bind_id = new_bind
+                        if edge.target_region_id == rid or (not still_has_old and edge.target_bind_id == old_bind):
+                            edge.target_bind_id = new_bind
+                    if not still_has_old:
+                        for part in doc.pages:
+                            for r in part.regions:
+                                if r.parent_bind_id == old_bind:
+                                    r.parent_bind_id = new_bind
             if "parent_bind_id" in patch:
-                reg.parent_bind_id = str(patch["parent_bind_id"]).strip() if patch["parent_bind_id"] else None
+                raw_pb = patch["parent_bind_id"]
+                new_parent = str(raw_pb).strip() if raw_pb else None
+                reg.parent_bind_id = new_parent
+                if new_parent and new_parent != reg.bind_id and new_parent != old_parent:
+                    inferred_rel: RelationType = "part_of"
+                    if reg.category == "sub_question":
+                        inferred_rel = "sub_question_of"
+                    elif reg.category == "handwritten_answer":
+                        inferred_rel = "handwriting_of"
+                    elif reg.category == "printed_solution":
+                        inferred_rel = "solution_of"
+                    elif reg.category in AUXILIARY_CATEGORIES:
+                        inferred_rel = "figure_of"
+                    doc.relations.append(
+                        RelationEdge(
+                            relation_id=f"rel_p{page_index}_rep_{len(doc.relations) + 1:03d}",
+                            type=inferred_rel,
+                            source_bind_id=reg.bind_id,
+                            target_bind_id=new_parent,
+                            source_region_id=reg.region_id,
+                        )
+                    )
             if patch.get("completeness"):
                 reg.completeness = _coerce_completeness(patch["completeness"])
             if "figure_caption" in patch:
@@ -2629,7 +3197,7 @@ def apply_stage2_patches(
             applied += 1
         elif op == "add":
             entry = patch.get("region") if isinstance(patch.get("region"), dict) else patch
-            poly = _extract_polygon_from_entry(entry)
+            poly, clamped_far = _extract_polygon_with_clamped_flag(entry)
             if poly is None:
                 continue
             cat = _coerce_category(entry.get("category"))
@@ -2653,11 +3221,69 @@ def apply_stage2_patches(
                 printed_no=str(entry["printed_no"]).strip() if entry.get("printed_no") else None,
                 figure_caption=str(entry["figure_caption"]).strip() if entry.get("figure_caption") else None,
                 completeness=_coerce_completeness(entry.get("completeness")),
+                raw_coord_clamped=clamped_far,
             )
             sync_region_geometry(reg, page.width, page.height)
             page.regions.append(reg)
+            # Emit structural relation edges so normalize_document keeps entities & relations synchronized
+            if parent_bind and parent_bind != raw_bind:
+                inferred_rel = "part_of"
+                if cat == "sub_question":
+                    inferred_rel = "sub_question_of"
+                elif cat == "handwritten_answer":
+                    inferred_rel = "handwriting_of"
+                elif cat == "printed_solution":
+                    inferred_rel = "solution_of"
+                elif cat in AUXILIARY_CATEGORIES:
+                    inferred_rel = "figure_of"
+                doc.relations.append(
+                    RelationEdge(
+                        relation_id=f"rel_p{page_index}_add_{len(doc.relations) + 1:03d}",
+                        type=inferred_rel,
+                        source_bind_id=raw_bind,
+                        target_bind_id=parent_bind,
+                        source_region_id=reg.region_id,
+                    )
+                )
+            for mk in entry.get("shared_material_keys") or []:
+                if not isinstance(mk, str) or not mk.strip():
+                    continue
+                m_bind = mk.strip()
+                if not m_bind.startswith("bind_"):
+                    m_bind = f"bind_p{page_index}_{m_bind}"
+                doc.relations.append(
+                    RelationEdge(
+                        relation_id=f"rel_p{page_index}_add_{len(doc.relations) + 1:03d}",
+                        type="uses_shared_stem",
+                        source_bind_id=raw_bind,
+                        target_bind_id=m_bind,
+                        source_region_id=reg.region_id,
+                    )
+                )
             next_idx += 1
             applied += 1
+        elif op == "add_relation":
+            src_b = str(patch.get("source_bind_id") or "").strip()
+            tgt_b = str(patch.get("target_bind_id") or "").strip()
+            if src_b and tgt_b:
+                doc.relations.append(
+                    RelationEdge(
+                        relation_id=str(patch.get("relation_id") or f"rel_p{page_index}_rep_{len(doc.relations) + 1:03d}"),
+                        type=_coerce_relation_type(patch.get("type")),
+                        source_bind_id=src_b,
+                        target_bind_id=tgt_b,
+                        source_region_id=patch.get("source_region_id"),
+                        target_region_id=patch.get("target_region_id"),
+                        note=str(patch.get("note") or "").strip(),
+                    )
+                )
+                applied += 1
+        elif op == "delete_relation":
+            rel_id = str(patch.get("relation_id") or "").strip()
+            before_n = len(doc.relations)
+            doc.relations = [e for e in doc.relations if e.relation_id != rel_id]
+            if len(doc.relations) < before_n:
+                applied += 1
 
     return applied
 
@@ -2812,8 +3438,9 @@ def _propagate_shared_material_scopes(doc: QuestionDetectionDocument) -> int:
 class QuestionDetectionHarness:
     """5-stage closed-loop multi-page question detection & relation-graph auto-labeling harness."""
 
-    def __init__(self, vlm: RefDetAgent):
+    def __init__(self, vlm: RefDetAgent, verifier_vlm: RefDetAgent | None = None):
         self.vlm = vlm
+        self.verifier_vlm = verifier_vlm
 
     @classmethod
     def from_env(
@@ -2822,14 +3449,38 @@ class QuestionDetectionHarness:
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
+        verifier_model: str | None = None,
     ) -> QuestionDetectionHarness:
         load_dotenv_files()
-        resolved_base = (base_url or os.getenv("REFDET_BASE_URL", "")).strip()
+        resolved_base = (
+            (base_url or "").strip()
+            or os.getenv("QDET_BASE_URL", "").strip()
+            or os.getenv("REFDET_BASE_URL", "").strip()
+        )
         if not resolved_base:
-            raise LookupError("尚未配置多模态模型服务 REFDET_BASE_URL。")
-        resolved_key = api_key if api_key is not None else os.getenv("REFDET_API_KEY", "").strip()
-        resolved_model = (model or os.getenv("REFDET_MODEL", "doubao-seed-2-1-pro-260915")).strip()
-        return cls(vlm=RefDetAgent(base_url=resolved_base, api_key=resolved_key, model=resolved_model))
+            raise LookupError("尚未配置多模态模型服务 QDET_BASE_URL / REFDET_BASE_URL。")
+        resolved_key = (
+            api_key
+            if api_key is not None
+            else (os.getenv("QDET_API_KEY", "").strip() or os.getenv("REFDET_API_KEY", "").strip())
+        )
+        resolved_model = (
+            (model or "").strip()
+            or os.getenv("QDET_MODEL", "").strip()
+            or os.getenv("REFDET_MODEL", "doubao-seed-2-1-pro-260915").strip()
+            or "doubao-seed-2-1-pro-260915"
+        )
+        resolved_verifier = (
+            (verifier_model or "").strip()
+            or os.getenv("QDET_VERIFIER_MODEL", "").strip()
+        )
+        vlm = RefDetAgent(base_url=resolved_base, api_key=resolved_key, model=resolved_model)
+        v_agent = (
+            RefDetAgent(base_url=resolved_base, api_key=resolved_key, model=resolved_verifier)
+            if resolved_verifier and resolved_verifier != resolved_model
+            else None
+        )
+        return cls(vlm=vlm, verifier_vlm=v_agent)
 
     async def _call_vlm_json(
         self,
@@ -2841,37 +3492,66 @@ class QuestionDetectionHarness:
         temperature: float,
         pricing: PricingConfig,
     ) -> tuple[str, TokenUsage]:
+        client_agent = (
+            self.verifier_vlm
+            if (self.verifier_vlm is not None and stage.startswith(("Stage2", "Stage3")))
+            else self.vlm
+        )
+        effective_pricing = (
+            resolve_pricing_for_model(client_agent.model)
+            if client_agent is not self.vlm
+            else pricing
+        )
         content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
         for url in image_urls:
             content.append({"type": "image_url", "image_url": {"url": url}})
-        payload: dict[str, Any] = {
-            "model": self.vlm.model,
-            "temperature": temperature,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": content},
-            ],
-        }
-        if self.vlm.reasoning_effort:
-            payload["reasoning_effort"] = self.vlm.reasoning_effort
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": content},
+        ]
 
-        async with httpx.AsyncClient(timeout=self.vlm.timeout) as client:
-            response = await client.post(
-                self.vlm._endpoint(),
-                json=payload,
-                headers=self.vlm._headers(),
+        last_text = ""
+        last_usage: TokenUsage | None = None
+        for attempt in range(2):
+            payload: dict[str, Any] = {
+                "model": client_agent.model,
+                "temperature": temperature,
+                "messages": messages,
+            }
+            if client_agent.reasoning_effort:
+                payload["reasoning_effort"] = client_agent.reasoning_effort
+
+            async with httpx.AsyncClient(timeout=client_agent.timeout) as client:
+                response = await client.post(
+                    client_agent._endpoint(),
+                    json=payload,
+                    headers=client_agent._headers(),
+                )
+                client_agent._raise_for_status(response)
+                body = response.json()
+                raw_text = client_agent._extract_message_content(body)
+
+            usage = compute_token_usage(
+                body.get("usage"),
+                effective_pricing,
+                stage=stage if attempt == 0 else f"{stage}-retry",
+                model=str(body.get("model") or client_agent.model),
             )
-            self.vlm._raise_for_status(response)
-            body = response.json()
-            raw_text = self.vlm._extract_message_content(body)
-
-        usage = compute_token_usage(
-            body.get("usage"),
-            pricing,
-            stage=stage,
-            model=str(body.get("model") or self.vlm.model),
-        )
-        return raw_text, usage
+            last_text, last_usage = raw_text, usage
+            try:
+                _extract_json_payload(raw_text)
+                return raw_text, usage
+            except ValueError:
+                if attempt == 0:
+                    messages.append({"role": "assistant", "content": raw_text})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "你刚才的输出不是合法 JSON。请严格只输出一个符合要求的合法 JSON 对象，不要包含任何多余说明。",
+                        }
+                    )
+        assert last_usage is not None
+        return last_text, last_usage
 
     async def arun(
         self,
@@ -2946,26 +3626,38 @@ class QuestionDetectionHarness:
         t1 = time.perf_counter()
         await emit({"type": "stage_start", "stage": "detect", "label": "单页细粒度多边形检测"})
         sys_prompt = build_stage1_system_prompt(cfg.policy)
+        stage2_sys_prompt = build_stage2_system_prompt(cfg.policy)
+        if cfg.verifier_model and cfg.verifier_model.strip() and cfg.verifier_model.strip() != self.vlm.model and self.verifier_vlm is None:
+            self.verifier_vlm = RefDetAgent(
+                base_url=self.vlm.base_url,
+                api_key=self.vlm.api_key,
+                model=cfg.verifier_model.strip(),
+                timeout=self.vlm.timeout,
+            )
         sem = asyncio.Semaphore(cfg.concurrency)
+        budget_lock = asyncio.Lock()
         page_results: list[tuple[PageAnnotation, list[RelationEdge]] | None] = [None] * len(ingested)
+        detect_failures: list[str] = []
 
         async def _detect_one(idx: int) -> None:
             img_id, name, src, prior = ingested[idx]
             async with sem:
-                if _cum_cost() >= cfg.max_cost_cny:
-                    page_results[idx] = (
-                        PageAnnotation(
-                            page_index=idx,
-                            image_id=img_id,
-                            image_name=name,
-                            width=src.width,
-                            height=src.height,
-                            layout_type=prior["suggested_layout"],
-                            column_splits_norm=prior["column_splits_norm"],
-                        ),
-                        [],
-                    )
-                    return
+                async with budget_lock:
+                    if _cum_cost() >= cfg.max_cost_cny:
+                        detect_failures.append(f"Page {idx} 因达到预算上限跳过")
+                        page_results[idx] = (
+                            PageAnnotation(
+                                page_index=idx,
+                                image_id=img_id,
+                                image_name=name,
+                                width=src.width,
+                                height=src.height,
+                                layout_type=prior["suggested_layout"],
+                                column_splits_norm=prior["column_splits_norm"],
+                            ),
+                            [],
+                        )
+                        return
                 await emit({"type": "page_start", "stage": "detect", "page_index": idx, "name": name})
                 splits_hint = (
                     f"参考栏线 x≈{prior['column_splits_norm']}，疑似版式 {prior['suggested_layout']}"
@@ -2986,16 +3678,30 @@ class QuestionDetectionHarness:
                     temperature=cfg.temperature,
                     pricing=pricing,
                 )
-                usages.append(usage)
-                p_ann, p_rels = parse_stage1_page_response(
-                    raw_reply,
-                    page_index=idx,
-                    image_id=img_id,
-                    image_name=name,
-                    width=src.width,
-                    height=src.height,
-                    layout_prior=prior,
-                )
+                async with budget_lock:
+                    usages.append(usage)
+                try:
+                    p_ann, p_rels = parse_stage1_page_response(
+                        raw_reply,
+                        page_index=idx,
+                        image_id=img_id,
+                        image_name=name,
+                        width=src.width,
+                        height=src.height,
+                        layout_prior=prior,
+                    )
+                except Exception as exc:
+                    detect_failures.append(f"Page {idx} JSON 解析失败: {exc}")
+                    p_ann = PageAnnotation(
+                        page_index=idx,
+                        image_id=img_id,
+                        image_name=name,
+                        width=src.width,
+                        height=src.height,
+                        layout_type=prior["suggested_layout"],
+                        column_splits_norm=prior["column_splits_norm"],
+                    )
+                    p_rels = []
                 page_results[idx] = (p_ann, p_rels)
                 await emit(
                     {
@@ -3023,15 +3729,21 @@ class QuestionDetectionHarness:
             QuestionDetStageTrace(
                 stage="detect",
                 label="单页细粒度多边形检测",
+                status="degraded" if detect_failures else "completed",
                 duration_ms=int((time.perf_counter() - t1) * 1000),
-                summary=f"初检 {sum(len(p.regions) for p in doc.pages)} 个细粒度区域，费用 ¥{_cum_cost():.4f}",
+                summary=(
+                    f"初检 {sum(len(p.regions) for p in doc.pages)} 个细粒度区域，费用 ¥{_cum_cost():.4f}"
+                    + (f"（异常 {len(detect_failures)} 页）" if detect_failures else "")
+                ),
             )
         )
 
-        # ---- Stage 2: Deterministic Validation + Visual Self-Repair Loop ----
+        # ---- Stage 2: Deterministic + Pixel Audit + Visual Self-Repair Loop ----
         t2 = time.perf_counter()
+        repair_degraded = False
+        img_sources = [item[2] for item in ingested]
         if cfg.max_repair_turns > 0:
-            await emit({"type": "stage_start", "stage": "repair", "label": "几何校验与视觉闭环自修"})
+            await emit({"type": "stage_start", "stage": "repair", "label": "几何与像素审计 · 视觉闭环自修"})
             for page in doc.pages:
                 if page.layout_type == "non_question" and not page.regions:
                     continue
@@ -3039,27 +3751,46 @@ class QuestionDetectionHarness:
                 for turn in range(1, cfg.max_repair_turns + 1):
                     if _cum_cost() >= cfg.max_cost_cny:
                         break
-                    val = validate_question_document(doc)
+                    val = validate_question_document(
+                        doc, images=img_sources if cfg.enable_pixel_audit else None
+                    )
                     page_issues = [i for i in val.issues if i.page_index == page.page_index]
+                    has_errors = any(i.severity == "error" for i in page_issues)
                     # Skip turn > 1 if no errors remain
-                    if turn > 1 and not any(i.severity == "error" for i in page_issues):
+                    if turn > 1 and not has_errors:
                         break
-                    verify_pil = render_page_overlay_pil(src, doc, page.page_index, mode="verify", max_side=1150)
+                    verify_pil = render_page_overlay_pil(src, doc, page.page_index, mode="verify", max_side=1280)
                     if verify_pil is None:
                         break
                     verify_url = _pil_to_data_url(verify_pil, quality=86)
-                    img_urls = [verify_url]
-                    # Attach up to 2 zoom crops for error regions
-                    for iss in [i for i in page_issues if i.severity == "error"][:2]:
-                        reg = next((r for r in page.regions if r.region_id == iss.region_id), None)
-                        if reg:
-                            crop_url = render_region_zoom_crop(src, reg.bbox_norm)
-                            if crop_url:
-                                img_urls.append(crop_url)
+                    # Always pass BOTH the labeled verify overlay AND clean original image!
+                    orig_pil = _open_pil_image(src)
+                    orig_url = (
+                        _pil_to_data_url(orig_pil.resize(verify_pil.size, Image.Resampling.LANCZOS), quality=86)
+                        if orig_pil is not None
+                        else src.data_url
+                    )
+                    img_urls = [verify_url, orig_url]
+                    # Attach up to 3 ruler-annotated zoom crops for error regions AND uncovered ink blocks
+                    crop_targets: list[tuple[int, int, int, int]] = []
+                    for iss in [i for i in page_issues if i.severity == "error"]:
+                        if iss.bbox_norm:
+                            crop_targets.append(iss.bbox_norm)
+                        elif iss.region_id:
+                            reg = next((r for r in page.regions if r.region_id == iss.region_id), None)
+                            if reg:
+                                crop_targets.append(reg.bbox_norm)
+                    for iss in [i for i in page_issues if i.code in ("UNCOVERED_INK_BLOCK", "BORDER_INK_CLIP", "EXCESSIVE_WHITESPACE_BOX")]:
+                        if iss.bbox_norm:
+                            crop_targets.append(iss.bbox_norm)
+                    for bb in crop_targets[:3]:
+                        crop_url = render_region_zoom_crop(src, bb)
+                        if crop_url:
+                            img_urls.append(crop_url)
 
                     repair_prompt = build_stage2_repair_prompt(page.page_index, page_issues, page.regions)
                     raw_rep, usage = await self._call_vlm_json(
-                        system_prompt=sys_prompt,
+                        system_prompt=stage2_sys_prompt,
                         user_text=repair_prompt,
                         image_urls=img_urls,
                         stage=f"Stage2-Page{page.page_index}-Repair{turn}",
@@ -3070,19 +3801,24 @@ class QuestionDetectionHarness:
                     try:
                         rep_payload = _extract_json_payload(raw_rep)
                     except Exception:
+                        repair_degraded = True
                         break
                     patches = rep_payload.get("patches") or []
-                    if rep_payload.get("ok") or not patches:
+                    if (rep_payload.get("ok") and not has_errors) or not patches:
                         await emit(
                             {
                                 "type": "page_verified",
                                 "page_index": page.page_index,
                                 "turn": turn,
                                 "applied_patches": 0,
+                                "review_note": str(rep_payload.get("review_note") or ""),
                                 "cumulative_cost": _cum_cost(),
                             }
                         )
-                        break
+                        if not has_errors:
+                            break
+                        # If errors remain despite empty patches, allow next repair turn if configured
+                        continue
                     applied = apply_stage2_patches(doc, page.page_index, patches)
                     if applied > 0:
                         repair_count += applied
@@ -3097,21 +3833,26 @@ class QuestionDetectionHarness:
                             "cumulative_cost": _cum_cost(),
                         }
                     )
-                    if applied == 0:
+                    if applied == 0 and not has_errors:
                         break
 
         stages.append(
             QuestionDetStageTrace(
                 stage="repair",
-                label="几何校验与视觉闭环自修",
-                status="completed" if cfg.max_repair_turns > 0 else "skipped",
+                label="几何与像素审计 · 视觉闭环自修",
+                status=(
+                    "skipped"
+                    if cfg.max_repair_turns <= 0
+                    else ("degraded" if repair_degraded else "completed")
+                ),
                 duration_ms=int((time.perf_counter() - t2) * 1000),
-                summary=f"完成视觉自检，累计应用 {repair_count} 处精准修复",
+                summary=f"完成视觉自检，累计应用 {repair_count} 处精准修复" + ("（部分轮次 JSON 解析降级）" if repair_degraded else ""),
             )
         )
 
         # ---- Stage 3: Sliding-Window Cross-Page Stitching & Shared Scope Resolution ----
         t3 = time.perf_counter()
+        cross_page_degraded = False
         if cfg.policy.enable_cross_page and len(doc.pages) >= 2:
             await emit({"type": "stage_start", "stage": "cross_page", "label": "跨页衔接与公共题干追踪"})
             _propagate_shared_material_scopes(doc)
@@ -3129,11 +3870,16 @@ class QuestionDetectionHarness:
 
                 tail = max(cur_non_hw, key=lambda r: (r.column_index, r.bbox_norm[3]))
                 head = min(nxt_non_hw, key=lambda r: (r.column_index, r.bbox_norm[1]))
+                n_cur = _parse_printed_page_int(p_cur.printed_page_no)
+                n_nxt = _parse_printed_page_int(p_nxt.printed_page_no)
+                deterministic_gap = n_cur is not None and n_nxt is not None and n_nxt != n_cur + 1
+
                 active_shared = [
                     e for e in doc.entities if e.entity_kind == "shared_material" and p_idx in e.page_indices
                 ]
                 should_check = (
                     cfg.always_verify_page_boundaries
+                    or deterministic_gap
                     or tail.ends_incomplete
                     or head.starts_mid_sentence
                     or head.printed_no is None
@@ -3151,6 +3897,8 @@ class QuestionDetectionHarness:
                 if not strip_url:
                     continue
                 cp_prompt = build_stage3_cross_page_prompt(p_cur, p_nxt, active_shared)
+                if deterministic_gap:
+                    cp_prompt += f"\n\n【系统硬约束】检测到印刷页码跳号（{p_cur.printed_page_no} → {p_nxt.printed_page_no}），严禁合并跨页续题，必须置 pages_continuous=false 并对残尾/残头标残缺。"
                 raw_cp, usage = await self._call_vlm_json(
                     system_prompt="你是精准的跨页试卷衔接审校专家，必须结合印刷页码、视觉图像与语义严格区分真实跨页续接与缺页断层，仅输出 JSON。",
                     user_text=cp_prompt,
@@ -3163,9 +3911,11 @@ class QuestionDetectionHarness:
                 try:
                     cp_payload = _extract_json_payload(raw_cp)
                 except Exception:
+                    cross_page_degraded = True
                     continue
 
-                pages_cont = bool(cp_payload.get("pages_continuous", True))
+                # Hard deterministic guard: never allow cross-page merge across a skipped printed page number!
+                pages_cont = False if deterministic_gap else bool(cp_payload.get("pages_continuous", True))
                 merged_count = 0
                 if pages_cont:
                     for m_item in cp_payload.get("merge_continuations") or []:
@@ -3211,12 +3961,25 @@ class QuestionDetectionHarness:
                                 r.completeness = comp
                                 r.incomplete_reason = reason
 
+                # Deterministic fallback marking on page gap if VLM omitted mark_incomplete
+                if deterministic_gap:
+                    gap_reason = str(cp_payload.get("discontinuity_reason") or f"印刷页码跳号（{p_cur.printed_page_no} → {p_nxt.printed_page_no}）")
+                    if tail.ends_incomplete and tail.completeness == "complete":
+                        tail.completeness = "incomplete_tail"
+                        tail.incomplete_reason = gap_reason
+                    if head.starts_mid_sentence and head.completeness == "complete":
+                        head.completeness = "incomplete_head"
+                        head.incomplete_reason = gap_reason
+
                 decision_rec = {
                     "prev_page": p_idx,
                     "next_page": p_idx + 1,
                     "pages_continuous": pages_cont,
                     "merged_count": merged_count,
-                    "discontinuity_reason": cp_payload.get("discontinuity_reason"),
+                    "discontinuity_reason": (
+                        cp_payload.get("discontinuity_reason")
+                        or (f"印刷页码跳号（{p_cur.printed_page_no} → {p_nxt.printed_page_no}）" if deterministic_gap else None)
+                    ),
                 }
                 cross_page_decisions.append(decision_rec)
                 await emit({"type": "cross_page_checked", **decision_rec, "cumulative_cost": _cum_cost()})
@@ -3227,7 +3990,11 @@ class QuestionDetectionHarness:
             QuestionDetStageTrace(
                 stage="cross_page",
                 label="跨页衔接与公共题干追踪",
-                status="completed" if (cfg.policy.enable_cross_page and len(doc.pages) >= 2) else "skipped",
+                status=(
+                    "skipped"
+                    if not (cfg.policy.enable_cross_page and len(doc.pages) >= 2)
+                    else ("degraded" if cross_page_degraded else "completed")
+                ),
                 duration_ms=int((time.perf_counter() - t3) * 1000),
                 summary=f"检查 {len(cross_page_decisions)} 处跨页边界，识别跨页实体 {sum(1 for e in doc.entities if e.is_cross_page)} 个",
             )
@@ -3238,10 +4005,9 @@ class QuestionDetectionHarness:
         await emit({"type": "stage_start", "stage": "finalize", "label": "全局审计、拼图渲染与导出"})
         run_global_completeness_audit(doc)
         normalize_document(doc)
-        validation = validate_question_document(doc)
+        validation = validate_question_document(doc, images=img_sources if cfg.enable_pixel_audit else None)
         cost_summary = aggregate_cost_summary(usages, pricing) if usages else None
 
-        img_sources = [item[2] for item in ingested]
         macro_grid_pil = render_overview_grid_pil(img_sources, doc, mode="macro")
         fine_grid_pil = render_overview_grid_pil(img_sources, doc, mode="fine")
         overview_macro = _pil_to_data_url(macro_grid_pil) if macro_grid_pil is not None else None

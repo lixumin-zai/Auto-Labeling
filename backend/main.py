@@ -10,18 +10,32 @@ import json
 import math
 import os
 import re
-import sqlite3
-from contextlib import contextmanager
+import shutil
+import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import unquote
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from core.jobs import JobDetail, JobSummary, job_manager
+from core.storage import (
+    AssetRecord,
+    ProjectTask,
+    WorkspaceSummary,
+    delete_workspace,
+    get_asset_store,
+    get_workspace,
+    list_workspaces,
+    open_database,
+    save_workspace,
+)
 from harness import (
     AutoLabelHarness,
     HarnessConfig,
@@ -70,12 +84,15 @@ from question_det import (
 
 load_dotenv_files()
 
-app = FastAPI(title="Grounding Studio", version="1.0.0")
+DEFAULT_STUDIO_MODEL = "doubao-seed-2-1-pro-260915"
+_IMAGE_SRC_REGEX = r"^(data:image/(png|jpeg|jpg|webp|gif);base64,|/images/|/api/assets/[a-zA-Z0-9_-]+)"
+
+app = FastAPI(title="Grounding Studio", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174").split(","),
-    allow_methods=["GET", "PUT", "POST"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "PUT", "POST", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "X-File-Name"],
 )
 
 
@@ -135,8 +152,8 @@ class ImageRecord(BaseModel):
     def validate_image(self):
         if self.width * self.height > 48_000_000:
             raise ValueError("Image exceeds 48 megapixels")
-        if not re.match(r"^(data:image/(png|jpeg|webp|gif);base64,|/images/)", self.src):
-            raise ValueError("Image must be an embedded image or bundled sample")
+        if not re.match(_IMAGE_SRC_REGEX, self.src):
+            raise ValueError("Image must be an embedded image, uploaded asset, or bundled sample")
         ids = {e.id for e in self.elements}
         if len(ids) != len(self.elements):
             raise ValueError("Duplicate element IDs")
@@ -145,9 +162,6 @@ class ImageRecord(BaseModel):
         if any(not set(e.elementIds).issubset(ids) for e in self.expressions):
             raise ValueError("Expression references an unknown element")
         return self
-
-
-ProjectTask = Literal["grounding", "question-det"]
 
 
 class Project(BaseModel):
@@ -179,12 +193,59 @@ class Project(BaseModel):
         return self
 
 
+class WorkspaceProject(BaseModel):
+    """Multi-workspace project container (allows 0 images for newly created sets/projects)."""
+
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1] = 1
+    task: ProjectTask
+    name: str = Field(min_length=1, max_length=60)
+    images: list[ImageRecord] = Field(default_factory=list)
+    questionDocument: QuestionDetectionDocument | None = None
+    questionProjection: bool = False
+
+    @model_validator(mode="after")
+    def validate_workspace_project(self):
+        if self.task == "grounding" and self.questionDocument:
+            raise ValueError("指代项目不能包含题框文档")
+        if self.task == "question-det" and not self.questionProjection and any(
+            image.elements or image.expressions for image in self.images
+        ):
+            raise ValueError("框题套卷不能包含指代图元或 Query")
+        if len({image.id for image in self.images}) != len(self.images):
+            raise ValueError("Duplicate image IDs")
+        if self.questionDocument:
+            sizes = {image.id: (image.width, image.height) for image in self.images}
+            for index, page in enumerate(self.questionDocument.pages):
+                if page.page_index != index or sizes.pop(page.image_id, None) != (page.width, page.height):
+                    raise ValueError("题框文档页序、图像 ID 或尺寸与套卷页面不符")
+        return self
+
+
+class WorkspaceCreateRequest(BaseModel):
+    task: ProjectTask
+    name: str = Field(default="", max_length=60)
+    id: str | None = None
+    project: WorkspaceProject | None = None
+
+
+class AssetDataUrlItem(BaseModel):
+    name: str = Field(default="image.jpg", max_length=200)
+    data_url: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|jpg|webp|gif);base64,")
+
+
+class AssetJsonUploadRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    data_url: str | None = Field(default=None, max_length=90_000_000)
+    items: list[AssetDataUrlItem] = Field(default_factory=list)
+
+
 class SamPoint(Point):
     label: Literal[0, 1] = 1
 
 
 class SamRequest(BaseModel):
-    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image: str = Field(max_length=90_000_000, pattern=_IMAGE_SRC_REGEX)
     image_width: int = Field(gt=0)
     image_height: int = Field(gt=0)
     points: list[SamPoint] = Field(default_factory=list, max_length=1000)
@@ -227,7 +288,7 @@ class SamResponse(BaseModel):
 
 
 class RefDetRequest(BaseModel):
-    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image: str = Field(max_length=90_000_000, pattern=_IMAGE_SRC_REGEX)
     image_width: int = Field(gt=0)
     image_height: int = Field(gt=0)
     query_types: list[QueryTypeKey] | None = None
@@ -247,13 +308,14 @@ class RefDetRequest(BaseModel):
 class QuestionDetPageInput(BaseModel):
     id: str | None = None
     name: str = Field(default="page.jpg", max_length=200)
-    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image: str = Field(max_length=90_000_000, pattern=_IMAGE_SRC_REGEX)
     image_width: int | None = Field(default=None, gt=0)
     image_height: int | None = Field(default=None, gt=0)
 
 
 class QuestionDetAPIRequest(BaseModel):
     document_name: str = Field(default="多页题目框选文档", max_length=120)
+    workspace_id: str | None = None
     pages: list[QuestionDetPageInput] = Field(min_length=1, max_length=40)
     policy: QuestionDetPolicy = Field(default_factory=QuestionDetPolicy)
     extra_instruction: str = Field(default="", max_length=2000)
@@ -261,6 +323,8 @@ class QuestionDetAPIRequest(BaseModel):
     concurrency: int = Field(default=2, ge=1, le=6)
     max_cost_cny: float = Field(default=3.0, ge=0.05, le=100.0)
     always_verify_page_boundaries: bool = False
+    enable_pixel_audit: bool = True
+    verifier_model: str | None = None
     base_url: str | None = None
     api_key: str | None = None
     model: str | None = None
@@ -277,6 +341,7 @@ class QuestionDetValidateRequest(BaseModel):
     document: QuestionDetectionDocument
     pages: list[QuestionDetPageInput] = Field(default_factory=list)
     render_previews: bool = False
+    enable_pixel_audit: bool = True
 
 
 class RefDetAPIResponse(BaseModel):
@@ -287,7 +352,7 @@ class RefDetAPIResponse(BaseModel):
 
 
 class SegmentImageServiceRequest(BaseModel):
-    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image: str = Field(max_length=90_000_000, pattern=_IMAGE_SRC_REGEX)
     image_width: int | None = Field(default=None, gt=0)
     image_height: int | None = Field(default=None, gt=0)
     text: str = Field(min_length=1, max_length=4096)
@@ -299,7 +364,7 @@ class SegmentImageServiceRequest(BaseModel):
 
 
 class DoubaoGroundingRequest(BaseModel):
-    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image: str = Field(max_length=90_000_000, pattern=_IMAGE_SRC_REGEX)
     image_width: int | None = Field(default=None, gt=0)
     image_height: int | None = Field(default=None, gt=0)
     prompt: str | None = Field(default=None, max_length=4000)
@@ -323,10 +388,12 @@ class DoubaoGroundingRequest(BaseModel):
 
 
 class HarnessRequest(BaseModel):
-    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
+    image: str = Field(max_length=90_000_000, pattern=_IMAGE_SRC_REGEX)
     image_width: int = Field(gt=0)
     image_height: int = Field(gt=0)
     image_name: str = Field(default="image.jpg", max_length=200)
+    workspace_id: str | None = None
+    image_id: str | None = None
     query_types: list[QueryTypeKey] | None = None
     extra_instruction: str = Field(default="", max_length=1000)
     max_queries: int = Field(default=36, ge=1, le=80)
@@ -341,6 +408,8 @@ class HarnessRequest(BaseModel):
     enable_visual_inspect: bool = True
     fallback_to_bbox: bool = True
     enable_vlm_verify: bool = True
+    enable_independent_verify: bool = False
+    verifier_model: str | None = None
     drop_failed: bool = True
     base_url: str | None = None
     api_key: str | None = None
@@ -356,38 +425,72 @@ class HarnessRequest(BaseModel):
         return self
 
 
-@contextmanager
-def database():
-    path = Path(os.getenv("GROUNDING_DATABASE", str(Path(__file__).parent / "data" / "grounding.sqlite3")))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=10)
-    try:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at TEXT NOT NULL)")
-        yield db
-        db.commit()
-    finally:
-        db.close()
+class GroundingJobImageItem(BaseModel):
+    image_id: str
+    image_name: str = Field(default="image.jpg", max_length=200)
+    image: str = Field(max_length=90_000_000, pattern=_IMAGE_SRC_REGEX)
+    image_width: int = Field(gt=0)
+    image_height: int = Field(gt=0)
+    color_offset: int = Field(default=0, ge=0)
+
+
+class GroundingBatchJobRequest(BaseModel):
+    workspace_id: str | None = None
+    title: str = Field(default="", max_length=120)
+    items: list[GroundingJobImageItem] = Field(min_length=1, max_length=50)
+    query_types: list[QueryTypeKey] | None = None
+    extra_instruction: str = Field(default="", max_length=1000)
+    max_queries: int = Field(default=36, ge=1, le=80)
+    max_turns: int = Field(default=12, ge=2, le=30)
+    max_cost_cny: float = Field(default=1.0, ge=0.01, le=50.0)
+    enable_sam2: bool = True
+    enable_segment_image: bool = True
+    enable_code_exec: bool = True
+    enable_vlm_polygon: bool = True
+    enable_crop_zoom: bool = True
+    enable_image_tools: bool = True
+    enable_visual_inspect: bool = True
+    fallback_to_bbox: bool = True
+    enable_vlm_verify: bool = True
+    enable_independent_verify: bool = False
+    verifier_model: str | None = None
+    drop_failed: bool = True
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    sam2_url: str | None = None
+    segment_image_url: str | None = None
+
+
+database = open_database
 
 
 @app.get("/api/health")
 def health():
     default_model = (
-        os.getenv("REFDET_MODEL", "doubao-seed-2-1-pro-260915").strip()
-        or "doubao-seed-2-1-pro-260915"
+        os.getenv("REFDET_MODEL", DEFAULT_STUDIO_MODEL).strip()
+        or DEFAULT_STUDIO_MODEL
+    )
+    qdet_model = (
+        os.getenv("QDET_MODEL", "").strip()
+        or default_model
     )
     services_status = get_external_services_status()
     return {
         "status": "ok",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "sam_configured": bool(services_status["sam"]["configured"]),
         "segment_image_configured": bool(services_status["segment_image"]["configured"]),
         "doubao_grounding_configured": bool(services_status["doubao_grounding"]["configured"]),
         "refdet_configured": bool(os.getenv("REFDET_BASE_URL")),
+        "question_det_configured": bool(os.getenv("QDET_BASE_URL") or os.getenv("REFDET_BASE_URL")),
         "default_model": default_model,
+        "qdet_default_model": qdet_model,
         "usd_to_cny_rate": load_usd_to_cny_rate(),
         "pricing": resolve_pricing_for_model(default_model).model_dump(),
         "storage": "sqlite",
+        "asset_storage": "local_disk",
+        "pdf_import_available": bool(shutil.which("pdftoppm")),
     }
 
 
@@ -454,6 +557,195 @@ def _write_project(key: str, project: Project):
     return {"saved": True, "updated_at": now, "images": len(project.images)}
 
 
+# ==============================================================================
+# Local-First Asset Store API (/api/assets/*) — swappable for future file server
+# ==============================================================================
+
+
+@app.post("/api/assets")
+async def upload_assets(request: Request):
+    """Upload one image as raw binary (Content-Type: image/*) or JSON {name, data_url} / {items: [...]}."""
+    store = get_asset_store()
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    try:
+        if content_type.startswith("image/"):
+            raw = await request.body()
+            if not raw:
+                raise HTTPException(422, "上传文件为空")
+            raw_name = unquote(request.headers.get("x-file-name") or "image.jpg").strip() or "image.jpg"
+            rec = store.put_bytes(raw, mime=content_type, name=raw_name)
+            return {"asset": rec.model_dump(), "assets": [rec.model_dump()]}
+        payload = AssetJsonUploadRequest.model_validate(await request.json())
+        items = list(payload.items)
+        if payload.data_url:
+            items.append(AssetDataUrlItem(name=payload.name or "image.jpg", data_url=payload.data_url))
+        if not items:
+            raise HTTPException(422, "请提供至少一张图片")
+        saved: list[AssetRecord] = [store.put_data_url(it.data_url, name=it.name) for it in items]
+        return {
+            "asset": saved[0].model_dump(),
+            "assets": [rec.model_dump() for rec in saved],
+        }
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/assets/import-pdf")
+async def import_pdf_as_assets(request: Request):
+    """Convert an uploaded PDF (raw application/pdf bytes) into ordered PNG page assets using pdftoppm."""
+    pdftoppm_bin = shutil.which("pdftoppm")
+    if not pdftoppm_bin:
+        raise HTTPException(501, "本机未安装 pdftoppm（poppler），暂不支持直接导入 PDF，请先导出图片后批量上传。")
+    raw_pdf = await request.body()
+    if not raw_pdf or not raw_pdf[:5].startswith(b"%PDF"):
+        raise HTTPException(422, "请上传有效的 PDF 文件（Content-Type: application/pdf）")
+    base_name = Path(unquote(request.headers.get("x-file-name") or "exam.pdf")).stem or "exam"
+    store = get_asset_store()
+    with tempfile.TemporaryDirectory(prefix="qdet_pdf_") as tmpdir:
+        pdf_path = Path(tmpdir) / "input.pdf"
+        pdf_path.write_bytes(raw_pdf)
+        out_prefix = Path(tmpdir) / "page"
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [pdftoppm_bin, "-png", "-r", "150", str(pdf_path), str(out_prefix)],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(504, "PDF 转图片超时，请尝试拆分页数后重试。") from exc
+        if proc.returncode != 0:
+            raise HTTPException(422, f"PDF 解析失败：{proc.stderr.strip()[:200]}")
+        png_files = sorted(Path(tmpdir).glob("page-*.png"))
+        if not png_files:
+            raise HTTPException(422, "PDF 未导出任何有效页面")
+        if len(png_files) > 40:
+            png_files = png_files[:40]
+        assets = [
+            store.put_bytes(
+                png.read_bytes(),
+                mime="image/png",
+                name=f"{base_name}_p{idx + 1:02d}.png",
+            ).model_dump()
+            for idx, png in enumerate(png_files)
+        ]
+    return {"assets": assets, "page_count": len(assets)}
+
+
+@app.get("/api/assets/{asset_id}")
+def get_asset(asset_id: str):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", asset_id):
+        raise HTTPException(400, "无效的资源 ID")
+    try:
+        raw, mime, _ = get_asset_store().get_bytes(asset_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@app.get("/api/assets/{asset_id}/thumb")
+def get_asset_thumbnail(asset_id: str, max_side: int = Query(default=320, ge=64, le=1024)):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", asset_id):
+        raise HTTPException(400, "无效的资源 ID")
+    try:
+        raw, mime = get_asset_store().get_thumbnail_bytes(asset_id, max_side=max_side)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@app.delete("/api/assets/{asset_id}")
+def delete_asset(asset_id: str):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", asset_id):
+        raise HTTPException(400, "无效的资源 ID")
+    deleted = get_asset_store().delete(asset_id)
+    if not deleted:
+        raise HTTPException(404, "资源不存在")
+    return {"deleted": True, "id": asset_id}
+
+
+# ==============================================================================
+# Multi-Workspace / Exam-Set CRUD API (/api/workspaces/*)
+# ==============================================================================
+
+
+@app.get("/api/workspaces")
+def api_list_workspaces(task: ProjectTask = Query(...)):
+    """List saved projects (task=grounding) or Exam Sets / 套卷 (task=question-det)."""
+    return {"workspaces": [w.model_dump() for w in list_workspaces(task)]}
+
+
+@app.post("/api/workspaces")
+def api_create_workspace(request: WorkspaceCreateRequest):
+    """Create a new Grounding project or Question-Det Exam Set (套卷)."""
+    if request.project is not None:
+        if request.project.task != request.task:
+            raise HTTPException(422, "project.task 与请求 task 不一致")
+        proj_dict = request.project.model_dump()
+    else:
+        default_name = request.name.strip() or ("新试卷套" if request.task == "question-det" else "未命名项目")
+        proj_dict = WorkspaceProject(
+            version=1,
+            task=request.task,
+            name=default_name[:60],
+            images=[],
+            questionDocument=None,
+            questionProjection=False,
+        ).model_dump()
+    if request.name.strip():
+        proj_dict["name"] = request.name.strip()[:60]
+    try:
+        return save_workspace(
+            task=request.task,
+            project_dict=proj_dict,
+            workspace_id=request.id,
+            offload_assets=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/workspaces/{workspace_id}")
+def api_get_workspace(workspace_id: str):
+    ws = get_workspace(workspace_id)
+    if ws is None:
+        raise HTTPException(404, "工作区或试卷套不存在")
+    return ws
+
+
+@app.put("/api/workspaces/{workspace_id}")
+def api_put_workspace(workspace_id: str, project: WorkspaceProject):
+    if project.questionProjection:
+        raise HTTPException(422, "请先将兼容投影转换为独立题框文档")
+    try:
+        return save_workspace(
+            task=project.task,
+            project_dict=project.model_dump(),
+            workspace_id=workspace_id,
+            offload_assets=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/workspaces/{workspace_id}")
+def api_delete_workspace(workspace_id: str):
+    if not delete_workspace(workspace_id):
+        raise HTTPException(404, "工作区或试卷套不存在")
+    return {"deleted": True, "id": workspace_id}
+
+
 @app.post("/api/services/sam", response_model=SamResponse)
 @app.post("/api/inference/sam", response_model=SamResponse)
 async def segment(request: SamRequest):
@@ -489,9 +781,13 @@ async def segment(request: SamRequest):
     headers = {}
     if key := os.getenv("SAM_API_KEY"):
         headers["Authorization"] = f"Bearer {key}"
+    payload = request.model_dump(exclude={"service_url"})
+    if not str(request.image).startswith("data:image/"):
+        resolved = await ingest_image(request.image, width=request.image_width, height=request.image_height)
+        payload["image"] = resolved.data_url
     try:
         async with httpx.AsyncClient(timeout=75) as client:
-            response = await client.post(endpoint, json=request.model_dump(exclude={"service_url"}), headers=headers)
+            response = await client.post(endpoint, json=payload, headers=headers)
             response.raise_for_status()
             return SamResponse.model_validate(response.json())
     except httpx.TimeoutException as exc:
@@ -621,12 +917,20 @@ async def run_refdet(request: RefDetRequest):
     if not base_url.startswith(("http://", "https://")):
         raise HTTPException(422, "RefDet 服务地址必须以 http:// 或 https:// 开头。")
     api_key = (request.api_key or os.getenv("REFDET_API_KEY", "")).strip()
-    model = (request.model or os.getenv("REFDET_MODEL", "gpt-4o")).strip() or "gpt-4o"
+    model = (request.model or os.getenv("REFDET_MODEL", DEFAULT_STUDIO_MODEL)).strip() or DEFAULT_STUDIO_MODEL
+
+    image_payload = request.image
+    if not image_payload.startswith("data:image/"):
+        try:
+            resolved = await ingest_image(image_payload, width=request.image_width, height=request.image_height)
+            image_payload = resolved.data_url
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     agent = RefDetAgent(base_url=base_url, api_key=api_key, model=model)
     try:
         result = await agent.adetect(
-            image=request.image,
+            image=image_payload,
             query_types=request.query_types,
             extra_instruction=request.extra_instruction,
         )
@@ -649,14 +953,14 @@ async def run_refdet(request: RefDetRequest):
         raise HTTPException(502, f"RefDet 返回格式无法解析：{exc}") from exc
 
 
-def _build_harness_runtime(request: HarnessRequest) -> tuple[AutoLabelHarness, HarnessConfig]:
+def _build_harness_runtime(request: HarnessRequest | GroundingBatchJobRequest) -> tuple[AutoLabelHarness, HarnessConfig]:
     base_url = (request.base_url or os.getenv("REFDET_BASE_URL", "")).strip()
     if not base_url:
         raise HTTPException(503, "尚未配置模型服务。请在服务设置或 .env 中配置 REFDET_BASE_URL。")
     if not base_url.startswith(("http://", "https://")):
         raise HTTPException(422, "模型服务地址必须以 http:// 或 https:// 开头。")
     api_key = (request.api_key or os.getenv("REFDET_API_KEY", "")).strip()
-    model = (request.model or os.getenv("REFDET_MODEL", "gpt-4o")).strip() or "gpt-4o"
+    model = (request.model or os.getenv("REFDET_MODEL", DEFAULT_STUDIO_MODEL)).strip() or DEFAULT_STUDIO_MODEL
     try:
         sam2_url, segment_image_url = resolve_segmentation_urls(request.sam2_url, request.segment_image_url)
     except ValueError as exc:
@@ -685,8 +989,10 @@ def _build_harness_runtime(request: HarnessRequest) -> tuple[AutoLabelHarness, H
         segment_image_url=segment_image_url or None,
         fallback_to_bbox=request.fallback_to_bbox,
         enable_vlm_verify=request.enable_vlm_verify,
+        enable_independent_verify=request.enable_independent_verify,
+        verifier_model=(request.verifier_model or os.getenv("REFDET_VERIFIER_MODEL", "")).strip() or None,
         drop_failed=request.drop_failed,
-        color_offset=request.color_offset,
+        color_offset=getattr(request, "color_offset", 0),
     )
     return harness, cfg
 
@@ -765,15 +1071,36 @@ async def stream_auto_label_harness(request: HarnessRequest):
 def _build_question_det_runtime(
     request: QuestionDetAPIRequest,
 ) -> tuple[QuestionDetectionHarness, QuestionDetConfig, list[dict]]:
-    base_url = (request.base_url or os.getenv("REFDET_BASE_URL", "")).strip()
+    base_url = (
+        request.base_url
+        or os.getenv("QDET_BASE_URL", "")
+        or os.getenv("REFDET_BASE_URL", "")
+    ).strip()
     if not base_url:
-        raise HTTPException(503, "尚未配置模型服务。请在服务设置或 .env 中配置 REFDET_BASE_URL。")
+        raise HTTPException(503, "尚未配置模型服务。请在服务设置或 .env 中配置 QDET_BASE_URL 或 REFDET_BASE_URL。")
     if not base_url.startswith(("http://", "https://")):
         raise HTTPException(422, "模型服务地址必须以 http:// 或 https:// 开头。")
-    api_key = (request.api_key or os.getenv("REFDET_API_KEY", "")).strip()
-    model = (request.model or os.getenv("REFDET_MODEL", "doubao-seed-2-1-pro-260915")).strip() or "doubao-seed-2-1-pro-260915"
+    api_key = (
+        request.api_key
+        or os.getenv("QDET_API_KEY", "")
+        or os.getenv("REFDET_API_KEY", "")
+    ).strip()
+    model = (
+        request.model
+        or os.getenv("QDET_MODEL", "")
+        or os.getenv("REFDET_MODEL", DEFAULT_STUDIO_MODEL)
+    ).strip() or DEFAULT_STUDIO_MODEL
+    verifier_model = (
+        request.verifier_model
+        or os.getenv("QDET_VERIFIER_MODEL", "")
+    ).strip() or None
     vlm = RefDetAgent(base_url=base_url, api_key=api_key, model=model)
-    harness = QuestionDetectionHarness(vlm=vlm)
+    verifier_vlm = (
+        RefDetAgent(base_url=base_url, api_key=api_key, model=verifier_model)
+        if verifier_model and verifier_model != model
+        else None
+    )
+    harness = QuestionDetectionHarness(vlm=vlm, verifier_vlm=verifier_vlm)
     cfg = QuestionDetConfig(
         policy=request.policy,
         extra_instruction=request.extra_instruction,
@@ -781,6 +1108,8 @@ def _build_question_det_runtime(
         concurrency=request.concurrency,
         max_cost_cny=request.max_cost_cny,
         always_verify_page_boundaries=request.always_verify_page_boundaries,
+        enable_pixel_audit=request.enable_pixel_audit,
+        verifier_model=verifier_model,
     )
     pages_payload = [
         {
@@ -821,22 +1150,25 @@ def question_det_simulation():
 
 @app.post("/api/question-det/validate")
 async def question_det_validate(request: QuestionDetValidateRequest):
-    """Normalize, validate, and optionally re-render Macro/Fine contact sheets for a QuestionDetectionDocument."""
+    """Normalize, validate (including optional pixel audit), and optionally re-render Macro/Fine contact sheets."""
     doc = normalize_document(request.document)
-    validation = validate_question_document(doc)
     overview_macro = None
     overview_fine = None
     studio_project = None
+    images = None
     if request.pages:
         if len(request.pages) != len(doc.pages) or any(
             page.page_index != index or (source.id and source.id != page.image_id)
             for index, (source, page) in enumerate(zip(request.pages, doc.pages))
         ):
             raise HTTPException(422, "原图与题框文档的页数或顺序不一致")
-        images = [
-            await ingest_image(p.image, width=p.image_width, height=p.image_height, name=p.name)
-            for p in request.pages
-        ]
+        try:
+            images = [
+                await ingest_image(p.image, width=p.image_width, height=p.image_height, name=p.name)
+                for p in request.pages
+            ]
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(422, str(exc)) from exc
         if any((src.width, src.height) != (page.width, page.height) for src, page in zip(images, doc.pages)):
             raise HTTPException(422, "原图与题框文档尺寸不一致")
         if request.render_previews:
@@ -845,6 +1177,10 @@ async def question_det_validate(request: QuestionDetValidateRequest):
             overview_macro = _pil_to_data_url(m_im) if m_im is not None else None
             overview_fine = _pil_to_data_url(f_im) if f_im is not None else None
         studio_project = to_studio_project(doc, images, status="annotating")
+    validation = validate_question_document(
+        doc,
+        images=images if (images and request.enable_pixel_audit) else None,
+    )
     return {
         "document": doc.model_dump(),
         "validation": validation.model_dump(),
@@ -919,6 +1255,196 @@ async def stream_question_det_auto_label(request: QuestionDetAPIRequest):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+# ==============================================================================
+# Persistent Background Jobs Queue API (/api/jobs/*)
+# ==============================================================================
+
+
+@app.get("/api/jobs")
+def api_list_jobs(task: ProjectTask | None = Query(default=None), limit: int = Query(default=50, ge=1, le=200)):
+    return {"jobs": [j.model_dump() for j in job_manager.list_jobs(task=task, limit=limit)]}
+
+
+@app.get("/api/jobs/{job_id}", response_model=JobDetail)
+def api_get_job(job_id: str):
+    job = job_manager.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "后台任务不存在")
+    return job
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def api_cancel_job(job_id: str):
+    if not job_manager.cancel_job(job_id):
+        raise HTTPException(404, "后台任务不存在或已结束")
+    return {"cancelled": True, "id": job_id}
+
+
+@app.delete("/api/jobs/{job_id}")
+def api_delete_job(job_id: str):
+    if not job_manager.delete_job(job_id):
+        raise HTTPException(404, "后台任务不存在")
+    return {"deleted": True, "id": job_id}
+
+
+@app.get("/api/jobs/{job_id}/stream")
+async def api_stream_job(job_id: str):
+    job = job_manager.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "后台任务不存在")
+    queue = job_manager.subscribe(job_id) if job_manager.is_running(job_id) else None
+
+    async def ndjson_generator():
+        try:
+            yield (json.dumps({"type": "job_snapshot", "job": job.model_dump(exclude={"result"})}, ensure_ascii=False) + "\n").encode("utf-8")
+            for ev in job.events:
+                yield (json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8")
+            if queue is None:
+                if job.status == "completed" and job.result is not None:
+                    yield (json.dumps({"type": "job_completed", "job_id": job_id, "result": job.result}, ensure_ascii=False) + "\n").encode("utf-8")
+                elif job.status == "failed":
+                    yield (json.dumps({"type": "error", "job_id": job_id, "message": job.error or "任务失败"}, ensure_ascii=False) + "\n").encode("utf-8")
+                return
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+        finally:
+            if queue is not None:
+                job_manager.unsubscribe(job_id, queue)
+
+    return StreamingResponse(
+        ndjson_generator(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/jobs/grounding", response_model=JobSummary)
+async def api_create_grounding_job(request: GroundingBatchJobRequest):
+    """Launch a single-image or batch Grounding auto-label job in the background."""
+    harness, cfg = _build_harness_runtime(request)
+    title = request.title.strip() or (
+        f"指代自动标注：{request.items[0].image_name}"
+        if len(request.items) == 1
+        else f"批量指代标注（{len(request.items)} 张图）"
+    )
+    summary = job_manager.create_job(
+        task="grounding",
+        workspace_id=request.workspace_id,
+        title=title,
+        config={
+            "image_count": len(request.items),
+            "model": harness.vlm.model,
+            "max_turns": cfg.max_turns,
+            "max_cost_cny": cfg.max_cost_cny,
+            "enable_independent_verify": cfg.enable_independent_verify,
+        },
+    )
+
+    async def runner(emit) -> dict[str, Any]:
+        results: list[dict[str, Any]] = []
+        total_cost = 0.0
+        total = len(request.items)
+        for idx, item in enumerate(request.items):
+            await emit(
+                {
+                    "type": "batch_item_start",
+                    "index": idx,
+                    "total": total,
+                    "image_id": item.image_id,
+                    "image_name": item.image_name,
+                }
+            )
+            item_cfg = cfg.model_copy(update={"color_offset": item.color_offset})
+            try:
+                res = await harness.arun(
+                    item.image,
+                    width=item.image_width,
+                    height=item.image_height,
+                    image_name=item.image_name,
+                    config=item_cfg,
+                    on_event=emit,
+                )
+                res_dict = res.model_dump()
+                total_cost = round(total_cost + float(res.cost.total_cost), 6)
+                results.append(
+                    {
+                        "image_id": item.image_id,
+                        "image_name": item.image_name,
+                        "ok": True,
+                        "result": res_dict,
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "image_id": item.image_id,
+                        "image_name": item.image_name,
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                )
+            await emit(
+                {
+                    "type": "batch_item_done",
+                    "index": idx,
+                    "completed": idx + 1,
+                    "total": total,
+                    "image_id": item.image_id,
+                    "cumulative_cost": total_cost,
+                }
+            )
+        return {
+            "task": "grounding",
+            "workspace_id": request.workspace_id,
+            "items": results,
+            "succeeded": sum(1 for r in results if r["ok"]),
+            "failed": sum(1 for r in results if not r["ok"]),
+            "total_cost_cny": total_cost,
+        }
+
+    job_manager.start_job(summary.id, runner)
+    return summary
+
+
+@app.post("/api/jobs/question-det", response_model=JobSummary)
+async def api_create_question_det_job(request: QuestionDetAPIRequest):
+    """Launch a multi-page Exam Set question-detection job in the background."""
+    harness, cfg, pages_payload = _build_question_det_runtime(request)
+    title = f"整套框题：{request.document_name}（{len(pages_payload)} 页）"
+    summary = job_manager.create_job(
+        task="question-det",
+        workspace_id=request.workspace_id,
+        title=title,
+        config={
+            "document_name": request.document_name,
+            "page_count": len(pages_payload),
+            "model": harness.vlm.model,
+            "verifier_model": cfg.verifier_model,
+            "max_repair_turns": cfg.max_repair_turns,
+            "enable_pixel_audit": cfg.enable_pixel_audit,
+        },
+    )
+
+    async def runner(emit) -> dict[str, Any]:
+        res = await harness.arun(
+            pages_payload,
+            document_name=request.document_name,
+            config=cfg,
+            on_event=emit,
+        )
+        out = res.model_dump()
+        out["workspace_id"] = request.workspace_id
+        # Drop duplicate studio_project copy in job result to keep SQLite compact
+        out.pop("studio_project", None)
+        return out
+
+    job_manager.start_job(summary.id, runner)
+    return summary
 
 
 if __name__ == "__main__":

@@ -1,0 +1,38 @@
+{
+  "ok": true,
+  "identity": "user",
+  "data": {
+    "document": {
+      "new_blocks": [
+        {
+          "block_id": "doxcnSLApPoMcD5IgzflU0AsC5c",
+          "block_token": "CQppwTWu0hUicpb1AtJcIjUfnqe",
+          "block_type": "whiteboard"
+        },
+        {
+          "block_id": "doxcnM15knxWod6V6uZOEjY2vQc",
+          "block_token": "AAYhwjEu7hXk8EbxnH5cel1cnBe",
+          "block_type": "whiteboard"
+        }
+      ],
+      "revision_id": 11,
+      "url": "https://gaotuedu.feishu.cn/docx/AqwjdwNg0owo58xfFp8cAnZNnwy"
+    },
+    "result": "success",
+    "warnings": []
+  },
+  "_notice": {
+    "skills": {
+      "command": "lark-cli update",
+      "current": "1.0.94",
+      "message": "lark-cli skills 1.0.94 out of sync with binary 1.0.100, run: lark-cli update",
+      "target": "1.0.100"
+    },
+    "update": {
+      "command": "lark-cli update",
+      "current": "1.0.100",
+      "latest": "1.0.101",
+      "message": "lark-cli 1.0.101 available, current 1.0.100, run: lark-cli update"
+    }
+  }
+}

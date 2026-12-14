@@ -1,4 +1,4 @@
 interface:
-  display_name: "Grounding Studio 自动标注"
-  short_description: "当前 Agent 精标核心元素、多种表达一次绑定、区分实体与文字并完成自检"
-  default_prompt: "使用 $auto-label，由你选择核心元素、规划多种表述，用 also_query_ids 一次绑定，实际看图自检后导出数据集。"
+  display_name: "多粒度指代精标 ($auto-label)"
+  short_description: "仅用于目标指代/分割：点、线、文本、面级与内部部件标注、文本分割验收及 masks/ZIP 导出（试卷框题请用 $question-det）"
+  default_prompt: "使用 $auto-label，由你选择核心主体与内部细粒度子件、规划多维表达并用 also_query_ids 一次绑定，查看防遮挡叠加图与分层核验图后导出数据集。"

@@ -53,6 +53,11 @@ class AgentToolIntegrationTests(unittest.TestCase):
             self.backend / "services",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
+        shutil.copytree(
+            REPOSITORY / "backend" / "core",
+            self.backend / "core",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         self.caller = self.base / "caller"
         self.caller.mkdir()
         self.image = self.caller / "drawing $(literal).png"

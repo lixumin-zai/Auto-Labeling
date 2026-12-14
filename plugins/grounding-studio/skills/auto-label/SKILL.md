@@ -1,9 +1,14 @@
 ---
 name: auto-label
-description: 由当前 Codex Agent 直接看图、完成点/线/文本/面多粒度标注与一物多表绑定；封装读取本地 .env 的文本分割服务（不含 SAM），调用后看图验收（好则保留、不好再修改），结合 Python 视觉工作台完成自检与 masks/ZIP 导出。
+description: 仅用于通用/实验/图文场景的 10 类显式 Query（点、线、文本、面级指代、内部细粒度部件、拒识）多粒度标注与像素掩码导出；由当前 Agent 直接看图、文本分割验收、Python 视觉精修与防遮挡叠图自检完成（多页试卷/教辅题目框选请改用 $question-det）。
 ---
 
-# 当前 Agent 主导的自动标注
+# 当前 Agent 主导的多粒度指代精标（`$auto-label`）
+
+## 任务路由边界（必读）
+
+- **使用 `$auto-label` 的场景**：自然图像、理化生实验器材、电路图、工业/医疗/UI 图表中的**目标定位、部件细分、点/线/文本指代、一物多表、二值掩码（masks）与 RefDet/RefSeg 数据集导出**。
+- **严禁使用 `$auto-label` 的场景**：如果用户的任务是**试卷、练习册、作业本、教辅页面的题目框选、小题拆分、分离配图、公共题干、手写解答拆类或跨页衔接**，**立即切换到 `$question-det` 技能**，不要用 `$auto-label` 勉强框题，也不要混用两套脚本或 `project.json` 结构。
 
 你就是本流程的主模型：直接看图、描述内容、规划 Query、决定几何与工具、查看结果并修正。Python 入口只执行你提交的一次工具操作，不替你生成语义或循环推理。使用本技能目录的 `scripts/run.py` 的绝对路径调用工具；不要调用项目的 `harness.py` / `batch_label.py` CLI、RefDet 推理接口或自动标注 API 来代替当前任务。
 
@@ -31,22 +36,20 @@ description: 由当前 Codex Agent 直接看图、完成点/线/文本/面多粒
      - **效果不好**（偏位、漏切、粘连、多切或漏掉细小内部部件）→ **不要勉强采用**，改为调整 `text` / `mask_threshold` / `polygon_epsilon` 重试，或改用 `run_python`（读取 `geometries[ref]` 精修或自写像素/阈值代码）或手动 `vlm_polygon` / `bbox_direct` 修改！
    - **豆包一次性 Grounding（`run_doubao_grounding`，调用主 FastAPI `/api/services/doubao-grounding`）**：当主 FastAPI 服务已启动时，可按需调用 `run_doubao_grounding` 对一组 Query 或整图做一次快速定位并生成叠加预览图（`visual_path`），同样遵循「看图验收 → 准确则保留 `geometry_ref`，偏位则用 `run_python` / `run_segment_image` / 手动几何修正」。
    - **局部像素工具**。小部件和低对比边界先用 `inspect_region` 放大、增强并加原图网格。颜色或明暗可分时用 `extract_region` 提取候选，用 `seed` 排除相邻同色物。掩码有小缝或噪点时用 `refine_mask` 生成新候选。逐张打开 `visual_paths`，对照原图检查截断、误选和内部孔洞后再绑定 `geometry_ref`。参数见 `references/commands.md`。
-   - **Python 视觉工作台（`run_python`）** 可用于自定义像素分析和测量。简单裁切可用 `crop_zoom`。
+   - **Python 视觉工作台（`run_python`）** 在子进程隔离沙箱中执行，可用于自定义像素分析和测量。简单裁切可用 `crop_zoom`。
    - **批量绑定**：对目标集合完全相同的已规划表达，优先在 `upsert_annotation` 中用 `also_query_ids` 一次绑定；只选来源中的一个实例时用 `reuse_query_id` + `target_index`。拒识显式提交 `targets: []`。
-4. `render_and_verify`：读取诊断并打开叠加图（细粒度小部件会自动渲染在宏观母体上层），检查偏位、漏标、**物体内部细粒度子件覆盖（`LOW_FINE_GRAINED_COVERAGE`）**、孔洞、文本指代边界和多表达覆盖。结合 `review` 的 `richness`（含 `nested_child_count` / `part_query_count`）核查；发现问题就修正或补充，再渲染并看图。
-5. 只有实际查看最新叠加图且确认无待修问题后，调用 `confirm_visual_review`，提交该次返回的 `preview_revision` 与具体检查结论。这个记录是你的确认，不是脚本自动识别图像；禁止未看图就确认。
+4. `render_and_verify`：读取确定性诊断（覆盖越界顶点、自交多边形、孔洞拓扑、部件尺寸/包含、文字 vs 实体混淆、空间方位反向、拒识自相矛盾、高对比度文字空框等）并打开防遮挡标签叠加图；当目标较密集（≥10）时同时打开返回的**分层对比图**（左宏观 / 右细粒度+文本+点线）逐项核查。结合 `review` 的 `richness` 核查；发现问题立即修正并重新渲染。
+5. 只有实际查看最新叠加图（及分层对比图）且确认无待修问题后，调用 `confirm_visual_review`，提交该次返回的 `preview_revision` 与具体检查结论（可选 `checked_items` 清单）。禁止未看图就确认。
 6. `finish`：要求描述、规划、所有 Query 的显式标注、无确定性错误、最新预览与对应确认均齐备。标注或规划修改会让旧确认失效，需要重新渲染和检查。
-7. `review` 复核后，用 `export` / `merge` 生成 `project.json`、`annotations.json`、原分辨率二值 PNG masks、描述和 `*-refseg.zip` 数据包；完整会话可显式用 `--status done` 标记终稿。平台导入使用 `project.json`，ZIP 用于数据集交付。仅当用户要求推送到指定后端时调用 `upload`；`--merge-remote` 保留其他图像并替换同 ID 图像，省略则替换整个远端项目。
-
-这些步骤是当前会话中的工具交互。不要通过其他语言模型、无头 Codex 子进程或后端 Agent 循环代做图像理解和自检。文本分割服务只提供候选掩码与预览图，质量评判（保留或修改）和最终标注仍由你完成。
+7. `review` 复核后，用 `export` / `merge` 生成 `project.json`、`annotations.json`、原分辨率二值 PNG masks、描述和 `*-refseg.zip` 数据包；完整会话可显式用 `--status done` 标记终稿。平台导入使用 `project.json`，ZIP 用于数据集交付。仅当用户要求推送到指定后端时调用 `upload`。
 
 ## 关键约定
 
-- 10 类显式 Query：`point`（点）、`line`（线）、`text`（文本，与点/线/面同级，专门召回文字/标号区域本身，如 `文本"A"`、`电流表的文本"0.6"`）、面级区域指代（`basic_category`、`text_ref`、`state`、`spatial`、`ordinal`、`part`）及 `no_target`（拒识）。**`text_ref`（如「小车A」「电流表的0.6接线柱」「电池组的正极接线柱」）指代的是物理实体或内部子件本身，严禁只框字符；召回文字区域本身必须使用独立的 `text`（文本）类别**。`part` 聚焦物体内部或附着的细粒度子件；`no_target` 为确实不存在的合理目标，服务失败不能当拒识。
+- 10 类显式 Query：`point`（点）、`line`（线）、`text`（文本，与点/线/面同级，专门召回文字/标号区域本身，如 `文本"A"`、`电流表的文本"0.6"`）、面级区域指代（`basic_category`、`text_ref`、`state`、`spatial`、`ordinal`、`part`）及 `no_target`（拒识）。**`text_ref` 指代物理实体或内部子件本身，严禁只框字符；召回文字区域本身必须使用独立的 `text` 类别**。
 - 工具坐标为原图 `0–1000` 归一化显式 `{x,y}` / `{xmin,ymin,xmax,ymax}`；Python 几何代码内部与导出 Studio 图元为原图像素。裁剪只用于观察。
-- 工具报错时检查原因并修正，保留已有进度；遵守用户给定范围和尝试限制。无法完成时用显式 `--allow-partial` 导出并说明缺口，不把部分结果说成完成。
-- 脚本无法读取当前 Agent 的精确 Token 或人民币费用，不能填造零费用。若用户问成本，说明计费来自当前会话和实际使用的辅助服务，工具没有精确账单。
+- 工具报错时检查原因并修正，保留已有进度；无法完成时用显式 `--allow-partial` 导出并说明缺口，不把部分结果说成完成。
+- 脚本无法读取当前 Agent 的精确 Token 或人民币费用，不能填造零费用。
 
 ## 交付
 
-给出数据集 ZIP、项目、标注、masks 和描述的路径，说明图片/Query 覆盖、共享图元、修正与待复核项。单图导出目录含 `trace.json` 和当前 `preview.jpg`；合并目录含 `review.json`，逐图轨迹与预览保留在原会话。ZIP 包含数据集文件，不包含会话轨迹和预览。只要求规范、检查或本地导出时，执行相应动作。
+给出数据集 ZIP、项目、标注、masks 和描述的路径，说明图片/Query 覆盖、共享图元、修正与待复核项。单图导出目录含 `trace.json` 和当前 `preview.jpg`；合并目录含 `review.json`，逐图轨迹与预览保留在原会话。ZIP 包含数据集文件，不包含会话轨迹和预览。

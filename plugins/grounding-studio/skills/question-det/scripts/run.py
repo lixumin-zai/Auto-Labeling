@@ -21,10 +21,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-PLUGIN_VERSION = "0.6.0"
-ROOT_MARKERS = ("backend/question_det.py", "backend/harness.py", "backend/refdet.py")
+PLUGIN_VERSION = "0.7.0"
+ROOT_MARKERS = ("backend/question_det.py", "backend/core/image_io.py")
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 TOOLS = (
+    "inspect_page",
+    "crop_zoom",
     "set_page_meta",
     "upsert_page_regions",
     "upsert_relations",
@@ -85,8 +87,8 @@ def _load_backend(root: Path):
     if backend_dir not in sys.path:
         sys.path.insert(0, backend_dir)
     import question_det as qdet
-    import harness as hmod
-    return qdet, hmod
+    from core import image_io
+    return qdet, image_io
 
 
 def _natural_key(p: Path) -> list[Any]:
@@ -173,20 +175,24 @@ def cmd_check(root: Path) -> int:
         json.dumps(
             {
                 "ok": ok,
+                "ready": ok,
                 "plugin_version": PLUGIN_VERSION,
                 "skill": "question-det",
+                "primary_model": "current_agent",
+                "external_llm_required": False,
                 "project_root": str(root),
                 "python": sys.executable,
                 "dependencies": deps,
                 "question_det_available": qdet_ok,
                 "schema_version": schema_version,
+                "tools": list(TOOLS),
                 "error": err,
             },
             ensure_ascii=False,
             indent=2,
         )
     )
-    return 0 if ok else 1
+    return 0 if ok else 2
 
 
 def cmd_init(args: argparse.Namespace, root: Path) -> int:
@@ -298,13 +304,104 @@ def cmd_tool(args: argparse.Namespace, root: Path) -> int:
     tool_name = args.name
     payload = _load_tool_args(args)
 
-    if session.get("finished") and tool_name not in ("render_and_verify",):
+    if session.get("finished") and tool_name not in ("render_and_verify", "inspect_page", "crop_zoom"):
         raise RuntimeError("该会话已 finish，不能再修改；如需重新标注请新建会话。")
 
     doc = qdet.QuestionDetectionDocument.model_validate(session["document"])
     result_out: dict[str, Any] = {"ok": True, "tool": tool_name}
 
-    if tool_name == "set_page_meta":
+    if tool_name == "inspect_page":
+        p_idx = int(payload["page_index"])
+        page = next((p for p in doc.pages if p.page_index == p_idx), None)
+        if page is None:
+            raise ValueError(f"无效 page_index: {p_idx}")
+        with_overlay = bool(payload.get("with_overlay", False))
+        max_side = int(payload.get("max_side") or 1800)
+        max_side = max(800, min(2600, max_side))
+        imgs = _load_session_images(sdir, session, hmod)
+        im = qdet.render_page_with_rulers_pil(
+            imgs[p_idx],
+            doc=doc if with_overlay else None,
+            page_index=p_idx if with_overlay else None,
+            overlay_mode="fine" if with_overlay else "none",
+            max_side=max_side,
+        )
+        if im is None:
+            raise RuntimeError("无法生成标尺巡检图（请确认 Pillow 已安装）")
+        vis_dir = sdir / "visuals"
+        vis_dir.mkdir(parents=True, exist_ok=True)
+        suffix = "overlay" if with_overlay else "raw"
+        out_path = vis_dir / f"inspect_p{p_idx:02d}_{suffix}.jpg"
+        im.save(out_path, format="JPEG", quality=92)
+        pf = next((f for f in session.get("page_files", []) if f.get("page_index") == p_idx), {})
+        result_out.update(
+            {
+                "page_index": p_idx,
+                "with_overlay": with_overlay,
+                "width": imgs[p_idx].width,
+                "height": imgs[p_idx].height,
+                "layout_prior": pf.get("layout_prior"),
+                "visual_path": str(out_path),
+            }
+        )
+
+    elif tool_name == "crop_zoom":
+        p_idx = int(payload["page_index"])
+        page = next((p for p in doc.pages if p.page_index == p_idx), None)
+        if page is None:
+            raise ValueError(f"无效 page_index: {p_idx}")
+        raw_bbox = payload.get("bbox")
+        if isinstance(raw_bbox, dict):
+            coords = [raw_bbox.get("xmin"), raw_bbox.get("ymin"), raw_bbox.get("xmax"), raw_bbox.get("ymax")]
+        elif isinstance(raw_bbox, list) and len(raw_bbox) == 4:
+            coords = raw_bbox
+        else:
+            raise ValueError("crop_zoom 需要 bbox（[x1,y1,x2,y2] 或 {xmin,ymin,xmax,ymax}，0..1000 归一化）")
+        if any(v is None for v in coords):
+            raise ValueError("bbox 坐标不能为空")
+        x1, y1, x2, y2 = [max(0, min(1000, int(round(float(v))))) for v in coords]
+        if x2 <= x1 or y2 <= y1:
+            raise ValueError("bbox 必须满足 xmin < xmax 且 ymin < ymax")
+        padding = max(0, min(120, int(payload.get("padding_norm", 24))))
+        with_overlay = bool(payload.get("with_overlay", True))
+        imgs = _load_session_images(sdir, session, hmod)
+        crop_box = (
+            max(0, x1 - padding),
+            max(0, y1 - padding),
+            min(1000, x2 + padding),
+            min(1000, y2 + padding),
+        )
+        crop_im = qdet.render_page_with_rulers_pil(
+            imgs[p_idx],
+            bbox_norm=crop_box,
+            doc=doc if with_overlay else None,
+            page_index=p_idx if with_overlay else None,
+            overlay_mode="fine" if with_overlay else "none",
+            grid_step=0,
+            max_side=960,
+        )
+        if crop_im is None:
+            raise RuntimeError("无法生成局部标尺放大图")
+        vis_dir = sdir / "visuals"
+        vis_dir.mkdir(parents=True, exist_ok=True)
+        seq = len(session.get("events", [])) + 1
+        out_path = vis_dir / f"crop_p{p_idx:02d}_{seq:03d}.jpg"
+        crop_im.save(out_path, format="JPEG", quality=92)
+        result_out.update(
+            {
+                "page_index": p_idx,
+                "with_overlay": with_overlay,
+                "crop_bounds_norm": {
+                    "xmin": crop_box[0],
+                    "ymin": crop_box[1],
+                    "xmax": crop_box[2],
+                    "ymax": crop_box[3],
+                },
+                "visual_path": str(out_path),
+            }
+        )
+
+    elif tool_name == "set_page_meta":
         p_idx = int(payload["page_index"])
         page = next((p for p in doc.pages if p.page_index == p_idx), None)
         if page is None:
@@ -446,10 +543,11 @@ def cmd_tool(args: argparse.Namespace, root: Path) -> int:
         result_out["merged_count"] = merged
 
     elif tool_name == "render_and_verify":
+        enable_pixel_audit = bool(payload.get("enable_pixel_audit", True))
+        imgs = _load_session_images(sdir, session, hmod)
         qdet.run_global_completeness_audit(doc)
         qdet.normalize_document(doc)
-        val = qdet.validate_question_document(doc)
-        imgs = _load_session_images(sdir, session, hmod)
+        val = qdet.validate_question_document(doc, images=imgs if enable_pixel_audit else None)
 
         vis_dir = sdir / "visuals"
         vis_dir.mkdir(parents=True, exist_ok=True)
@@ -463,13 +561,23 @@ def cmd_tool(args: argparse.Namespace, root: Path) -> int:
         if fg is not None:
             fg.save(fine_path, format="JPEG", quality=92)
 
+        page_verify_paths: list[str] = []
+        for idx, img_in in enumerate(imgs):
+            pv_im = qdet.render_page_overlay_pil(img_in, doc, idx, mode="verify", max_side=1500)
+            if pv_im is not None:
+                pv_path = vis_dir / f"page_{idx:02d}_verify_rev{rev}.jpg"
+                pv_im.save(pv_path, format="JPEG", quality=90)
+                page_verify_paths.append(str(pv_path))
+
         session["preview_revision"] = rev
         session["preview_content_revision"] = int(session.get("content_revision", 0))
         result_out.update(
             {
                 "preview_revision": rev,
+                "pixel_audit_enabled": enable_pixel_audit,
                 "overview_macro_path": str(macro_path) if mg is not None else None,
                 "overview_fine_path": str(fine_path) if fg is not None else None,
+                "page_verify_paths": page_verify_paths,
                 "validation": val.model_dump(),
             }
         )
@@ -486,7 +594,18 @@ def cmd_tool(args: argparse.Namespace, root: Path) -> int:
             raise ValueError("标注内容在最新渲染后发生变更，请先重新调用 render_and_verify 并看图")
         session["visual_review_confirmed_revision"] = rev
         session["visual_review_conclusion"] = conclusion
-        result_out.update({"confirmed_revision": rev, "conclusion": conclusion})
+        if isinstance(payload.get("checked_pages"), list):
+            session["visual_review_checked_pages"] = [int(p) for p in payload["checked_pages"]]
+        if "checked_cross_page" in payload:
+            session["visual_review_checked_cross_page"] = bool(payload["checked_cross_page"])
+        result_out.update(
+            {
+                "confirmed_revision": rev,
+                "conclusion": conclusion,
+                "checked_pages": session.get("visual_review_checked_pages"),
+                "checked_cross_page": session.get("visual_review_checked_cross_page"),
+            }
+        )
 
     elif tool_name == "finish":
         qdet.normalize_document(doc)
@@ -586,9 +705,25 @@ def cmd_upload(args: argparse.Namespace, root: Path) -> int:
     if incoming.pop("questionProjection", False):
         for image in incoming["images"]:
             image.update(elements=[], expressions=[])
-    endpoint = args.api_url.rstrip("/") + "/projects/question-det"
-
+    base_api = args.api_url.rstrip("/")
     with httpx.Client(timeout=60.0) as client:
+        if getattr(args, "workspace_id", None):
+            endpoint = f"{base_api}/workspaces/{args.workspace_id}"
+            resp = client.put(endpoint, json=incoming)
+            resp.raise_for_status()
+            print(json.dumps({"ok": True, "uploaded": True, "mode": "workspace_update", "response": resp.json()}, ensure_ascii=False, indent=2))
+            return 0
+        if getattr(args, "as_workspace", False):
+            endpoint = f"{base_api}/workspaces"
+            resp = client.post(
+                endpoint,
+                json={"task": "question-det", "name": incoming.get("name", "试卷套"), "project": incoming},
+            )
+            resp.raise_for_status()
+            print(json.dumps({"ok": True, "uploaded": True, "mode": "workspace_create", "response": resp.json()}, ensure_ascii=False, indent=2))
+            return 0
+
+        endpoint = base_api + "/projects/question-det"
         if args.merge_remote:
             cur = client.get(endpoint)
             if cur.status_code != 404:
@@ -599,7 +734,7 @@ def cmd_upload(args: argparse.Namespace, root: Path) -> int:
                 incoming["images"].extend(kept)
         resp = client.put(endpoint, json=incoming)
         resp.raise_for_status()
-        print(json.dumps({"uploaded": True, "response": resp.json()}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": True, "uploaded": True, "mode": "legacy_project", "response": resp.json()}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -638,6 +773,8 @@ def build_parser() -> argparse.ArgumentParser:
     up_p.add_argument("source")
     up_p.add_argument("--api-url", default="http://127.0.0.1:8174/api")
     up_p.add_argument("--merge-remote", action="store_true")
+    up_p.add_argument("--as-workspace", action="store_true", help="创建为独立的试卷套工作区 (POST /api/workspaces)")
+    up_p.add_argument("--workspace-id", default="", help="更新指定的试卷套工作区 ID (PUT /api/workspaces/<id>)")
     return parser
 
 
@@ -645,24 +782,34 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
-    root = find_project_root(getattr(args, "project_root", None))
-    reexec_code = maybe_reexec(args, root, raw_argv)
-    if reexec_code is not None:
-        return reexec_code
+    try:
+        root = find_project_root(getattr(args, "project_root", None))
+        reexec_code = maybe_reexec(args, root, raw_argv)
+        if reexec_code is not None:
+            return reexec_code
 
-    if args.command == "check":
-        return cmd_check(root)
-    if args.command == "init":
-        return cmd_init(args, root)
-    if args.command == "tool":
-        return cmd_tool(args, root)
-    if args.command == "review":
-        return cmd_review(args, root)
-    if args.command == "export":
-        return cmd_export(args, root)
-    if args.command == "upload":
-        return cmd_upload(args, root)
-    return 2
+        if args.command == "check":
+            return cmd_check(root)
+        if args.command == "init":
+            return cmd_init(args, root)
+        if args.command == "tool":
+            return cmd_tool(args, root)
+        if args.command == "review":
+            return cmd_review(args, root)
+        if args.command == "export":
+            return cmd_export(args, root)
+        if args.command == "upload":
+            return cmd_upload(args, root)
+        return 2
+    except Exception as exc:
+        print(
+            json.dumps(
+                {"ok": False, "skill": "question-det", "error": str(exc), "primary_model": "current_agent"},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
 
 
 if __name__ == "__main__":
