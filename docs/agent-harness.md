@@ -1,5 +1,7 @@
 # 闭环自动标注 Agent Harness 与本地批量运行指南
 
+[指代标注规范和人工验收](grounding.md) · [项目管理](projects.md) · [API 协议](api-protocol.md)
+
 本文档详细介绍 Grounding Studio 的 **Pi-Style 闭环多轮工具调用 Agent Harness**（[backend/harness.py](../backend/harness.py)）和 **本地高并发批量标注工具**（[backend/batch_label.py](../backend/batch_label.py)）。
 
 ---
@@ -42,19 +44,26 @@
 
 ---
 
-## 3. 9 个核心工具说明
+## 3. 核心工具说明
 
 | 工具名 | 作用 | 关键入参 | 返回与视觉反馈 |
 | --- | --- | --- | --- |
 | `save_description` | 保存图像结构化描述文本（第 1 步） | `domain`, `summary`, `key_objects[]`, `text_labels[]`, `spatial_relations[]` | 写入持久化纯文本图述，触发前端实时图述预览 |
 | `plan_queries` | 登记本次要标注的 Query 清单 | `queries: [{query_id, query_type, query, hint?}]` | 自动过滤非法或废弃类别（如 `外观属性`、`功能与常识推理`），返回已接受列表 |
 | `crop_zoom` | 裁切并放大图像局部细节 | `bbox: {xmin, ymin, xmax, ymax}`, `reason?` | 将放大后的局部 JPEG 作为下一轮多模态观察图回传，并在前端实时展示缩略图 |
+| `inspect_region` | 观察原图、拉伸对比度、锐化、边缘或二值图 | `mode` 取 `original/contrast/sharpen/edges/binary`，可选 `bbox`、`grid_step`、`threshold` | 返回原图坐标范围与局部预览，不创建标注 |
+| `extract_region` | 提取暗色、亮色或同色连通区域 | `bbox`、`mode` 取 `dark/light/color`，可选 `threshold`、`seed`、`tolerance` | 返回带孔轮廓的 `geometry_ref`、像素包围框、面积、触边提示和青色叠加图 |
+| `refine_mask` | 去噪、补缝、内缩或扩张 | `geometry_ref`、`mode` 取 `open/close/erode/dilate`，`radius` 为 1–4 原图像素 | 返回新的候选和叠加图，保留原候选 |
 | `run_python` | 在安全 AST 沙箱中执行纯 Python 几何代码 | `code`, `bbox?`（自动转为像素 tuple 注入）, `label?` | 返回 `geometry_ref`（如 `geom_1`）供 `upsert_annotation` 引用；代码报错直接返回错误信息供模型自修 |
 | `run_sam2` | 按已定位框调用外部 SAM2 提取 Mask | `bbox`, `label?`（旧服务还支持 `points`） | 配置了 `SGLANG_URL` 或 `SAM_SERVICE_URL` 且启用时暴露；返回 `geometry_ref`（如 `sam_1`）与 mask 质量分数 |
 | `run_segment_image` | 按类别/自然语言描述定位并分割所有匹配实例 | `text`, `mask_threshold?`, `polygon_epsilon?`, `max_new_tokens?` | 配置了 `SGLANG_URL` / `SEGMENT_IMAGE_URL` 或新 SAM2 地址且启用时暴露；每个非空实例返回独立 `geometry_ref`，模型自主选择后引用 |
 | `upsert_annotation` | 写入或覆盖修复某条 Query 的标注 | `query_id`, `targets: [{label, tool?, geometry_ref?, bbox?, polygon?, point?, points?, line_kind?}]` | 同一 `query_id` 重复写入自动计入 `repair_count`；`no_target` 传 `targets: []` |
 | `render_and_verify` | 执行确定性规则校验并渲染叠加自检图 | `visual_inspect?: boolean`（默认 `true`） | 返回所有 error/warning 诊断列表，并将带 `q1/q2/...` 标签的叠加渲染图回传给模型自查 |
-| `finish` | 申请结束当前图像标注 | `summary?` | 若尚未保存描述、未规划 Query 或仍存在 `error` 级校验问题，会拒绝结束并告知模型先修复 |
+| `finish` | 申请结束当前图像标注 | `summary` | 默认需要在收到最新叠加图的下一轮确认。修改描述、规划或标注后需重新渲染 |
+
+前端的「局部增强与像素级分割」对应 API 参数 `enable_image_tools`，默认开启，独立于 `enable_code_exec`。单图和批量 CLI 可用 `--no-image-tools` 关闭。`bbox` 和 `seed` 均使用原图 0–1000 坐标。提取和修整保留原始像素分辨率，处理区域长边上限为 2048 像素，轮廓上限为 100 条。超限时缩小区域、指定种子或改用分割服务。
+
+开启看图复核时请为 `render_and_verify` 后的确认留出至少一轮。`verification.passed` 表示规则校验通过，`verification.vlm_verified` 表示模型收到当前版本的预览后调用了 `finish` 并通过校验。预算或轮次耗尽的结果需要人工复核。
 
 ---
 

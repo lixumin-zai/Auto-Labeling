@@ -28,7 +28,7 @@ from urllib.parse import urlsplit, urlunsplit
 PLUGIN_VERSION = "0.5.0"
 REQUIRED_BACKEND_HELPERS = ("execute_vision_python", "export_studio_dataset_bundle")
 QUERY_TYPES = {"point", "line", "text", "basic_category", "text_ref", "state", "spatial", "ordinal", "part", "no_target"}
-TOOLS = ("save_description", "plan_queries", "crop_zoom", "run_python", "run_segment_image", "run_doubao_grounding", "upsert_annotation", "render_and_verify", "confirm_visual_review", "finish")
+TOOLS = ("save_description", "plan_queries", "crop_zoom", "inspect_region", "extract_region", "refine_mask", "run_python", "run_segment_image", "run_doubao_grounding", "upsert_annotation", "render_and_verify", "confirm_visual_review", "finish")
 ROOT_MARKERS = ("backend/harness.py", "backend/refdet.py", "backend/segmentation.py")
 SEGMENTATION_ENV_KEYS = ("SEGMENT_IMAGE_URL", "SGLANG_URL", "SGLANG_API_KEY", "SGLANG_TIMEOUT", "GROUNDING_API_URL", "SERVER_PORT")
 
@@ -140,7 +140,7 @@ def resolve_fastapi_api_base(root: Path, explicit_api_url: str | None = None) ->
 def platform_service_url(raw: str, service_name: str) -> str:
     """Resolve <origin|/api> to <origin|/prefix>/api/services/<service_name>."""
     project_endpoint = platform_project_url(raw)
-    base_api = project_endpoint[: -len("/project")]
+    base_api = project_endpoint.removesuffix("/projects/grounding")
     return f"{base_api}/services/{service_name.lstrip('/')}"
 
 def resolve_path(raw):
@@ -874,7 +874,7 @@ def export_session(path, session, state, runtime, cfg, output, allow_partial, ba
         raise ValueError("Session incomplete; finish first or explicitly use --allow-partial: " + ", ".join(report["reasons"]))
     output.mkdir(parents=True, exist_ok=True)
     record = image_record(state, runtime, cfg, status=status)
-    project_payload = {"version": 1, "name": session["project_name"], "images": [record]}
+    project_payload = {"version": 1, "task": "grounding", "name": session["project_name"], "images": [record]}
     atomic_json(output / "project.json", project_payload)
     (output / "description.txt").write_text(record["description"] + "\n", encoding="utf-8")
     bundle = backend.export_studio_dataset_bundle(
@@ -924,11 +924,11 @@ def platform_project_url(raw):
     if any(left == right == "api" for left, right in zip(components, components[1:])):
         raise ValueError("--api-url contains a repeated /api/api path; provide the origin or a single /api base")
     if not path:
-        path = "/api/project"
-    elif path.endswith("/api"):
-        path += "/project"
-    elif not path.endswith("/api/project"):
-        raise ValueError("--api-url path must end in /api (or /api/project), or be empty for the server origin")
+        path = "/api"
+    path = path.removesuffix("/projects/grounding").removesuffix("/project")
+    if not path.endswith("/api"):
+        raise ValueError("--api-url must be a server origin or /api base")
+    path += "/projects/grounding"
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 async def upload_to_platform(args, backend, runtime):
@@ -956,6 +956,9 @@ async def upload_to_platform(args, backend, runtime):
                 if isinstance(image, dict):
                     image["status"] = args.status
 
+    if project_payload.get("task") not in (None, "grounding") or project_payload.get("questionDocument"):
+        raise ValueError("请上传独立的指代标注项目")
+    project_payload["task"] = "grounding"
     validated = main_mod.Project.model_validate(project_payload)
     payload_dict = json.loads(validated.model_dump_json())
 
@@ -970,6 +973,7 @@ async def upload_to_platform(args, backend, runtime):
                 merged_images.extend(incoming_by_id.values())
                 payload_dict = {
                     "version": 1,
+                    "task": "grounding",
                     "name": remote.get("name") or payload_dict["name"],
                     "images": merged_images,
                 }
@@ -1045,7 +1049,7 @@ async def execute(args, root):
             images.append(image_record(state, runtime, cfg, status=args.status))
             reviews.append({"session": str(path), **report})
         output = resolve_path(args.output_dir)
-        project_payload = {"version": 1, "name": args.project_name, "images": images}
+        project_payload = {"version": 1, "task": "grounding", "name": args.project_name, "images": images}
         atomic_json(output / "project.json", project_payload)
         atomic_json(output / "review.json", {"primary_model": "current_agent", "sessions": reviews})
         (output / "descriptions.txt").write_text("\n\n---\n\n".join(image["description"] for image in images) + "\n", encoding="utf-8")

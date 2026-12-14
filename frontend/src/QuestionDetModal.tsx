@@ -136,8 +136,9 @@ export function QuestionDetModal({
       for (const f of sorted) {
         loaded.push(await readImage(f));
       }
-      setPageList((prev) => [...prev, ...loaded]);
-      setSelectedIds((prev) => [...prev, ...loaded.map((im) => im.id)]);
+      const keep = (id: string) => !!project.questionDocument || id !== "question-example";
+      setPageList((prev) => [...prev.filter((image) => keep(image.id)), ...loaded]);
+      setSelectedIds((prev) => [...prev.filter(keep), ...loaded.map((im) => im.id)]);
       notify(`已添加 ${loaded.length} 页图像到多页序列`);
     } catch (err) {
       notify(err instanceof Error ? err.message : "上传多页图像失败");
@@ -267,7 +268,7 @@ export function QuestionDetModal({
         <div className="qdet-top-desc">
           <BookOpenCheck size={16} />
           <span>
-            按阅读顺序选择页面。应用结果会{project.questionDocument ? "替换整份题框文档" : "创建独立题框图层"}，保留原图和指代标注，可撤销。
+            按阅读顺序选择页面。应用结果会{project.questionDocument ? "替换整份题框文档" : "创建题框文档"}，未选页面的旧题框会移除，可撤销。
           </span>
         </div>
         <button
@@ -832,7 +833,6 @@ export function QuestionDetModal({
                     onApplyProject({
                       ...result.studio_project,
                       questionDocument: result.studio_project.questionDocument ?? result.document,
-                      questionProjection: true,
                     });
                   }}
                 >

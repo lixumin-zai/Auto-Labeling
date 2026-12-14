@@ -46,8 +46,9 @@ export function subsetProject(project: Project, images: ImageRecord[]): Project 
 }
 
 export function applyQuestions(project: Project, incoming: Project): Project {
-  const { images, questionDocument } = unpackProject(incoming);
+  const { images, questionDocument } = incoming;
   const existing = new Map(project.images.map((image) => [image.id, image]));
+  if (!project.questionDocument) existing.delete("question-example");
   const ordered = images.map((image) => {
     const original = existing.get(image.id);
     if (!original) return image;

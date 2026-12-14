@@ -580,20 +580,24 @@ def cmd_upload(args: argparse.Namespace, root: Path) -> int:
     if not proj_path.is_file():
         raise FileNotFoundError(f"未找到 project.json，请先运行 export: {src}")
     incoming = json.loads(proj_path.read_text(encoding="utf-8"))
-    api_url = args.api_url.rstrip("/")
+    if not incoming.get("questionDocument") or incoming.get("task") not in (None, "question-det"):
+        raise ValueError("请上传包含 questionDocument 的试卷框题项目")
+    incoming["task"] = "question-det"
+    if incoming.pop("questionProjection", False):
+        for image in incoming["images"]:
+            image.update(elements=[], expressions=[])
+    endpoint = args.api_url.rstrip("/") + "/projects/question-det"
 
     with httpx.Client(timeout=60.0) as client:
         if args.merge_remote:
-            try:
-                cur = client.get(f"{api_url}/project")
-                if cur.status_code == 200:
-                    remote = cur.json()
-                    inc_ids = {im["id"] for im in incoming["images"]}
-                    kept = [im for im in remote.get("images", []) if im["id"] not in inc_ids]
-                    incoming["images"] = kept + incoming["images"]
-            except Exception:
-                pass
-        resp = client.put(f"{api_url}/project", json=incoming)
+            cur = client.get(endpoint)
+            if cur.status_code != 404:
+                cur.raise_for_status()
+                remote = cur.json()
+                inc_ids = {im["id"] for im in incoming["images"]}
+                kept = [im for im in remote["images"] if im["id"] not in inc_ids]
+                incoming["images"].extend(kept)
+        resp = client.put(endpoint, json=incoming)
         resp.raise_for_status()
         print(json.dumps({"uploaded": True, "response": resp.json()}, ensure_ascii=False, indent=2))
     return 0

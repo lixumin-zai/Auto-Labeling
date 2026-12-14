@@ -249,12 +249,29 @@ class AgentToolIntegrationTests(unittest.TestCase):
         self.point()
         self.tool("upsert_annotation", {"query_id": "q_no_target"}, expected=2)
         self.assertNotIn("q_no_target", self.state()["state"]["grounded"])
-        self.acknowledge_preview()
+        pending = self.tool("render_and_verify", {"visual_inspect": True}, expected=2)
+        self.assertIsNone(pending["preview_revision"])
+        self.assertEqual(pending["result"]["issues"][0]["query_id"], "q_no_target")
         self.tool("finish", expected=2)
         self.tool("upsert_annotation", {"query_id": "q_no_target", "targets": [
             {"point": {"x": 100, "y": 100}}]}, expected=2)
         self.tool("upsert_annotation", {"query_id": "q_no_target", "targets": []})
         self.tool("finish", expected=2)
+        self.acknowledge_preview()
+        self.tool("finish")
+
+    def test_local_mask_candidates_survive_tool_calls(self) -> None:
+        self.initialize("part")
+        self.plan("part")
+        box = {"xmin": 200, "ymin": 100, "xmax": 600, "ymax": 900}
+        observed = self.tool("inspect_region", {"mode": "contrast", "bbox": box, "grid_step": 100})
+        self.assertTrue(Path(observed["visual_path"]).is_file())
+        extracted = self.tool("extract_region", {"mode": "color", "bbox": box, "seed": {"x": 400, "y": 500}})
+        self.assertTrue(extracted["result"]["touches_edge"])
+        refined = self.tool("refine_mask", {"mode": "erode", "geometry_ref": extracted["result"]["geometry_ref"]})
+        self.assertEqual(refined["result"]["bbox_px"], [41, 11, 119, 89])
+        self.assertFalse(self.state()["state"]["grounded"])
+        self.tool("upsert_annotation", {"query_id": "q_part", "targets": [{"geometry_ref": refined["result"]["geometry_ref"]}]})
         self.acknowledge_preview()
         self.tool("finish")
 
@@ -818,8 +835,9 @@ class AgentToolIntegrationTests(unittest.TestCase):
         self.invoke("upload", str(source), "--api-url", "http://synthetic.invalid", "--merge-remote", extra_env=mock_env)
         requests = json.loads(upload_log.read_text(encoding="utf-8"))
         self.assertEqual([item["method"] for item in requests], ["GET", "PUT"])
-        self.assertTrue(all(item["url"] == "http://synthetic.invalid/api/project" for item in requests))
+        self.assertTrue(all(item["url"] == "http://synthetic.invalid/api/projects/grounding" for item in requests))
         payload = requests[-1]["payload"]
+        self.assertEqual(payload["task"], "grounding")
         self.assertEqual(payload["name"], remote["name"])
         expected_images = [remote["images"][0], *incoming["images"]]
         self.assertEqual([image["id"] for image in payload["images"]], [image["id"] for image in expected_images])
@@ -835,7 +853,7 @@ class AgentToolIntegrationTests(unittest.TestCase):
                     "--status", "done", extra_env=mock_env)
         requests = json.loads(upload_log.read_text(encoding="utf-8"))
         self.assertEqual([item["method"] for item in requests], ["PUT"])
-        self.assertEqual(requests[0]["url"], "http://synthetic.invalid/api/project")
+        self.assertEqual(requests[0]["url"], "http://synthetic.invalid/api/projects/grounding")
         expected = copy.deepcopy(incoming)
         for image in expected["images"]:
             image["status"] = "done"

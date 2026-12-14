@@ -2068,92 +2068,11 @@ def to_studio_project(
     cost: CostSummary | None = None,
 ) -> dict[str, Any]:
     """Convert a QuestionDetectionDocument into Grounding Studio `version: 1` `project.json`."""
-    entity_map = {e.bind_id: e for e in doc.entities}
     studio_images: list[dict[str, Any]] = []
-
     for page in doc.pages:
-        if page.page_index >= len(images):
-            continue
+        if not 0 <= page.page_index < len(images):
+            raise ValueError("题框页缺少对应图像")
         img_src = images[page.page_index]
-        elements: list[dict[str, Any]] = []
-        expressions: list[dict[str, Any]] = []
-
-        bind_elem_ids: dict[str, list[str]] = defaultdict(list)
-        root_elem_ids: dict[str, list[str]] = defaultdict(list)
-        cat_elem_ids: dict[str, list[str]] = defaultdict(list)
-
-        for reg in page.regions:
-            spec = CATEGORY_SPEC_MAP.get(reg.category)
-            cat_label = spec.label if spec else reg.category
-            el_id = f"qdet-{page.page_index}-{reg.region_id}"
-            comp_tag = f" [{reg.completeness}]" if reg.completeness != "complete" else ""
-            el_name = f"{reg.q_label} · {cat_label} ({reg.bind_id}){comp_tag}"
-            elements.append(
-                {
-                    "id": el_id,
-                    "name": el_name,
-                    "color": reg.color,
-                    "visible": True,
-                    "shapes": [
-                        {
-                            "kind": "polygon",
-                            "operation": "add",
-                            "points": [{"x": x, "y": y} for x, y in reg.polygon_px],
-                        }
-                    ],
-                }
-            )
-            bind_elem_ids[reg.bind_id].append(el_id)
-            root_elem_ids[reg.root_bind_id].append(el_id)
-            cat_elem_ids[reg.category].append(el_id)
-
-        exp_idx = 1
-        # Per-entity binding expression (preserves both q_label & bind_id & relations!)
-        for bid, el_ids in bind_elem_ids.items():
-            ent = entity_map.get(bid)
-            spec = CATEGORY_SPEC_MAP.get(ent.primary_category) if ent else None
-            cat_label = spec.label if spec else "题目"
-            q_lbl = ent.q_label if ent else bid
-            extras: list[str] = []
-            if ent:
-                if ent.parent_bind_id:
-                    p_ent = entity_map.get(ent.parent_bind_id)
-                    extras.append(f"父:{p_ent.q_label if p_ent else ent.parent_bind_id}({ent.parent_bind_id})")
-                if ent.shared_material_bind_ids:
-                    ms = [
-                        f"{entity_map[m].q_label}({m})" if m in entity_map else m
-                        for m in ent.shared_material_bind_ids
-                    ]
-                    extras.append("公共题干:" + ",".join(ms))
-                if ent.is_cross_page:
-                    extras.append(f"跨页:P{'/P'.join(str(p) for p in ent.page_indices)}")
-                if ent.completeness != "complete":
-                    extras.append(f"状态:{ent.completeness}")
-            extra_str = f" [{' | '.join(extras)}]" if extras else ""
-            expressions.append(
-                {
-                    "id": f"qexp-{page.page_index}-{exp_idx}",
-                    "text": f"{q_lbl} | {cat_label} | bind:{bid}{extra_str}",
-                    "category": cat_label,
-                    "elementIds": el_ids,
-                }
-            )
-            exp_idx += 1
-
-        # Page description summarizing layout, entities, and cross-page links
-        desc_lines = [
-            f"页面: Page {page.page_index} ({page.image_name}, {page.width}x{page.height})",
-            f"版面: {page.layout_type}" + (f" · 印刷页码: {page.printed_page_no}" if page.printed_page_no else ""),
-            f"细粒度区域: {len(page.regions)} 个 · 归属实体: {len(bind_elem_ids)} 个",
-        ]
-        if page.section_titles:
-            desc_lines.append("排除标题/栏目: " + " / ".join(page.section_titles))
-        cp_on_page = [entity_map[b] for b in bind_elem_ids if b in entity_map and entity_map[b].is_cross_page]
-        if cp_on_page:
-            desc_lines.append(
-                "跨页实体: " + ", ".join(f"{e.q_label}({e.bind_id}: P{e.page_indices})" for e in cp_on_page)
-            )
-
         studio_images.append(
             {
                 "id": page.image_id,
@@ -2162,10 +2081,9 @@ def to_studio_project(
                 "width": page.width,
                 "height": page.height,
                 "status": status,
-                "description": "\n".join(desc_lines),
                 "cost": cost.model_dump() if (cost is not None and page.page_index == 0) else None,
-                "elements": elements,
-                "expressions": expressions,
+                "elements": [],
+                "expressions": [],
             }
         )
 
@@ -2176,7 +2094,7 @@ def to_studio_project(
         "version": 1,
         "name": doc.document_name[:60] or "多页题目框选项目",
         "questionDocument": question_document,
-        "questionProjection": True,
+        "task": "question-det",
         "images": studio_images,
     }
 

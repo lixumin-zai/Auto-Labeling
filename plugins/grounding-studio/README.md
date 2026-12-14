@@ -1,5 +1,14 @@
 # Grounding Studio Codex Plugin
 
+两个技能各自管理会话和导出目录。项目入口、输出文件和上传地址如下。
+
+| 技能 | 运行入口 | 主要产物 | 上传接口 |
+| --- | --- | --- | --- |
+| [指代标注](skills/auto-label/SKILL.md) | `npm run plugin -- check` | `project.json`、`annotations.json`、掩码 | `/api/projects/grounding` |
+| [试卷框题](skills/question-det/SKILL.md) | `npm run plugin:qdet -- check` | `project.json`、`questions.json`、预览拼图 | `/api/projects/question-det` |
+
+上传前请核对服务器、任务和备份。框题的 `--merge-remote` 会保留未重复的远端图片，整份题框文档由本次上传替换。不同试卷请分别保存项目文件。两个工作台的数据迁移见[项目管理指南](../../docs/projects.md)。
+
 **当前 Codex Agent 是主模型。** 加载 `$auto-label` 后，由当前 Agent 直接看图、写图像描述、规划 Query、定位目标、选择工具、查看叠加结果并修正。插件把这套流程及本地工具带到当前会话，不另行启动语言模型代理。
 
 流程采用**10 类显式 Query（点 / 线 / 文本 / 面级多维指代 / 拒识）+ 双层多粒度（宏观核心主体 + 物体内部细粒度关键子件）× 一物多表**，通过 `also_query_ids` 一次绑定共享几何。本地工具封装**读取本地 `.env` 的文本分割服务（`run_segment_image`，不含 SAM）**——调用后自动输出叠加预览图供当前 Agent 肉眼验收（好则保留 `geometry_ref`，不好再调参重试或用 `run_python`/手动几何修正），同时提供 Python 视觉处理、规则校验和数据集导出。默认 Query 上限为 36（范围 `1..80`）。

@@ -68,20 +68,18 @@ import { AnnotationCanvas } from "./AnnotationCanvas";
 import type { CanvasHandle, SamPoint } from "./AnnotationCanvas";
 import { QuestionDetModal } from "./QuestionDetModal";
 import { QuestionInspector } from "./QuestionInspector";
-import { applyQuestions, editQuestions, questionElements, subsetProject, unpackProject } from "./questions";
+import { applyQuestions, editQuestions, questionElements, subsetProject } from "./questions";
+import { projectForTask, useWorkspace } from "./workspace";
 import { validateQuestions } from "./services";
 import type { QuestionSchema } from "./services";
 import {
   COLORS,
   QUERY_GROUPS,
   QUERY_TYPES,
-  createDemo,
   getElementGeometry,
   getQuerySpec,
   isNoTargetCategory,
-  loadProject,
   mergeCostSummaries,
-  saveProject,
   uid,
   validateProject,
 } from "./model";
@@ -102,7 +100,6 @@ import {
   downloadTextFile,
   exportProject,
   fetchModelCatalog,
-  getSettings,
   predictMask,
   readImage,
   requestAPI,
@@ -113,7 +110,6 @@ import type {
   HarnessStreamEvent,
   ModelCatalog,
   PlannedQueryBrief,
-  Settings,
 } from "./services";
 
 type ModalName =
@@ -126,7 +122,6 @@ type ModalName =
   | "refdet"
   | "question-det"
   | null;
-type History = { project: Project; past: Project[]; future: Project[] };
 
 function IconButton({
   children,
@@ -198,6 +193,8 @@ const toolDisplayLabels: Record<string, string> = {
   doubao_grounding: "豆包一次性 Grounding",
   vlm_polygon: "VLM 轮廓描边",
   code_exec: "Python 几何代码",
+  extract_region: "像素轮廓提取",
+  refine_mask: "掩码修整",
   bbox_direct: "紧致 BBox",
   vlm_point: "VLM 点定位",
   vlm_line: "VLM 线定位",
@@ -208,6 +205,9 @@ const agentToolMeta: Record<string, { label: string; tone: string }> = {
   save_description: { label: "保存图述", tone: "teal" },
   plan_queries: { label: "规划 Query", tone: "teal" },
   crop_zoom: { label: "局部放大", tone: "amber" },
+  inspect_region: { label: "局部增强", tone: "amber" },
+  extract_region: { label: "像素轮廓提取", tone: "violet" },
+  refine_mask: { label: "掩码修整", tone: "violet" },
   run_python: { label: "Python 视觉代码", tone: "indigo" },
   run_sam2: { label: "SAM2 分割", tone: "violet" },
   run_segment_image: { label: "文本分割", tone: "violet" },
@@ -310,17 +310,29 @@ const statusLabels = {
 };
 
 export default function App() {
-  const [history, setHistory] = useState<History>(() => ({
-    project: createDemo(),
-    past: [],
-    future: [],
-  }));
+  const grounding = useWorkspace("grounding");
+  const questions = useWorkspace("question-det");
+  const [questionMode, setQuestionMode] = useState(() => location.hash === "#/question-det");
+  const workspace = questionMode ? questions : grounding;
+  useEffect(() => {
+    const navigate = () => setQuestionMode(location.hash === "#/question-det");
+    window.addEventListener("hashchange", navigate);
+    return () => window.removeEventListener("hashchange", navigate);
+  }, []);
+  useEffect(() => {
+    document.title = `${questionMode ? "试卷框题" : "指代标注"} · Grounding Studio`;
+  }, [questionMode]);
+  if (!workspace.ready) return <div role="status">正在载入项目…</div>;
+  return <Workspace key={workspace.task} workspace={workspace} />;
+}
+
+function Workspace({ workspace }: { workspace: ReturnType<typeof useWorkspace> }) {
+  const { task, history, setHistory, settings, setSettings, currentId, setCurrentId, saveStatus } = workspace;
   const { project } = history;
-  const [questionMode, setQuestionMode] = useState(false);
+  const questionMode = task === "question-det";
   const [schema, setSchema] = useState<QuestionSchema>();
-  const [ready, setReady] = useState(false);
-  const [currentId, setCurrentId] = useState("living-room");
-  const [selectedId, setSelectedId] = useState<string | null>("sofa");
+  const [selectedId, setSelectedId] = useState<string | null>(() => questionMode ? null :
+    project.images.find((item) => item.id === currentId)?.elements[0]?.id ?? null);
   const [tool, setTool] = useState<Tool>("select");
   const [lineKind, setLineKind] = useState<LineKind>("segment");
   const [zoom, setZoom] = useState(1);
@@ -328,9 +340,6 @@ export default function App() {
   const [showMasks, setShowMasks] = useState(true);
   const [brushSize, setBrushSize] = useState(40);
   const [cursor, setCursor] = useState<Point | null>(null);
-  const [saveStatus, setSaveStatus] = useState<
-    "saved" | "saving" | "error" | "sync-error"
-  >("saved");
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(
     null,
   );
@@ -342,7 +351,6 @@ export default function App() {
   >("all");
   const [modal, setModal] = useState<ModalName>(null);
   const [newRegion, setNewRegion] = useState(false);
-  const [settings, setSettings] = useState<Settings>(getSettings);
   useEffect(() => {
     let active = true;
     if (questionMode) {
@@ -387,6 +395,7 @@ export default function App() {
   const [harnessCodeExec, setHarnessCodeExec] = useState(true);
   const [harnessVlmPolygon, setHarnessVlmPolygon] = useState(true);
   const [harnessCropZoom, setHarnessCropZoom] = useState(true);
+  const [harnessImageTools, setHarnessImageTools] = useState(true);
   const [harnessVisualInspect, setHarnessVisualInspect] = useState(true);
   const [harnessMaxQueries, setHarnessMaxQueries] = useState(36);
   const [harnessMaxTurns, setHarnessMaxTurns] = useState(12);
@@ -395,7 +404,7 @@ export default function App() {
     DEFAULT_MODEL_CATALOG,
   );
   const [selectedModel, setSelectedModel] = useState<string>(
-    () => getSettings().refdetModel || "",
+    () => settings.refdetModel || "",
   );
   const [harnessResult, setHarnessResult] = useState<HarnessRunResult | null>(
     null,
@@ -415,7 +424,6 @@ export default function App() {
   const canvasRef = useRef<CanvasHandle>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const abortRef = useRef<AbortController | null>(null);
   const streamLogRef = useRef<HTMLDivElement>(null);
   const modelStreamRef = useRef<HTMLDivElement>(null);
@@ -506,63 +514,6 @@ export default function App() {
       ),
     [],
   );
-
-  useEffect(() => {
-    loadProject()
-      .then((saved) => {
-        if (saved && validateProject(saved)) {
-          const demo = createDemo();
-          saved.images.forEach((im) => {
-            const sample = demo.images.find((d) => d.src === im.src);
-            if (sample) {
-              im.width = sample.width;
-              im.height = sample.height;
-            }
-          });
-          setHistory({ project: unpackProject(saved), past: [], future: [] });
-          setQuestionMode(!!saved.questionDocument);
-          setCurrentId(saved.images[0].id);
-          setSelectedId(saved.questionDocument ? null : saved.images[0].elements[0]?.id ?? null);
-        }
-      })
-      .catch(() => notify("浏览器存储不可用，请及时导出项目。", true))
-      .finally(() => setReady(true));
-  }, [notify]);
-
-  useEffect(() => {
-    if (!ready) return;
-    setSaveStatus("saving");
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      saveQueue.current = saveQueue.current
-        .catch(() => {})
-        .then(async () => {
-          if (cancelled) return;
-          try {
-            await saveProject(project);
-          } catch {
-            if (!cancelled) setSaveStatus("error");
-            return;
-          }
-          if (settings.syncEnabled) {
-            try {
-              await requestAPI(settings, "/project", {
-                method: "PUT",
-                body: JSON.stringify(project),
-              });
-            } catch {
-              if (!cancelled) setSaveStatus("sync-error");
-              return;
-            }
-          }
-          if (!cancelled) setSaveStatus("saved");
-        });
-    }, 650);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [project, ready, settings]);
 
   useEffect(() => {
     if (!toast) return;
@@ -850,19 +801,16 @@ export default function App() {
       const list = Array.from(files);
       if (list.some((f) => f.name.endsWith(".json"))) {
         if (list.length !== 1) throw new Error("项目 JSON 请单独导入。");
-        const value = JSON.parse(await list[0].text());
-        if (!validateProject(value))
-          throw new Error(
-            "项目格式无效，请使用 Grounding Studio 导出的 project.json。",
-          );
-        commit(() => unpackProject(value));
-        setQuestionMode(!!value.questionDocument);
+        const value = projectForTask(JSON.parse(await list[0].text()), task);
+        commit(() => value);
         switchImage(value.images[0].id);
         setSelectedId(value.questionDocument ? null : value.images[0].elements[0]?.id ?? null);
         notify(`已导入项目「${value.name}」`);
       } else {
         const imported = await Promise.all(list.map(readImage));
-        commit((p) => ({ ...p, images: [...p.images, ...imported] }));
+        if (questionMode) imported.sort((left, right) => left.name.localeCompare(right.name, undefined, { numeric: true }));
+        commit((p) => ({ ...p, images: [...p.images.filter((item) =>
+          !questionMode || p.questionDocument || item.id !== "question-example"), ...imported] }));
         setCurrentId(imported[0].id);
         setSelectedId(null);
         setZoom(1);
@@ -1304,6 +1252,7 @@ export default function App() {
           enableCodeExec: harnessCodeExec,
           enableVlmPolygon: harnessVlmPolygon,
           enableCropZoom: harnessCropZoom,
+          enableImageTools: harnessImageTools,
           enableVisualInspect: harnessVisualInspect,
         },
         handleHarnessEvent,
@@ -1312,7 +1261,7 @@ export default function App() {
       setHarnessResult(result);
       setHarnessDescDraft(result.description_text || "");
       notify(
-        `Agent 共运行 ${result.agent_turns.length} 轮（修正 ${result.repair_count} 次），通过 ${result.verification.valid_queries}/${result.verification.total_queries} 条，费用 ${formatCurrency(result.cost.total_cost, result.cost.currency)}。`,
+        `Agent 共运行 ${result.agent_turns.length} 轮（修正 ${result.repair_count} 次），规则通过 ${result.verification.valid_queries}/${result.verification.total_queries} 条，费用 ${formatCurrency(result.cost.total_cost, result.cost.currency)}。${result.stop_reason === "finished" ? "" : "尚未确认完成，请人工复核。"}`,
       );
     } catch (error) {
       const isAbort =
@@ -1558,7 +1507,7 @@ export default function App() {
       return active === "plan_queries" ? "active" : "";
     }
     if (idx === 3) {
-      if (active === "upsert_annotation" || active === "crop_zoom")
+      if (active === "upsert_annotation" || active === "crop_zoom" || active === "inspect_region")
         return "active";
       if (
         liveStats.plannedCount > 0 &&
@@ -1568,14 +1517,12 @@ export default function App() {
       return liveStats.annotatedCount > 0 ? "active" : "";
     }
     if (idx === 4) {
-      if (active === "run_sam2" || active === "run_segment_image" || active === "run_python") return "active";
+      const segmentationTools = ["run_sam2", "run_segment_image", "run_python", "extract_region", "refine_mask"];
+      if (active && segmentationTools.includes(active)) return "active";
       const hasSeg = liveTurns.some((t) =>
         t.tools.some(
           (c) =>
-            (c.name === "run_sam2" ||
-              c.name === "run_segment_image" ||
-              c.name === "run_python" ||
-              c.name === "upsert_annotation") &&
+            (segmentationTools.includes(c.name) || c.name === "upsert_annotation") &&
             c.status === "ok",
         ),
       );
@@ -1585,7 +1532,7 @@ export default function App() {
       if (active === "render_and_verify" || active === "finish")
         return "active";
       const verified = liveTurns.some((t) =>
-        t.tools.some((c) => c.name === "render_and_verify" && c.status === "ok"),
+        t.tools.some((c) => c.name === "finish" && c.status === "ok"),
       );
       return verified ? "completed" : "";
     }
@@ -1948,7 +1895,7 @@ export default function App() {
                   ? "保存失败"
                   : saveStatus === "sync-error"
                     ? "仅本地保存"
-                    : settings.syncEnabled
+                    : settings.syncEnabled && saveStatus === "saved"
                       ? "已同步"
                       : "已自动保存"}
             </span>
@@ -1966,7 +1913,7 @@ export default function App() {
             type="button"
             className="button button-primary"
             onClick={() => {
-              if (project.questionDocument) setExportScope("all");
+              if (questionMode) setExportScope("all");
               setModal("export");
             }}
           >
@@ -2177,9 +2124,7 @@ export default function App() {
                   disabled={runningRefdet || predicting}
                   onClick={() => {
                     if (questionMode === isQuestion) return;
-                    switchImage(image.id);
-                    setSelectedId(null);
-                    setQuestionMode(isQuestion);
+                    location.hash = isQuestion ? "/question-det" : "/grounding";
                   }}>
                   {isQuestion ? <Layers size={15} /> : <Scan size={15} />}
                   {isQuestion ? "试卷框题" : "指代标注"}
@@ -3370,7 +3315,7 @@ export default function App() {
                     return;
                   }
                   try {
-                    const merged = applyQuestions(project, nextProject);
+                    const merged = applyQuestions(project, projectForTask(nextProject, task));
                     commit(() => merged);
                   } catch (error) {
                     notify(error instanceof Error ? error.message : "合并失败", true);
@@ -3593,7 +3538,7 @@ export default function App() {
                         <span>
                           看图自检渲染（render_and_verify）
                           <small>
-                            将标注叠加画回原图反馈给模型肉眼检查偏框/部件边界，发现问题自动修正。
+                            模型在下一轮对照叠加图检查遗漏和偏框。修改后需重新复核，请预留轮次和预算。
                           </small>
                         </span>
                       </label>
@@ -3607,6 +3552,19 @@ export default function App() {
                           允许局部裁切放大（crop_zoom）
                           <small>
                             针对小文字、灯芯、交点等细节自动裁切放大再精标。
+                          </small>
+                        </span>
+                      </label>
+                      <label className="checkbox-row">
+                        <input
+                          type="checkbox"
+                          checked={harnessImageTools}
+                          onChange={(e) => setHarnessImageTools(e.target.checked)}
+                        />
+                        <span>
+                          局部增强与像素级分割
+                          <small>
+                            放大低对比细节，按颜色或亮度提取轮廓，去除噪点、修补小缝。无需开启 Python 工作台。
                           </small>
                         </span>
                       </label>
@@ -4086,8 +4044,10 @@ export default function App() {
                             {harnessResult.agent_turns.length} 轮 · 修正{" "}
                             {harnessResult.repair_count} 次）
                           </strong>
-                          <span className="status-pill status-done">
-                            {harnessResult.stop_reason}
+                          <span className={`status-pill ${harnessResult.stop_reason === "finished" ? "status-done" : ""}`}>
+                            {harnessResult.stop_reason !== "finished"
+                              ? `待复核 · ${harnessResult.stop_reason}`
+                              : harnessResult.verification.vlm_verified ? "已看图复核" : "已完成规则校验"}
                           </span>
                         </summary>
                         <div className="live-turn-feed is-review">
@@ -4294,7 +4254,7 @@ export default function App() {
             {modal === "export" && (
               <>
                 <p className="modal-description">
-                  {project.questionDocument ? "项目保留两个任务。ZIP 会先校验题框并包含 questions.json，跨页关系需整组导出。" : "导出完整图元（区域 / 文本 / 点 / 线）、10 类 Query 表达及多对多关联。"}
+                  {questionMode ? "按整份试卷导出，保留跨页关系。ZIP 会校验全文，JSON 可保存未完成的草稿。" : "导出完整图元（区域 / 文本 / 点 / 线）、10 类 Query 表达及多对多关联。"}
                 </p>
                 <label className="form-label">导出范围</label>
                 <div className="scope-options">
@@ -4307,7 +4267,7 @@ export default function App() {
                     />
                     整个数据集 <span>{project.images.length} 张图像</span>
                   </label>
-                  <label>
+                  {!questionMode && <label>
                     <input
                       type="radio"
                       name="scope"
@@ -4315,7 +4275,7 @@ export default function App() {
                       onChange={() => setExportScope("current")}
                     />
                     当前图像 <span>1 张图像</span>
-                  </label>
+                  </label>}
                 </div>
                 <label className="form-label">文件格式</label>
                 <div className="format-options">
@@ -4325,8 +4285,8 @@ export default function App() {
                     onClick={() => setExportFormat("zip")}
                   >
                     <FolderOpen size={21} />
-                    <strong>{project.questionDocument ? "双任务数据集" : "RefSeg / RefDet 数据集"}</strong>
-                    <span>ZIP · 标注 + 图像 + Mask</span>
+                    <strong>{questionMode ? "试卷框题数据集" : "RefSeg / RefDet 数据集"}</strong>
+                    <span>{questionMode ? "ZIP · 题框文档 + 项目图像" : "ZIP · 标注 + 图像 + Mask"}</span>
                     {exportFormat === "zip" && <Check size={15} />}
                   </button>
                   <button
@@ -4340,7 +4300,7 @@ export default function App() {
                     {exportFormat === "json" && <Check size={15} />}
                   </button>
                 </div>
-                {exportFormat === "zip" && (
+                {!questionMode && exportFormat === "zip" && (
                   <label className="checkbox-row">
                     <input
                       type="checkbox"
@@ -4355,7 +4315,7 @@ export default function App() {
                 )}
                 <div className="export-note">
                   <ShieldCheck size={17} />
-                  <span>保留多对多关联与拒识空样本，所有图像嵌入项目文件。</span>
+                  <span>{questionMode ? "整份项目包含嵌入图像、题框、页序及关系。" : "保留多对多关联与拒识空样本，所有图像嵌入项目文件。"}</span>
                 </div>
                 {exporting && (
                   <div className="export-progress">
@@ -4364,14 +4324,14 @@ export default function App() {
                 )}
                 <div className="modal-footer">
                   <span className="export-total">
-                    {exportScope === "all"
+                    {questionMode ? `${project.images.length} 页 · ${project.questionDocument?.relations.length ?? 0} 条关系` : <>{exportScope === "all"
                       ? totalElements
                       : image.elements.length}{" "}
                     个图元 ·{" "}
                     {exportScope === "all"
                       ? totalExpressions
                       : image.expressions.length}{" "}
-                    条 Query
+                    条 Query</>}
                   </span>
                   <span className="spacer" />
                   <button
@@ -4420,7 +4380,7 @@ export default function App() {
             {modal === "settings" && (
               <>
                 <p className="modal-description">
-                  连接数据后端、SAM 分割服务与 RefDet 多模态预标注服务。
+                  {questionMode ? "以下设置仅用于试卷框题。" : "以下设置仅用于指代标注。"}
                 </p>
                 <div className="settings-section-title">
                   <Database size={16} />
@@ -4458,7 +4418,7 @@ export default function App() {
 
                 <div className="settings-section-title">
                   <Wand2 size={16} />
-                  <strong>RefDet 多模态模型</strong>
+                  <strong>{questionMode ? "框题多模态模型" : "RefDet 多模态模型"}</strong>
                   <span>OpenAI Compatible</span>
                 </div>
                 <label className="form-label" htmlFor="refdet-url">
@@ -4545,7 +4505,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="settings-section-title">
+                {!questionMode && <><div className="settings-section-title">
                   <Sparkles size={16} />
                   <strong>分割推理</strong>
                   <span>SAM2 / 文本分割</span>
@@ -4571,7 +4531,7 @@ export default function App() {
                   value={settingsDraft.segmentImageUrl}
                   onChange={(e) => setSettingsDraft((s) => ({ ...s, segmentImageUrl: e.target.value }))}
                   placeholder="留空使用后端配置，或填写完整 /segment/image 地址"
-                />
+                /></>}
                 <div className="settings-test">
                   <button
                     type="button"
@@ -4608,11 +4568,8 @@ export default function App() {
                   className="remote-load"
                   onClick={async () => {
                     try {
-                      const value = await requestAPI(settingsDraft, "/project");
-                      if (!validateProject(value))
-                        throw new Error("远端没有有效项目");
-                      commit(() => unpackProject(value));
-                      setQuestionMode(!!value.questionDocument);
+                      const value = projectForTask(await requestAPI(settingsDraft, `/projects/${task}`), task);
+                      commit(() => value);
                       switchImage(value.images[0].id);
                       setSelectedId(value.questionDocument ? null : value.images[0].elements[0]?.id ?? null);
                       setModal(null);
@@ -4655,7 +4612,7 @@ export default function App() {
                       setSettings(value);
                       setSelectedModel(value.refdetModel);
                       localStorage.setItem(
-                        "grounding-settings",
+                        `grounding-settings:${task}`,
                         JSON.stringify(value),
                       );
                       setModal(null);
@@ -4672,9 +4629,9 @@ export default function App() {
             {modal === "help" && (
               <>
                 <p className="modal-description">
-                  支持 10 种显式 Query 形式（点、线、文本、基础类别、文本指代、状态、空间与方位、序数、部件级指代、无目标 / 拒识）。
+                  {questionMode ? "按阅读顺序导入页面。绘制题框后，在右侧修改题号、类别及完整性。跨页续题需核对同题片段与关系，交付前请校验全文。" : "支持 10 种显式 Query 形式（点、线、文本、基础类别、文本指代、状态、空间与方位、序数、部件级指代、无目标 / 拒识）。"}
                 </p>
-                <div className="help-query-table">
+                {!questionMode && <div className="help-query-table">
                   {QUERY_TYPES.map((spec) => (
                     <div key={spec.key} className="help-query-row">
                       <span className={`category-tag qtype-${spec.key}`}>
@@ -4688,7 +4645,7 @@ export default function App() {
                       </div>
                     </div>
                   ))}
-                </div>
+                </div>}
                 <div className="keyboard-grid">
                   {[
                     ["选择 / 拖动节点", "1"],
@@ -4704,8 +4661,8 @@ export default function App() {
                     ["撤销 / 重做", "⌘Z / ⌘⇧Z"],
                     ["适应画布", "0"],
                     ["切换图像", "← / →"],
-                    ["删除元素", "Delete"],
-                  ].map(([name, key]) => (
+                    [questionMode ? "删除题框" : "删除元素", "Delete"],
+                  ].filter(([, key]) => !questionMode || !["3", "4", "5", "6"].includes(key)).map(([name, key]) => (
                     <div key={name}>
                       <span>{name}</span>
                       <kbd>{key}</kbd>
@@ -4719,13 +4676,13 @@ export default function App() {
               <>
                 <p className="modal-description">
                   {project.name} <span className="dot-separator">·</span>{" "}
-                  Referring Detection &amp; Segmentation
+                  {questionMode ? "试卷框题" : "指代标注"}
                 </p>
                 <div className="overview-stats">
                   {[
                     [project.images.length, "项目图像"],
-                    [totalElements, "标注图元"],
-                    [totalExpressions, "指代 Query"],
+                    questionMode ? [project.questionDocument?.pages.reduce((count, page) => count + page.regions.length, 0) ?? 0, "题框"] : [totalElements, "标注图元"],
+                    questionMode ? [project.questionDocument?.relations.length ?? 0, "关系"] : [totalExpressions, "指代 Query"],
                     [
                       formatCurrency(totalProjectCost, projectCurrency),
                       `累计成本 (${formatTokens(totalProjectTokens)} tok)`,
@@ -4764,8 +4721,7 @@ export default function App() {
                       <span>
                         <strong>{item.name}</strong>
                         <small>
-                          {item.elements.length} 个图元 ·{" "}
-                          {item.expressions.length} 条 Query
+                          {questionMode ? `${questionPages.get(item.id)?.regions.length ?? 0} 个题框` : `${item.elements.length} 个图元 · ${item.expressions.length} 条 Query`}
                           {item.cost
                             ? ` · ${formatCurrency(item.cost.total_cost, item.cost.currency)}`
                             : ""}
@@ -4794,7 +4750,7 @@ export default function App() {
                 }}
               >
                 <p className="modal-description">
-                  管理当前多模态指代标注项目名称。
+                  修改当前{questionMode ? "试卷框题" : "指代标注"}项目名称。
                 </p>
                 <label className="form-label" htmlFor="project-name">
                   项目名称

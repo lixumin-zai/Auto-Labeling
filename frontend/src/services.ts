@@ -5,6 +5,7 @@ import type {
   Expression,
   ImageRecord,
   Project,
+  ProjectTask,
   QueryTypeKey,
   Shape,
 } from "./model";
@@ -30,11 +31,11 @@ export const defaultSettings: Settings = {
   syncEnabled: false,
 };
 
-export function getSettings(): Settings {
+export function getSettings(task: ProjectTask): Settings {
   try {
     const merged: Settings = {
       ...defaultSettings,
-      ...JSON.parse(localStorage.getItem("grounding-settings") ?? "{}"),
+      ...JSON.parse(localStorage.getItem(`grounding-settings:${task}`) ?? localStorage.getItem("grounding-settings") ?? "{}"),
     };
     // Clear legacy default "gpt-4o" when no custom refdetUrl is set so backend .env REFDET_MODEL takes effect.
     if (!merged.refdetUrl && merged.refdetModel === "gpt-4o") {
@@ -378,6 +379,7 @@ export type HarnessRunOptions = {
   enableCodeExec?: boolean;
   enableVlmPolygon?: boolean;
   enableCropZoom?: boolean;
+  enableImageTools?: boolean;
   enableVisualInspect?: boolean;
 };
 
@@ -405,6 +407,7 @@ function buildHarnessPayload(
     enable_code_exec: options.enableCodeExec ?? true,
     enable_vlm_polygon: options.enableVlmPolygon ?? true,
     enable_crop_zoom: options.enableCropZoom ?? true,
+    enable_image_tools: options.enableImageTools ?? true,
     enable_visual_inspect: options.enableVisualInspect ?? true,
     base_url: settings.refdetUrl || undefined,
     api_key: settings.refdetApiKey || undefined,
@@ -610,8 +613,15 @@ export async function exportProject(
   const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
   zip.file("project.json", JSON.stringify(portable, null, 2));
-  if (portable.questionDocument) {
+  if (portable.task === "question-det") {
+    if (!portable.questionDocument) throw new Error("请先标注题框，或选择项目 JSON 保存草稿。");
     zip.file("questions.json", JSON.stringify(portable.questionDocument, null, 2));
+    zip.file("README.txt", "project.json 包含项目和嵌入图像。questions.json 包含题框、实体、页序与跨页关系。\n");
+    const result = await zip.generateAsync({ type: "blob" }, (metadata) =>
+      onProgress(40 + Math.round(metadata.percent * 0.6)),
+    );
+    download(result, `${project.name}-questions.zip`);
+    return;
   }
   const images = project.images.map((image) => ({
     id: image.id,
@@ -680,13 +690,12 @@ export async function exportProject(
   zip.file(
     "README.txt",
     "Grounding Studio\n\nproject.json 包含项目和嵌入图像。\nannotations.json 包含指代标注和 Query 关联。\n" +
-      (portable.questionDocument ? "questions.json 包含题目多边形、实体和跨页关系。\n" : "") +
       (includeMasks ? "masks/ 包含单元素二值 PNG，白色为前景。\n" : ""),
   );
   const result = await zip.generateAsync({ type: "blob" }, (metadata) =>
     onProgress(40 + Math.round(metadata.percent * 0.6)),
   );
-  download(result, `${project.name}-${portable.questionDocument ? "studio" : "refseg"}.zip`);
+  download(result, `${project.name}-refseg.zip`);
 }
 
 function download(blob: Blob, name: string) {

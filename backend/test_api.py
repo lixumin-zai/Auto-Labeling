@@ -1,4 +1,6 @@
 """Contract tests: python -m unittest discover -s backend -v."""
+import base64
+import io
 import json
 import os
 import tempfile
@@ -6,6 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from PIL import Image
 from fastapi.testclient import TestClient
 from harness import (
     AutoLabelHarness,
@@ -61,6 +64,24 @@ class APITests(unittest.TestCase):
     def test_empty_storage_and_health(self):
         self.assertEqual(self.client.get('/api/project').status_code, 404)
         self.assertFalse(self.client.get('/api/health').json()['sam_configured'])
+
+    def test_task_projects_are_isolated_from_each_other_and_legacy(self):
+        legacy = project()
+        self.client.put("/api/project", json=legacy)
+        grounding = {**project(), "task": "grounding", "name": "Objects"}
+        questions = {**project(), "task": "question-det", "name": "Exam"}
+        questions["images"][0].update(elements=[], expressions=[])
+        for payload in (grounding, questions):
+            path = f"/api/projects/{payload['task']}"
+            self.assertEqual(self.client.get(path).status_code, 404)
+            self.assertEqual(self.client.put(path, json=payload).status_code, 200)
+        self.assertEqual(self.client.put("/api/projects/question-det", json=grounding).status_code, 422)
+        self.assertEqual(self.client.put("/api/projects/question-det", json={**grounding, "task": "question-det"}).status_code, 422)
+        self.assertEqual(self.client.put("/api/projects/grounding", json=questions).status_code, 422)
+        self.assertEqual(self.client.get("/api/projects/other").status_code, 422)
+        self.assertEqual(self.client.get("/api/projects/grounding").json()["name"], "Objects")
+        self.assertEqual(self.client.get("/api/projects/question-det").json()["name"], "Exam")
+        self.assertEqual(self.client.get("/api/project").json()["name"], legacy["name"])
 
     def test_project_round_trip_preserves_many_to_many(self):
         payload = project()
@@ -317,7 +338,6 @@ class APITests(unittest.TestCase):
                 ),
             ],
         }
-        # Turn 4: Commit geom_2 for q3, verify & finish
         turn4 = {
             "role": "assistant",
             "content": "提交修复后的 q3 椭圆并完成校验",
@@ -328,6 +348,12 @@ class APITests(unittest.TestCase):
                     {"query_id": "q3", "targets": [{"label": "圆形烧杯", "geometry_ref": "geom_2"}]},
                 ),
                 make_tc("tc11", "render_and_verify", {"visual_inspect": True}),
+            ],
+        }
+        turn5 = {
+            "role": "assistant",
+            "content": "已查看叠加图，目标位置正确",
+            "tool_calls": [
                 make_tc("tc12", "finish", {"summary": "全部 5 条 Query 已标注并通过校验"}),
             ],
         }
@@ -338,7 +364,7 @@ class APITests(unittest.TestCase):
                 json={"choices": [{"message": msg}], "usage": sample_usage},
                 request=httpx.Request("POST", "http://vlm/v1/chat/completions"),
             )
-            for msg in (turn1, turn2, turn3, turn4)
+            for msg in (turn1, turn2, turn3, turn4, turn5)
         ]
         sam2_poly = [[[155.0, 165.0], [250.0, 165.0], [255.0, 275.0], [152.0, 278.0]]]
         sam2_resp = httpx.Response(
@@ -347,6 +373,8 @@ class APITests(unittest.TestCase):
             request=httpx.Request("POST", "http://sam2/predict"),
         )
 
+        buffer = io.BytesIO()
+        Image.new("RGB", (1000, 800), "white").save(buffer, format="PNG")
         vlm_queue = list(vlm_responses)
         sam2_calls = 0
 
@@ -365,7 +393,7 @@ class APITests(unittest.TestCase):
             res = self.client.post(
                 "/api/harness/auto-label",
                 json={
-                    "image": "data:image/png;base64,dGVzdA==",
+                    "image": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode(),
                     "image_width": 1000,
                     "image_height": 800,
                     "image_name": "lab.png",
@@ -384,7 +412,8 @@ class APITests(unittest.TestCase):
         body = res.json()
         self.assertEqual(body["mode"], "agent_loop")
         self.assertEqual(body["stop_reason"], "finished")
-        self.assertEqual(len(body["agent_turns"]), 4)
+        self.assertEqual(len(body["agent_turns"]), 5)
+        self.assertTrue(body["verification"]["vlm_verified"])
         # Turn 2 run_python error was returned to agent (ok=False) and repaired in Turn 3 (ok=True)
         t2_py = next(c for c in body["agent_turns"][1]["tool_calls"] if c["name"] == "run_python")
         t3_py = next(c for c in body["agent_turns"][2]["tool_calls"] if c["name"] == "run_python")
@@ -399,9 +428,8 @@ class APITests(unittest.TestCase):
         self.assertEqual(body["tool_stats"]["code_exec"], 1)
         self.assertEqual(body["tool_stats"]["bbox_direct"], 1)
         self.assertEqual(body["tool_stats"]["vlm_point"], 1)
-        # Cost across 4 turns: 4 * 0.00816 = 0.03264
-        self.assertEqual(body["cost"]["total_calls"], 4)
-        self.assertAlmostEqual(body["cost"]["total_cost"], 0.03264, places=5)
+        self.assertEqual(body["cost"]["total_calls"], 5)
+        self.assertAlmostEqual(body["cost"]["total_cost"], 0.0408, places=5)
 
     def test_cost_calculation_and_geometry_sandbox_security(self):
         pricing = PricingConfig(input_per_m=4.8, output_per_m=24.0, cache_hit_per_m=1.2)

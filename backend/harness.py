@@ -41,6 +41,7 @@ from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel, Field
+from services.vision import draw_pixel_polygon, image_tool_schemas, integer, process_region
 
 from services import (
     ImageSegmentationHttpAdapter,
@@ -762,12 +763,13 @@ def _vision_mask_to_polygons(
     simplify_eps: float = 2.0,
     max_contours: int = 40,
     max_trace: int = 640,
+    holes_out: list | None = None,
 ) -> list[list[tuple[float, float]]]:
     """Trace closed foreground polygon contours from a PIL mask image or 2D array in pure Python."""
     if Image is not None and isinstance(mask_img, Image.Image):
         gray = mask_img.convert("L")
         mw, mh = gray.size
-        trace_cap = max(64, min(1024, int(max_trace)))
+        trace_cap = max(64, min(2048 if holes_out is not None else 1024, int(max_trace)))
         scale = min(1.0, trace_cap / max(mw, mh, 1))
         if scale < 1.0:
             tw = max(8, int(round(mw * scale)))
@@ -786,6 +788,8 @@ def _vision_mask_to_polygons(
 
     adj: dict[tuple[int, int], list[tuple[int, int]]] = collections.defaultdict(list)
     for y in range(th):
+        if holes_out is not None and len(adj) > 60000:
+            raise ValueError("轮廓过于复杂，请缩小 bbox 或提供前景 seed")
         row = grid[y]
         row_up = grid[y - 1] if y > 0 else None
         row_dn = grid[y + 1] if y + 1 < th else None
@@ -851,7 +855,9 @@ def _vision_mask_to_polygons(
             x2, y2 = compressed[(i + 1) % len(compressed)]
             signed += x1 * y2 - x2 * y1
         if signed <= 0:
-            continue  # Skip interior hole rings for outer list
+            if signed < 0 and holes_out is not None:
+                holes_out.append(compressed)
+            continue
         scaled = [
             (round(max(0.0, min(float(width), x * sx)), 1), round(max(0.0, min(float(height), y * sy)), 1))
             for x, y in compressed
@@ -863,7 +869,50 @@ def _vision_mask_to_polygons(
 
     polys.sort(key=lambda item: item[0], reverse=True)
     limit = max(1, min(100, int(max_contours)))
+    if holes_out is not None and len(polys) + len(holes_out) > limit:
+        raise ValueError("候选轮廓过多，请缩小 bbox 或用 seed 限定连通块")
     return [poly for _, poly in polys[:limit]]
+
+
+def _region_candidate(image: ImageInput, name: str, args: dict, record: dict | None) -> tuple:
+    preview, mask, details = process_region(image, name, args, record)
+    left, top, right, bottom = details["roi_px"]
+    scale = min(8, 896 / max(preview.size))
+    preview = preview.resize((max(1, round(preview.width * scale)), max(1, round(preview.height * scale))),
+                             Image.Resampling.NEAREST if scale > 1 else Image.Resampling.LANCZOS)
+    origin = (left * 1000 / image.width, top * 1000 / image.height)
+    extent = ((right - left) * 1000 / image.width, (bottom - top) * 1000 / image.height)
+    bounds = [round(value, 2) for value in (*origin, origin[0] + extent[0], origin[1] + extent[1])]
+    details["roi_norm"] = bounds
+    if mask is None:
+        if "grid_step" in args:
+            preview = _vision_draw_grid(preview, integer(args["grid_step"], "grid_step", 10, 500), origin, extent)
+        return details, None, _vision_encode_preview(preview)
+
+    holes = []
+    polygons = _vision_mask_to_polygons(mask, *mask.size, min_area=1, simplify_eps=0, max_trace=2048,
+                                        max_contours=100, holes_out=holes)
+    grouped = [[] for _ in polygons]
+
+    def translate(ring):
+        return [(horizontal + left, vertical + top) for horizontal, vertical in ring]
+
+    for hole in holes:
+        corner_x, corner_y = min(hole)
+        sample_x, sample_y = corner_x + .5, corner_y + .5
+        for index in reversed(range(len(polygons))):
+            ring = polygons[index]
+            crossings = sum(1 for start, end in zip(ring, ring[1:] + ring[:1])
+                            if (start[1] > sample_y) != (end[1] > sample_y) and start[0] > sample_x)
+            if crossings % 2:
+                grouped[index].append(translate(hole))
+                break
+        else:
+            raise ValueError("无法匹配内部孔洞，请缩小范围后重试")
+    details.update(polygon_count=len(polygons), hole_count=len(holes))
+    candidate = {"tool": name, "polygons": [translate(ring) for ring in polygons],
+                 "polygon_holes": grouped, "bbox": details["bbox_px"]}
+    return details, candidate, _vision_encode_preview(preview)
 
 
 def _clean_geometry_dict(raw: dict[str, Any], width: int, height: int) -> dict[str, Any]:
@@ -1168,7 +1217,7 @@ def render_element_mask_bytes(element: dict[str, Any], width: int, height: int) 
         fill_val = 0 if shape.get("operation") == "subtract" else 255
         kind = shape.get("kind")
         if kind == "polygon" and len(pts) >= 3:
-            draw.polygon(pts, fill=fill_val)
+            draw_pixel_polygon(draw, pts, fill_val, (0, 0, width, height))
         elif kind == "point":
             px, py = pts[0]
             r = float(shape.get("radius") or 8.0)
@@ -1309,6 +1358,8 @@ def export_studio_dataset_bundle(
 # ---------------------------------------------------------------------------
 
 SegmentationToolName = Literal[
+    "extract_region",
+    "refine_mask",
     "segment_image",
     "doubao_grounding",
     "sam2_box",
@@ -1451,6 +1502,7 @@ class HarnessConfig(BaseModel):
     enable_code_exec: bool = True
     enable_vlm_polygon: bool = True
     enable_crop_zoom: bool = True
+    enable_image_tools: bool = True
     enable_visual_inspect: bool = True
     sam2_url: str | None = None
     sam2_api_key: str | None = None
@@ -1526,6 +1578,7 @@ def _build_agent_tools(
     sam2_available: bool,
     enable_code_exec: bool,
     enable_crop_zoom: bool,
+    enable_image_tools: bool = True,
     segment_image_available: bool = False,
     sam2_supports_points: bool = True,
 ) -> list[dict[str, Any]]:
@@ -1588,6 +1641,8 @@ def _build_agent_tools(
         },
     ]
 
+    if enable_image_tools:
+        tools.extend(image_tool_schemas())
     if enable_crop_zoom:
         tools.append(
             {
@@ -1846,7 +1901,7 @@ def _build_agent_tools(
                 "type": "function",
                 "function": {
                     "name": "render_and_verify",
-                    "description": "运行规则校验，并把当前所有已画标注叠加渲染回原图供你肉眼自查。若发现框偏、部件框太大或漏检，请调用 upsert_annotation / crop_zoom / run_python / run_sam2 修正。",
+                    "description": "运行规则校验。开启看图复核时，下一轮查看叠加图并修正漏检或边界偏差，改动后重新渲染。",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -1897,9 +1952,15 @@ def _build_agent_system_prompt(
         tool_guidance.append(
             "- 不规则物体、软质织物、局部部件 → 用 `vlm_polygon`（直接在 `upsert_annotation` 给出 8–20 个紧贴轮廓的 `polygon` 顶点）"
         )
+    if cfg.enable_image_tools:
+        tool_guidance.extend([
+            "- 小目标、弱对比或交点先 inspect_region 查看局部原图或 contrast/sharpen/edges/binary 增强图，可加 grid_step 辅助对齐。只用原图 0–1000 坐标，增强产生的边缘须对照原图。",
+            "- 纯色或明暗可分的部件优先 extract_region，框略留边。用内部 seed 排除邻近同色物。候选有噪点/小缝可 refine_mask。核对青色覆盖与孔洞，触边先排查截断或错选背景。",
+            "- 先查看候选预览，再引用返回的 geometry_ref，不猜编号。复杂纹理或工具失败时换用其他定位方法，不能据此判定 no_target。",
+        ])
     if cfg.enable_code_exec:
         tool_guidance.append(
-            "- **自主编程处理（优先推荐 `run_python`）**：你可以自由编写 Python 代码直接读取并处理原图像素 `image`——例如用 `draw_grid(image, step=100)` 或 `crop_norm(..., grid=True)` 加坐标尺细看细节、增强对比度/边缘、做颜色/亮度阈值分割并用 `mask_to_polygons()` 提取多边形轮廓、测量相对位置与排序、批量合成几何（`result={'geometries': {...}}`）、并通过 `show_image(img, caption)` 随时回传任何自定义图像给自己检查，不要局限于固定工具"
+            "- 复杂测量、自定义像素处理和批量几何可用 `run_python`，用 `show_image(img, caption)` 回图检查。"
         )
     if sam2_available:
         tool_guidance.append(
@@ -1915,8 +1976,13 @@ def _build_agent_system_prompt(
         )
     if cfg.enable_crop_zoom:
         tool_guidance.append(
-            "- 若只需快速裁切放大，也可调 `crop_zoom`；需要坐标网格、图像增强或像素分析时优先直接写 `run_python`"
+            "- 快速裁切放大可用 `crop_zoom`。"
         )
+
+    review_guidance = (
+        "调用 render_and_verify(visual_inspect=true)，预留下一轮查看叠加图，严禁同轮 finish。对照原图核查遗漏、错位、内部子件与文字指代，修改后重新渲染并复核。"
+        if cfg.enable_visual_inspect and cfg.enable_vlm_verify else "调用 render_and_verify 检查规则错误，修正后确认。"
+    )
 
     rich_target = min(cfg.max_queries, max(16, int(cfg.max_queries * 0.72)))
     return f"""你是一个自主闭环视觉标注 Agent（Referring Detection & Segmentation）。你拥有一组原子工具和完整的 Python 视觉代码工作台，可以在多轮循环中自主规划、编写代码分析与处理图像、调用分割工具、看图自查并修正错误。
@@ -1944,7 +2010,7 @@ def _build_agent_system_prompt(
          - `text_ref`：`"电流表的0.6接线柱"` / `"电流表标有0.6的接线柱"`（标的是接线柱实体本身！）
          - `ordinal`：`"电流表从左数第二个接线柱"`
          - `spatial`：`"电流表表盘正下方的中间接线柱"`
-     - 细粒度小目标（如十几像素宽的接线柱）务必用 `run_python` 的 `crop_norm(..., scale=3.0, grid=True)` 放大加坐标尺或像素分析精确定位，切勿粗估偏位！
+     - 细粒度小目标（如十几像素宽的接线柱）优先用已启用的局部放大、网格或像素工具核对边界，切勿粗估偏位！
   3. **L3 关键几何、文本区域与拒识**：按需补充精确的 `point`（铰接点/交点/端点）、`line`（指针中心线/连线/经纬线）、独立的 `text`（「文本」类别：召回图中关键文字/标号/数值/公式本身，如 `文本"A"`、`电流表的文本"0.6"`、`文本"乙"`）和 1–2 条合理的 `no_target` 拒识样本。
 - **目标密度**：总体规划约 **{rich_target}–{cfg.max_queries} 条** Query，兼顾宏观整物与物体内部细粒度子件，让**核心整物与重点细粒度部件都具备多维度共享表述（`expressions` 数量显著大于 `elements` 数量）**。
 - **零重复分割绑定**：精标一个元素（无论是宏观主体还是内部细粒度子件）后，直接在 `upsert_annotation` 中传 `also_query_ids=["q2", "q3", "q4"]` 一次性把目标集合完全相同的多条表述绑定到**同一个图元**；从多实例集合中取单个实例时用 `reuse_query_id="q1", target_index=0` 直接复用！
@@ -1963,9 +2029,9 @@ def _build_agent_system_prompt(
 
 # 高效工作流程
 0. 每轮调用工具前，先在正文用 1–2 句简短中文说明你本轮的画面观察与计划调用的工具，便于前端流式展示你的思考与操作进展。
-1. 第 1 轮调用 `save_description`（同时完整盘点 `key_objects` 宏观主体与 `fine_grained_parts` 物体内部细粒度子件）并可结合 `run_python` 放大检查内部小部件后再 `plan_queries`（或同步规划涵盖宏观 + 内部细粒度 + 一物多表的丰富 Query 清单）。
-2. 按需自主写 `run_python` 代码（局部放大+坐标网格、像素颜色/阈值轮廓提取、批量几何 `result={{'geometries': {{...}}}}`）或调用 `run_segment_image` / `run_sam2` 精标宏观主体与内部细粒度子件；调用 `upsert_annotation` 时积极使用 `also_query_ids` / `reuse_query_id`，一次精标即绑定该元素的全部多维表述！
-3. 所有 Query 写完后，调用 `render_and_verify(visual_inspect=true)`：检查校验结果与叠加预览图（细粒度小部件会渲染在宏观母体上层），核查是否漏掉物体内部关键细粒度子件、是否满足一物多表与 `text_ref` 边界规则；发现偏位或遗漏就补充/修正。
+1. 第 1 轮调用 `save_description`，盘点宏观主体与内部细粒度子件，结合 `plan_queries` 规划一物多表的 Query 清单。
+2. 按需使用已启用的工具，优先核查易混淆的相似物和细小部件。逐个核对实例数量和边界，再用 `upsert_annotation` 写入，使用 `also_query_ids` / `reuse_query_id` 复用同一目标。
+3. 所有 Query 写完后，{review_guidance}
 4. 确认无误后调用 `finish` 结束。最多 {cfg.max_turns} 轮，预算上限 ¥{cfg.max_cost_cny:.2f}。"""
 
 
@@ -1999,8 +2065,16 @@ class _AgentState:
         self.geometry_store: dict[str, dict[str, Any]] = {}
         self.geom_counter = 0
         self.repair_count = 0
+        self.preview_delivered = False
         self.visual_inspected = False
         self.last_preview: str | None = None
+        self.finished = False
+        self.finish_summary = ""
+
+    def invalidate_review(self) -> None:
+        self.last_preview = None
+        self.preview_delivered = False
+        self.visual_inspected = False
         self.finished = False
         self.finish_summary = ""
 
@@ -2136,6 +2210,7 @@ class AutoLabelHarness:
             sam2_available=sam2_adapter is not None,
             enable_code_exec=cfg.enable_code_exec,
             enable_crop_zoom=cfg.enable_crop_zoom,
+            enable_image_tools=cfg.enable_image_tools,
             segment_image_available=segment_image_adapter is not None,
             sam2_supports_points=sam2_supports_points,
         )
@@ -2211,6 +2286,8 @@ class AutoLabelHarness:
                 pricing=pricing,
                 on_delta=_on_model_delta if on_event is not None else None,
             )
+            if state.last_preview is not None:
+                state.preview_delivered = True
             usage_calls.append(usage)
             cum_cost = round(sum(u.total_cost for u in usage_calls), 6)
 
@@ -2288,6 +2365,7 @@ class AutoLabelHarness:
 
             turn_tool_traces: list[AgentToolCallTrace] = []
             visual_attachments: list[tuple[str, str]] = []
+            review_attachment = None
 
             for tc_idx, tc in enumerate(raw_tcs):
                 tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
@@ -2297,7 +2375,9 @@ class AutoLabelHarness:
                 t_tool = time.perf_counter()
                 prev_repair_count = state.repair_count
                 try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    if not isinstance(args, dict):
+                        raise ValueError("工具参数应为 JSON 对象")
                 except Exception as exc:
                     args = {}
                     args_summary = "(参数解析异常)"
@@ -2325,18 +2405,23 @@ class AutoLabelHarness:
                             "args_summary": args_summary,
                         }
                     )
-                    tool_out, visual_img = await self._dispatch_tool(
-                        fn_name, args, state, sam2_adapter, cfg, segment_image_adapter
-                    )
+                    try:
+                        if fn_name == "finish" and tc_idx != len(raw_tcs) - 1:
+                            raise ValueError("finish 需放在本轮最后")
+                        tool_out, visual_img = await self._dispatch_tool(
+                            fn_name, args, state, sam2_adapter, cfg, segment_image_adapter
+                        )
+                    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                        tool_out, visual_img = {"ok": False, "error": f"请修正工具参数：{exc}"}, None
                 tool_ms = int((time.perf_counter() - t_tool) * 1000)
 
                 if fn_name == "save_description":
                     stage_durations["image_description"] += tool_ms
                 elif fn_name == "plan_queries":
                     stage_durations["query_generation"] += tool_ms
-                elif fn_name in ("upsert_annotation", "crop_zoom"):
+                elif fn_name in ("upsert_annotation", "crop_zoom", "inspect_region"):
                     stage_durations["query_grounding"] += tool_ms
-                elif fn_name in ("run_sam2", "run_segment_image", "run_python"):
+                elif fn_name in ("run_sam2", "run_segment_image", "run_python", "extract_region", "refine_mask"):
                     stage_durations["tool_segmentation"] += tool_ms
                 elif fn_name in ("render_and_verify", "finish"):
                     stage_durations["verification"] += tool_ms
@@ -2406,10 +2491,14 @@ class AutoLabelHarness:
                     }
                 )
                 for vis_item in visual_list:
-                    if len(visual_attachments) < 8:
+                    if fn_name == "render_and_verify":
+                        review_attachment = vis_item
+                    elif len(visual_attachments) < 8:
                         visual_attachments.append(vis_item)
 
             # Deliver cropped zoom or rendered overlay preview as multimodal user observation
+            if review_attachment and review_attachment[1] == state.last_preview:
+                visual_attachments = [review_attachment, *visual_attachments[:7]]
             if visual_attachments:
                 obs_content: list[dict[str, Any]] = []
                 for caption_txt, data_url in visual_attachments:
@@ -2509,10 +2598,10 @@ class AutoLabelHarness:
             StageTrace(
                 stage="verification",
                 label="闭环自检与校验",
-                status="completed" if report.error_count == 0 else "degraded",
+                status="completed" if state.finished and report.error_count == 0 else "degraded",
                 duration_ms=stage_durations["verification"],
                 summary=f"通过 {report.valid_queries}/{report.total_queries} 条"
-                + (" · 已看图自查" if state.visual_inspected else "")
+                + (" · 已看图自查" if state.visual_inspected else " · 未确认完成" if not state.finished else "")
                 + (f" · 剔除 {report.dropped_queries}" if report.dropped_queries else ""),
                 detail={
                     "valid": report.valid_queries,
@@ -2602,6 +2691,7 @@ class AutoLabelHarness:
                 text_labels=[str(x).strip() for x in args.get("text_labels", []) if str(x).strip()],
                 spatial_relations=[str(x).strip() for x in args.get("spatial_relations", []) if str(x).strip()],
             )
+            state.invalidate_review()
             state.description = desc
             return (
                 {
@@ -2631,13 +2721,17 @@ class AutoLabelHarness:
                 qid = str(entry.get("query_id") or f"q{len(state.planned) + idx}").strip()
                 if len(state.planned) >= cfg.max_queries and qid not in state.planned:
                     break
-                state.planned[qid] = PlannedQuery(
+                planned = PlannedQuery(
                     query_id=qid,
                     query_type=spec.key,
                     category=spec.label,
                     query=text,
                     hint=str(entry.get("hint") or "").strip(),
                 )
+                if state.planned.get(qid) != planned:
+                    state.invalidate_review()
+                    state.grounded.pop(qid, None)
+                    state.planned[qid] = planned
                 accepted.append(f"{qid}({spec.label})")
             return (
                 {
@@ -2648,6 +2742,23 @@ class AutoLabelHarness:
                 },
                 None,
             )
+
+        if name in ("inspect_region", "extract_region", "refine_mask"):
+            if not cfg.enable_image_tools:
+                return {"ok": False, "error": "图片处理工具已关闭"}, None
+            record = state.geometry_store.get(str(args.get("geometry_ref", "")))
+            try:
+                details, candidate, preview = await asyncio.to_thread(_region_candidate, image, name, args, record)
+            except (ValueError, TypeError, OSError, OverflowError) as exc:
+                return {"ok": False, "error": f"图像处理失败：{exc}"}, None
+            summary = f"{details['mode']} · 原图归一化范围 {details['roi_norm']}"
+            if candidate is not None:
+                ref = state.put_geometry("mask", candidate)
+                details["geometry_ref"] = ref
+                summary = f"{ref} 青色候选 · {details['mask_area']}px² · {summary}"
+                if details["touches_edge"]:
+                    summary += " · 触边，请检查截断或误选背景"
+            return {"ok": True, **details, "summary": summary}, (summary, preview)
 
         if name == "crop_zoom":
             if not cfg.enable_crop_zoom:
@@ -2922,11 +3033,16 @@ class AutoLabelHarness:
             if not polys:
                 return {"ok": False, "error": "SAM2 返回空掩码（mask_area=0），请调整 bbox 或选择其他工具"}, None
             used_tool: SegmentationToolName = "sam2_point" if px_pts and px_box is None else "sam2_box"
+            horizontal, vertical = zip(*(point for ring in polys for point in ring))
+            tight_box = (min(horizontal), min(vertical), max(horizontal), max(vertical))
+            area = sum(_polygon_area(ring) for ring in polys) - sum(_polygon_area(ring) for group in holes for ring in group)
+            candidate = SegmentationMask(polygons=polys, polygon_holes=holes, bbox=tight_box,
+                                         mask_area=max(0, round(area)), score=score, label=str(args.get("label") or "SAM2"))
             ref = state.put_geometry(
                 "sam",
                 {
                     "tool": used_tool,
-                    "bbox": px_box,
+                    "bbox": tight_box,
                     "polygons": polys,
                     "polygon_holes": holes,
                     "sam2_score": score,
@@ -2939,10 +3055,11 @@ class AutoLabelHarness:
                     "geometry_ref": ref,
                     "polygon_count": len(polys),
                     "vertex_count": verts,
+                    "bbox_px": tight_box,
                     "score": score,
                     "summary": f"SAM2 成功 ({ref}, {verts} 顶点" + (f", score={score:.2f}" if score is not None else "") + ")",
                 },
-                None,
+                _render_segmentation_preview(image, [candidate], [ref], candidate.label),
             )
 
         if name == "upsert_annotation":
@@ -2977,10 +3094,13 @@ class AutoLabelHarness:
             raw_targets = args.get("targets")
 
             all_qids = [qid, *extra_qids]
-            if any(target_qid in state.grounded for target_qid in all_qids):
-                state.repair_count += 1
+            replacing = any(target_qid in state.grounded for target_qid in all_qids)
 
             if spec.geometry == "none":
+                if raw_targets != [] or top_reuse_qid:
+                    return {"ok": False, "error": "确认目标不存在后，请明确填写 targets: []"}, None
+                state.invalidate_review()
+                state.repair_count += int(replacing)
                 for target_qid in all_qids:
                     state.grounded[target_qid] = []
                 return {
@@ -3008,6 +3128,7 @@ class AutoLabelHarness:
             errors: list[str] = []
             for idx, rt in enumerate(raw_targets):
                 if not isinstance(rt, dict):
+                    errors.append(f"target[{idx}] 必须是对象")
                     continue
                 reuse_qid = str(rt.get("reuse_query_id") or "").strip()
                 if reuse_qid:
@@ -3183,12 +3304,14 @@ class AutoLabelHarness:
                 else:
                     errors.append(f"target[{idx}] 缺少对应 {q.category} 所需的坐标字段")
 
-            if not parsed:
+            if errors or not parsed:
                 return {
                     "ok": False,
                     "error": f"{qid} 未能写入有效目标：" + "; ".join(errors or ["targets 为空"]),
                 }, None
 
+            state.invalidate_review()
+            state.repair_count += int(replacing)
             for target_qid in all_qids:
                 state.grounded[target_qid] = (
                     parsed if target_qid == qid else [t.model_copy(deep=True) for t in parsed]
@@ -3219,14 +3342,15 @@ class AutoLabelHarness:
             visual_attachment: tuple[str, str] | None = None
             if preview_url is not None:
                 state.last_preview = preview_url
-                state.visual_inspected = True
+                state.preview_delivered = False
+                state.visual_inspected = False
                 legend = "；".join(
                     f"{q.query_id}={q.query}({q.category})" for q in state.planned.values()
                 )
                 visual_attachment = (
                     f"[叠加预览图] 图上已用带编号色块/轮廓/点线标出当前全部结果（{legend}）。"
                     "请仔细肉眼核查：1）是否存在偏框、框太小/太大；2）part 部件级是否误框整件物体；3）no_target 是否真的不存在。"
-                    "如有问题请调用 upsert_annotation / crop_zoom / run_python / run_sam2 修正；确认全部准确后调用 finish。",
+                    "如有问题请用已启用工具修正并重新渲染，确认全部准确后调用 finish。",
                     preview_url,
                 )
 
@@ -3246,6 +3370,8 @@ class AutoLabelHarness:
 
         if name == "finish":
             missing_steps: list[str] = []
+            if cfg.enable_visual_inspect and cfg.enable_vlm_verify and not (state.visual_inspected or state.preview_delivered):
+                missing_steps.append("请先 render_and_verify(visual_inspect=true)，下一轮查看最新叠加图后再 finish")
             if state.description is None:
                 missing_steps.append("尚未调用 save_description 保存图片描述")
             if not state.planned:
@@ -3265,6 +3391,7 @@ class AutoLabelHarness:
                     None,
                 )
             state.finished = True
+            state.visual_inspected = state.visual_inspected or state.preview_delivered
             state.finish_summary = str(args.get("summary") or "已完成全部标注与自检").strip()
             return {"ok": True, "summary": state.finish_summary}, None
 
@@ -3287,7 +3414,7 @@ class AutoLabelHarness:
 
         for g in grounded:
             spec = QUERY_SPEC_BY_KEY[g.query_type]
-            if spec.key == "no_target":
+            if spec.key == "no_target" and g.query_id in state.grounded:
                 if g.targets:
                     issues.append(
                         VerificationIssue(
@@ -3309,7 +3436,8 @@ class AutoLabelHarness:
                         query=g.query,
                         severity="error",
                         code="EMPTY_TARGETS",
-                        message=f"「{g.category}」类 Query 尚未完成标注或无有效目标",
+                        message=("请确认目标不存在并明确写入 targets: []" if spec.key == "no_target"
+                                 else f"「{g.category}」类 Query 尚未完成标注或无有效目标"),
                     )
                 )
                 continue
@@ -3608,13 +3736,13 @@ def _summarize_args(name: str, args: dict[str, Any]) -> str:
     if name == "plan_queries":
         qs = args.get("queries")
         return f"{len(qs) if isinstance(qs, list) else 0} 条 Query"
-    if name == "crop_zoom":
-        b = args.get("bbox") or {}
-        return f"bbox=[{b.get('xmin')},{b.get('ymin')},{b.get('xmax')},{b.get('ymax')}]"
+    if name in ("inspect_region", "extract_region", "refine_mask", "crop_zoom"):
+        return f"{args.get('mode', '')} {args.get('geometry_ref') or args.get('bbox') or '全图'}".strip()
     if name == "run_python":
         return f"{args.get('label', 'geometry')} ({len(str(args.get('code', '')))} chars)"
     if name == "run_sam2":
-        return f"{args.get('label', 'sam2')} (box={'yes' if args.get('bbox') else 'no'}, pts={len(args.get('points') or [])})"
+        points = args.get("points")
+        return f"{args.get('label', 'sam2')} (box={'yes' if args.get('bbox') else 'no'}, pts={len(points) if isinstance(points, list) else 0})"
     if name == "run_segment_image":
         return str(args.get("text", ""))[:100]
     if name == "upsert_annotation":
@@ -3658,6 +3786,7 @@ async def _run_cli() -> None:
     parser.add_argument("--no-sam2", action="store_true")
     parser.add_argument("--no-segment-image", action="store_true")
     parser.add_argument("--no-code-exec", action="store_true")
+    parser.add_argument("--no-image-tools", action="store_true")
     parser.add_argument("--no-visual-inspect", action="store_true")
     parser.add_argument("--instruction", default="")
     args = parser.parse_args()
@@ -3682,6 +3811,7 @@ async def _run_cli() -> None:
         enable_sam2=not args.no_sam2,
         enable_segment_image=not args.no_segment_image,
         enable_code_exec=not args.no_code_exec,
+        enable_image_tools=not args.no_image_tools,
         enable_visual_inspect=not args.no_visual_inspect,
         sam2_url=args.sam2_url,
         segment_image_url=args.segment_image_url,
@@ -3741,7 +3871,7 @@ async def _run_cli() -> None:
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        project = {"version": 1, "name": args.project_name, "images": studio_images}
+        project = {"version": 1, "task": "grounding", "name": args.project_name, "images": studio_images}
         out_path.write_text(json.dumps(project, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[AgentHarness] Saved project to {out_path} (total cost: ¥{total_cost:.4f})", flush=True)
 

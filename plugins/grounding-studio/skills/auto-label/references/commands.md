@@ -107,6 +107,18 @@ npm run plugin -- tool out/bedroom --name upsert_annotation --args-file annotati
 
 点、线必须先在规划中登记相应类型。`vlm_polygon/point/line` 是兼容后端的几何来源标签，这里的坐标由**当前 Agent**提供，不会因此调用另一个 VLM。修正时对同一 Query 再次提交 `upsert_annotation`；任何已有预览确认都会失效。
 
+## 局部增强、轮廓提取和掩码修整
+
+`bbox` 和 `seed` 使用原图 0–1000 坐标。选框略留边，种子点放在目标内部。用实际返回的 `geometry_ref` 替换示例中的 `mask_1`。
+
+```bash
+npm run plugin -- tool out/bedroom --name inspect_region --args '{"bbox":{"xmin":200,"ymin":150,"xmax":500,"ymax":400},"mode":"contrast","grid_step":50}'
+npm run plugin -- tool out/bedroom --name extract_region --args '{"bbox":{"xmin":200,"ymin":150,"xmax":500,"ymax":400},"mode":"color","seed":{"x":350,"y":240},"tolerance":20}'
+npm run plugin -- tool out/bedroom --name refine_mask --args '{"geometry_ref":"mask_1","mode":"close","radius":1}'
+```
+
+`inspect_region` 还支持 `original`、`sharpen`、`edges` 和 `binary`。`extract_region` 的 `dark` / `light` 默认使用自动灰度阈值，也可以指定 `threshold`（0–255）。`color` 需要 `seed`，其他模式给出 `seed` 时只保留该点所在连通块。`refine_mask` 用 `open` 去噪、`close` 补缝、`erode` 内缩、`dilate` 扩张。半径范围为 1–4 像素。比对 `visual_path` 的青色区域和原图，触边时检查目标是否截断。候选需用 `upsert_annotation` 显式写入。
+
 ## 自主 Python 视觉代码工作台（`run_python`）与快捷裁剪
 
 当前 Agent 可以自由编写 Python 代码直接操作原图像素 `image`（不必受限于固定的 `crop_zoom`）：支持自定义裁图并叠加 `0–1000` 坐标网格、对比度/边缘增强、颜色/亮度阈值分割并提取多边形轮廓、像素测量、批量生成多个 `geometries`，并通过 `show_image(img, caption)` 保存任意可视化图像到 `visual_paths` 供 `view_image` 查看：
@@ -227,7 +239,7 @@ npm run plugin -- merge out/image-1 out/image-2 \
 
 ## 上传项目
 
-`upload` 接受会话目录/`session.json`、导出的 `project.json`，或含 `project.json` 的导出目录。若目录同时有会话和项目，优先检查会话当前版本。`--api-url` 可为服务器根地址、`/api` 或 `/api/project`，也支持部署前缀；实际只访问目标项目 API。
+`upload` 接受会话目录、`session.json`、导出的 `project.json` 或包含该文件的目录。若目录同时有会话和项目，优先检查会话当前版本。`--api-url` 可为服务器根地址、`/api` 或 `/api/projects/grounding`。旧参数 `/api/project` 也会解析到指代项目接口。
 
 ```bash
 npm run plugin -- upload out/combined \

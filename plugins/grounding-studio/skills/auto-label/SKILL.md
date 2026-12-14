@@ -30,7 +30,8 @@ description: 由当前 Codex Agent 直接看图、完成点/线/文本/面多粒
      - **效果好**（轮廓贴合、无粘连、未误含文字标号）→ **直接保留**，将对应 `geometry_ref` 写入 `upsert_annotation`（并配合 `also_query_ids` 一次绑定多维表达）；
      - **效果不好**（偏位、漏切、粘连、多切或漏掉细小内部部件）→ **不要勉强采用**，改为调整 `text` / `mask_threshold` / `polygon_epsilon` 重试，或改用 `run_python`（读取 `geometries[ref]` 精修或自写像素/阈值代码）或手动 `vlm_polygon` / `bbox_direct` 修改！
    - **豆包一次性 Grounding（`run_doubao_grounding`，调用主 FastAPI `/api/services/doubao-grounding`）**：当主 FastAPI 服务已启动时，可按需调用 `run_doubao_grounding` 对一组 Query 或整图做一次快速定位并生成叠加预览图（`visual_path`），同样遵循「看图验收 → 准确则保留 `geometry_ref`，偏位则用 `run_python` / `run_segment_image` / 手动几何修正」。
-   - **Python 视觉工作台（`run_python`）**：对细小内部部件（如十几像素宽的接线柱）或文字区域，可灵活编写 `run_python` 用 `crop_norm(..., scale=3.0, grid=True)` 放大加坐标尺或像素分析精确定位，逐张打开 `visual_paths` 检查；也可按需用快捷裁剪 `crop_zoom`。
+   - **局部像素工具**。小部件和低对比边界先用 `inspect_region` 放大、增强并加原图网格。颜色或明暗可分时用 `extract_region` 提取候选，用 `seed` 排除相邻同色物。掩码有小缝或噪点时用 `refine_mask` 生成新候选。逐张打开 `visual_paths`，对照原图检查截断、误选和内部孔洞后再绑定 `geometry_ref`。参数见 `references/commands.md`。
+   - **Python 视觉工作台（`run_python`）** 可用于自定义像素分析和测量。简单裁切可用 `crop_zoom`。
    - **批量绑定**：对目标集合完全相同的已规划表达，优先在 `upsert_annotation` 中用 `also_query_ids` 一次绑定；只选来源中的一个实例时用 `reuse_query_id` + `target_index`。拒识显式提交 `targets: []`。
 4. `render_and_verify`：读取诊断并打开叠加图（细粒度小部件会自动渲染在宏观母体上层），检查偏位、漏标、**物体内部细粒度子件覆盖（`LOW_FINE_GRAINED_COVERAGE`）**、孔洞、文本指代边界和多表达覆盖。结合 `review` 的 `richness`（含 `nested_child_count` / `part_query_count`）核查；发现问题就修正或补充，再渲染并看图。
 5. 只有实际查看最新叠加图且确认无待修问题后，调用 `confirm_visual_review`，提交该次返回的 `preview_revision` 与具体检查结论。这个记录是你的确认，不是脚本自动识别图像；禁止未看图就确认。

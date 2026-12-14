@@ -24,7 +24,7 @@
 | `tool` | 执行单次确定性工具操作并持久化到 `session.json` | `<session_dir>` `--name <tool>` (`--args-file <json>` 或 `--args '<json>'`) |
 | `review` | 检查会话完成状态、校验错误与看图确认（未完成退出码 `2`） | `<session_dir>` |
 | `export` | 导出 `questions.json`、`project.json`、Macro/Fine 拼图、逐页图与可选裁切 | `<session_dir>` `[--output-dir <dir>]` `[--render-crops]` `[--status annotating\|done]` `[--allow-partial]` |
-| `upload` | 将导出结果推送至 Grounding Studio 后端 `PUT /api/project` | `<session_or_export_dir>` `[--api-url http://127.0.0.1:8174/api]` `[--merge-remote]` |
+| `upload` | 推送至 `PUT /api/projects/question-det`。`--merge-remote` 保留其他图片并替换整份题框文档 | `<session_or_export_dir>` `[--api-url http://127.0.0.1:8174/api]` `[--merge-remote]` |
 
 > 参数传递约定：`--args-file` 接收 **JSON 文件路径**（推荐用于较长的多边形列表）；`--args` 接收 **内联 JSON 字符串**（适合简短参数）。
 

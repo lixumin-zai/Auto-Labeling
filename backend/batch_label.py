@@ -86,6 +86,7 @@ async def run_batch(args: argparse.Namespace) -> None:
         enable_code_exec=not args.no_code_exec,
         enable_vlm_polygon=not args.no_vlm_polygon,
         enable_crop_zoom=not args.no_crop_zoom,
+        enable_image_tools=not args.no_image_tools,
         enable_visual_inspect=not args.no_visual_inspect,
         sam2_url=args.sam2_url,
         segment_image_url=args.segment_image_url,
@@ -199,6 +200,7 @@ async def run_batch(args: argparse.Namespace) -> None:
     if merged_images:
         project_payload = {
             "version": 1,
+            "task": "grounding",
             "name": args.project_name,
             "images": merged_images,
         }
@@ -272,6 +274,7 @@ def main() -> None:
     parser.add_argument("--no-code-exec", action="store_true")
     parser.add_argument("--no-vlm-polygon", action="store_true")
     parser.add_argument("--no-crop-zoom", action="store_true")
+    parser.add_argument("--no-image-tools", action="store_true")
     parser.add_argument("--no-visual-inspect", action="store_true")
     parser.add_argument("--instruction", default="", help="Extra prompt instruction for all images")
     args = parser.parse_args()

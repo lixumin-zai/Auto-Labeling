@@ -17,8 +17,9 @@
 | `POST` | `/api/services/doubao-grounding` | `application/json` 或 `text/plain` | **豆包一次性多物体 Grounding 服务**：入参 `prompt` / `queries`，按 `label:caption:[x1,y1,x2,y2]`（找不到返回 `NONE`）输出；默认返回含 `raw_text`/`lines`/`detections`/`elements`/`cost`/`preview_image` 的 JSON，传 `response_format="text"` 直接返回纯文本 |
 | `GET` | `/api/models` | `application/json` | 返回可选模型预设列表（`doubao-seed-2-1-pro-260915`、`gemini-4-hydrogen` 等）及按 `USD_TO_CNY_RATE` 折算后的人民币单价 |
 | `GET` | `/api/query-schema` | `application/json` | 返回 10 类显式 Query 标注规范（点 / 线 / 文本 / 面级指代 / 拒识，`query_types[]`） |
-| `GET` | `/api/project` | `application/json` | 读取 SQLite 持久化项目（尚无项目时返回 `404`） |
-| `PUT` | `/api/project` | `application/json` | 校验多对多引用完整性并保存完整项目 |
+| `GET` | `/api/projects/{task}` | `application/json` | 读取该任务的当前项目，无记录时返回 `404` |
+| `PUT` | `/api/projects/{task}` | `application/json` | 校验任务标识、结构和关联，整份替换该任务的当前项目 |
+| `GET` / `PUT` | `/api/project` | `application/json` | 兼容旧版 `current` 记录，独立于两个任务的保存位置 |
 | `POST` | `/api/inference/sam` | `application/json` | 转发点/框提示至独立 SAM / SAM 2 服务并返回原图像素多边形 |
 | `POST` | `/api/inference/refdet` | `application/json` | 单次多模态 RefDet 预标注推理（返回图元、Query 与成本） |
 | `POST` | `/api/harness/auto-label` | `application/json` | 运行闭环 Agent Harness，完成后一次性返回 `HarnessRunResult` |
@@ -30,6 +31,17 @@
 | `POST` | `/api/question-det/auto-label/stream` | `application/x-ndjson` | 运行 5 阶段多页题目框选闭环流程并**逐行实时推送**各阶段/逐页/跨页/费用事件与最终结果 |
 
 ---
+
+### 项目读写约定
+
+`task` 可取 `grounding` 或 `question-det`。`PUT` 的 JSON 必须包含匹配路径的 `task`、`version: 1`、项目 `name` 和非空的 `images`。图片通过唯一 `id` 标识，`src` 使用内嵌图像或 `/images/` 示例路径。保存成功返回 `saved`、`updated_at` 和 `images` 数量。未支持的任务、标识不一致、错误引用或文档尺寸不匹配均返回 `422`。
+
+```bash
+curl --fail http://127.0.0.1:8174/api/projects/grounding
+curl --fail http://127.0.0.1:8174/api/projects/question-det
+```
+
+指代项目只保存图元和 Query，不接受题框文档。框题项目的图像保留空的 `elements` 和 `expressions`，未开始标注时可以暂缺 `questionDocument`。新任务接口拒绝 `questionProjection: true` 的兼容投影。旧文件可先在[工作台迁移](projects.md)。保存草稿只检查结构。交付前通过 `/api/question-det/validate` 检查题框语义和跨页关系。
 
 ## 2. 自动标注流式接口 (`POST /api/harness/auto-label/stream`)
 
@@ -53,6 +65,7 @@
   "enable_code_exec": true,
   "enable_vlm_polygon": true,
   "enable_crop_zoom": true,
+  "enable_image_tools": true,
   "enable_visual_inspect": true,
   "fallback_to_bbox": true,
   "enable_vlm_verify": true,
@@ -170,7 +183,7 @@
 
 返回归一化后的 `document` 和 `validation`（`QuestionDetValidationReport`）。仅校验多边形与关系时可以省略 `pages`。提供原图时，页数、顺序、尺寸和可选 ID 必须匹配文档，接口会额外返回 `studio_project`。`render_previews` 开启时还会重渲 `overview_macro_image` 和 `overview_fine_image`。
 
-`GET /api/project` 和 `PUT /api/project` 支持可选的 `questionDocument`。其中 `pages[].image_id` 必须唯一并对应项目内同尺寸的图片，`page_index` 从 0 连续编号。`pages[].review_status` 与指代任务的 `images[].status` 分开保存。`questionProjection: true` 表示该项目还包含为旧编辑器生成的题框图元和表达，导入后应使用结构化文档恢复题框，避免将这些表达计入指代 Query。
+框题结果的 `studio_project` 可直接提交给 `PUT /api/projects/question-det`。`questionDocument.pages[].image_id` 必须唯一并对应项目内同尺寸的图片，`page_index` 从 0 连续编号。`pages[].review_status` 记录页面审核状态。重新编辑后应先校验全文，再交付校验接口返回的 `document`。
 
 ---
 

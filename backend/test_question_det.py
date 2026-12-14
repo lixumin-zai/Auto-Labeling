@@ -448,16 +448,16 @@ class QuestionDetAPIEndpointTests(unittest.TestCase):
     def test_mixed_project_round_trip_and_page_identity(self):
         images, document = build_25_scenario_simulation_suite()
         project = to_studio_project(document, images, status="done")
-        self.assertTrue(project["questionProjection"])
-        project["questionProjection"] = False
-        for image in project["images"]:
-            image.update(elements=[], expressions=[])
+        self.assertEqual(project.pop("task"), "question-det")
+        self.assertTrue(all(not image["elements"] and not image["expressions"] for image in project["images"]))
         project["images"][0]["expressions"].append({
             "id": "negative", "text": "不存在的目标", "category": "no_target", "elementIds": [],
         })
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
             "GROUNDING_DATABASE": str(Path(folder) / "mixed.sqlite3"),
         }):
+            self.assertEqual(self.client.put("/api/projects/question-det", json={**project, "task": "question-det"}).status_code, 422)
+            self.assertEqual(self.client.put("/api/projects/grounding", json={**project, "task": "grounding"}).status_code, 422)
             self.assertEqual(self.client.put("/api/project", json=project).status_code, 200)
             saved = self.client.get("/api/project").json()
             self.assertEqual(saved["questionDocument"], project["questionDocument"])

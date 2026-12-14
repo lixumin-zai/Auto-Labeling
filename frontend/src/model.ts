@@ -92,8 +92,10 @@ export function mergeCostSummaries(
     calls: [...(prev.calls ?? []), ...(next.calls ?? [])],
   };
 }
+export type ProjectTask = "grounding" | "question-det";
 export type Project = {
   version: 1;
+  task?: ProjectTask | null;
   name: string;
   images: ImageRecord[];
   questionDocument?: QuestionDetDocument | null;
@@ -688,21 +690,22 @@ function openDB(): Promise<IDBDatabase> {
     req.onerror = () => reject(req.error);
   });
 }
-export async function loadProject(): Promise<Project | undefined> {
+export async function loadProject(key: ProjectTask | "current"): Promise<Project | undefined> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction("projects", "readonly");
-    const request = transaction.objectStore("projects").get("current");
+    const request = transaction.objectStore("projects").get(key);
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
     transaction.oncomplete = () => db.close();
   });
 }
-export async function saveProject(project: Project) {
+export async function saveProject(task: ProjectTask, project: Project) {
+  if (project.task !== task) throw new Error("项目任务不匹配");
   const db = await openDB();
   return new Promise<void>((resolve, reject) => {
     const transaction = db.transaction("projects", "readwrite");
-    transaction.objectStore("projects").put(project, "current");
+    transaction.objectStore("projects").put(project, task);
     transaction.oncomplete = () => {
       db.close();
       resolve();
@@ -718,6 +721,7 @@ export function validateProject(value: unknown): value is Project {
   const p = value as Project;
   if (
     p.version !== 1 ||
+    (p.task != null && p.task !== "grounding" && p.task !== "question-det") ||
     typeof p.name !== "string" ||
     !Array.isArray(p.images) ||
     !p.images.length

@@ -1,6 +1,15 @@
 # 多页题目框选自动标注规范与流水线（Question Detection v1.0）
 
-本文档是 Grounding Studio `feature-question-det` 分支的完整技术规范与使用手册，涵盖**多页细粒度多边形题目标注标准、双字段标识与关系图模型、25 类全场景边界处理准则、确定性校验规则、双视图拼图渲染、五阶段闭环自动标注流水线**，以及 **CLI / FastAPI / 前端工作台 / Codex Plugin (`$question-det`)** 的全部运行指南。
+[项目首页](../README.md) · [项目管理与迁移](projects.md) · [接口协议](api-protocol.md) · [指代标注](grounding.md)
+
+打开 [试卷框题工作台](http://localhost:5174/#/question-det)。每个项目保存一份有序试卷，题目可以跨页、跨栏，也可以关联公共材料。交付时以整份文档为单位核对区域和关系。
+
+## 第一次框题
+
+1. 在示例练习卷上按 `2` 绘制第一题，按 `Enter` 闭合。用 `1` 选中题框，拖动顶点调整边界。按住 `Shift` 加点，按住 `Alt` 删点。
+2. 启动后端后，在右侧检查器核对题号、区域类别和完整性。要体验自动结果，打开「自动框题」，载入六页仿真并查看总览和细粒度拼图。仿真无需模型密钥。
+3. 处理真实试卷时，按阅读顺序排列页图。检查第一道题是否缺头、最后一道题是否缺尾，以及缺页两侧是否存在错误续接。按整份试卷应用结果。
+4. 先核对总览中的题目数量和顺序，再对照细粒度图检查片段、配图与公共材料。编辑后执行「校验全文」。保存项目草稿用 JSON，交付用校验通过的 ZIP。
 
 ---
 
@@ -312,10 +321,9 @@
 ### 6.2 与 Grounding Studio `project.json (version: 1)` 的无缝映射
 
 `to_studio_project(doc, images)` 会自动将多页标注转换为前端完全可编辑的标准项目文件：
-- 每一页映射为 `images[]` 中的一个 `ImageRecord`（保留原图、分辨率、版面摘要与成本统计）；
-- 每一个细粒度 `RegionAnnotation` 映射为一个原生 `Element`（`shapes: [{kind: "polygon", operation: "add", points: polygon_px}]`），可直接用前端画布「选择」工具拖动/增删任意多边形顶点；
-- 为兼容旧版编辑器，框题导出的项目设置 `questionProjection: true`，并为每个实体生成 `Expression`。新版编辑器导入时将这些兼容图元与表达从指代层移除，使用 `questionDocument` 中的原始多边形和关系。
-- 普通项目无需题框字段。混合项目的 `images[].elements` 与 `expressions` 只存指代标注，`questionDocument.pages[]` 按 `image_id` 关联原图，用 `review_status` 单独记录框题进度。编辑后的草稿以 `polygon_norm` 和关系为准，校验时重建实体、颜色、碎片编号与总览框。
+- 项目使用 `task: "question-det"`。`images[]` 保存图像、分辨率和成本，`elements` 与 `expressions` 保持为空数组。
+- `questionDocument.pages[]` 按 `image_id` 关联原图，`review_status` 记录框题进度。画布从 `regions` 动态绘制题框。编辑后的草稿以 `polygon_norm` 和关系为准，校验时重建实体、颜色、碎片编号与总览框。
+- 旧版 `questionProjection: true` 文件可直接在框题工作台导入。保存时使用独立项目结构。同步地址为 `/api/projects/question-det`。
 
 ---
 
@@ -446,9 +454,9 @@ qdet_out/
 3. **两种运行方式**：
    - 点击 **「启动多页闭环题框标注」**：订阅 `/api/question-det/auto-label/stream` 实时点亮 5 阶段进度条、显示逐页与跨页日志、人民币费用并支持随时停止；
    - 点击右上角 **「载入 25 类全场景仿真」**：零费用即刻预览 6 页全场景双视图拼图与关系树。
-4. **应用结果**。确认双视图、关系与校验结果后，点击「应用到题框图层」。同 ID 的图片保留原有指代标注，新页按文档顺序加入。若已有题框，重新应用会替换整份题框文档，未选页的旧题框也会移除，可撤销。
+4. **应用结果**。确认双视图、关系与校验结果后，点击「应用到题框图层」。新页按文档顺序加入。若已有题框，重新应用会替换整份题框文档，未选页的旧题框也会移除，可撤销。
 5. **人工修订**。按 `2` 绘制多边形，按 Enter 完成。通过右侧检查器修改题号、类别或完整性，点击同题片段跳转。连续填空、选项和步骤序号不单独拆题。完形有独立选项时，按完形策略决定是否拆分并引用同一短文。
-6. **保存和交付**。JSON 项目支持离线保存草稿。校验全文通过后，可在检查器导出 `questions.json`。混合项目 ZIP 在导出时调用后端重新校验，并包含 `project.json`、`questions.json`、`annotations.json` 和可选掩码。只选当前图像会裁去跨页引用，完整交付请选择整个数据集。
+6. **保存和交付**。JSON 项目支持离线保存草稿。校验全文通过后，可在检查器导出 `questions.json`。浏览器按整份试卷导出 `<项目名>-questions.zip`，导出时调用后端重新校验。压缩包包含嵌入原图的 `project.json`、`questions.json` 和 `README.txt`。拼图与单题裁切可通过 CLI 获取。
 
 ### 9.4 Codex Plugin 当前 Agent 主导模式（`$question-det`）
 

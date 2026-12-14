@@ -36,7 +36,7 @@
 | `render_and_verify` | 读取诊断并实际查看叠加图 | 规则校验，输出预览路径和 `preview_revision` |
 | `confirm_visual_review` | 看过最新图后写具体检查结论 | 校验 revision 并记录确认，不能代替看图 |
 | `finish` | 确认可以交付 | 检查所有条件，不满足则拒绝完成 |
-| `review / export / merge / upload` | 核对覆盖范围、导出平台终稿数据集或直传平台 | 复核状态、导出 `project.json`/`annotations.json`/`masks/`/`*-refseg.zip`，或 `PUT /api/project` 上传平台 |
+| `review / export / merge / upload` | 核对覆盖范围、导出平台终稿数据集或直传平台 | 复核状态、导出 `project.json`/`annotations.json`/`masks/`/`*-refseg.zip`，或 `PUT /api/projects/grounding` 上传平台 |
 
 普通工具不能修改已经完成的会话。需要重新标注时创建新会话，避免把已确认产物与后续修改混在一起。
 
@@ -102,7 +102,7 @@ Python `mask_to_polygons()` 与辅助分割不同：它仅返回外轮廓，忽�
 `session.json` 保存状态，`trace.json` 保存当前 Agent 的工具事件；`export` 与 `merge` 默认一键输出**可直接上传平台的最终数据集**：
 
 - **`<项目名>-refseg.zip`**：RefSeg / RefDet 数据集归档，内置 `project.json`、`annotations.json`、masks、描述和 `README.txt`，使用与前端数据集导出相同的结构。原分辨率二值 masks 由后端渲染，不承诺与浏览器抗锯齿像素逐点相同。
-- **`project.json`**：Studio `version:1` 便携项目（含嵌入原图、多对多关联与描述），可直接通过前端「导入」按钮上传，或运行 `upload --api-url http://127.0.0.1:8174/api [--merge-remote]` 推送到平台后端 `PUT /api/project`。
+- `project.json` 保存指代项目、嵌入原图、多对多关联与描述。可直接在指代工作台导入，或运行 `upload --api-url http://127.0.0.1:8174/api [--merge-remote]` 推送到 `PUT /api/projects/grounding`。
 - **`annotations.json` + `masks/` + `descriptions/`**：解包后的标准标注文件、原分辨率二值 PNG mask（`add`/`subtract` 孔洞完整渲染）与图像描述纯文本。
 - **`--status done`**：默认保留 `annotating` 以便复核，确认终稿可直接传 `--status done`。
 

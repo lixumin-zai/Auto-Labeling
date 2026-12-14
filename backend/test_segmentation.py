@@ -179,6 +179,7 @@ class SegmentationTests(unittest.IsolatedAsyncioTestCase):
             [call("upsert_annotation", query_id="q1", targets=[{"geometry_ref": "seg_1"}, {"geometry_ref": "seg_2"}]),
              call("upsert_annotation", query_id="q2", targets=[{"geometry_ref": "sam_3"}]),
              call("render_and_verify", visual_inspect=True), call("finish", summary="已核查")],
+            [call("finish", summary="已收到预览并确认边界")],
         ]
         self.client(success(data(instances=[mask(), mask("chair")])), success(data(**mask(), score=.9)))
         vlm = RefDetAgent(base_url="http://llm/v1", api_key="", model="test")
@@ -198,10 +199,13 @@ class SegmentationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(observation["instances"]), 2)
             self.assertNotIn("mask_png_base64", json.dumps(observation))
         self.assertEqual(result.stop_reason, "finished")
+        self.assertFalse(result.agent_turns[1].tool_calls[-1].ok)
+        self.assertTrue(result.verification.vlm_verified)
+        self.assertTrue(result.agent_turns[0].tool_calls[-1].has_visual_feedback)
         self.assertTrue(result.verification.passed)
         self.assertEqual(result.tool_stats["segment_image"], 2)
         self.assertEqual(result.tool_stats["sam2_box"], 1)
-        self.assertEqual(result.grounded_queries[1].targets[0].bbox, (10, 12, 90, 48))
+        self.assertEqual(result.grounded_queries[1].targets[0].bbox, (5, 5, 95, 55))
         self.assertTrue(any(s["operation"] == "subtract" for e in result.elements for s in e["shapes"]))
         self.assertTrue(any(e.get("name") == "run_segment_image" and e["type"] == "tool_end" and e["ok"] for e in events))
         self.assertIsNotNone(result.preview_image)

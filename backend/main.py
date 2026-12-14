@@ -147,9 +147,13 @@ class ImageRecord(BaseModel):
         return self
 
 
+ProjectTask = Literal["grounding", "question-det"]
+
+
 class Project(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: Literal[1]
+    task: ProjectTask | None = None
     name: str = Field(min_length=1, max_length=60)
     images: list[ImageRecord] = Field(min_length=1)
     questionDocument: QuestionDetectionDocument | None = None
@@ -157,6 +161,12 @@ class Project(BaseModel):
 
     @model_validator(mode="after")
     def unique_images(self):
+        if self.task == "grounding" and self.questionDocument:
+            raise ValueError("指代项目不能包含题框文档")
+        if self.task == "question-det" and not self.questionProjection and any(
+            image.elements or image.expressions for image in self.images
+        ):
+            raise ValueError("框题项目不能包含指代图元或 Query")
         if len({image.id for image in self.images}) != len(self.images):
             raise ValueError("Duplicate image IDs")
         if self.questionProjection and not self.questionDocument:
@@ -327,6 +337,7 @@ class HarnessRequest(BaseModel):
     enable_code_exec: bool = True
     enable_vlm_polygon: bool = True
     enable_crop_zoom: bool = True
+    enable_image_tools: bool = True
     enable_visual_inspect: bool = True
     fallback_to_bbox: bool = True
     enable_vlm_verify: bool = True
@@ -406,8 +417,17 @@ def query_schema():
 
 @app.get("/api/project", response_model=Project)
 def get_project():
+    return _read_project("current")
+
+
+@app.get("/api/projects/{task}", response_model=Project)
+def get_task_project(task: ProjectTask):
+    return _read_project(task)
+
+
+def _read_project(key: str):
     with database() as db:
-        row = db.execute("SELECT content FROM projects WHERE id = 'current'").fetchone()
+        row = db.execute("SELECT content FROM projects WHERE id = ?", (key,)).fetchone()
     if row is None:
         raise HTTPException(404, "后端还没有项目。请先启用自动同步保存一个项目。")
     return json.loads(row[0])
@@ -415,9 +435,22 @@ def get_project():
 
 @app.put("/api/project")
 def put_project(project: Project):
+    return _write_project("current", project)
+
+
+@app.put("/api/projects/{task}")
+def put_task_project(task: ProjectTask, project: Project):
+    if project.task != task:
+        raise HTTPException(422, "项目 task 必须与请求路径中的任务一致")
+    if project.questionProjection:
+        raise HTTPException(422, "请先将兼容投影转换为独立题框文档")
+    return _write_project(task, project)
+
+
+def _write_project(key: str, project: Project):
     now = datetime.now(timezone.utc).isoformat()
     with database() as db:
-        db.execute("INSERT INTO projects (id, content, updated_at) VALUES ('current', ?, ?) ON CONFLICT(id) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at", (project.model_dump_json(), now))
+        db.execute("INSERT INTO projects (id, content, updated_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at", (key, project.model_dump_json(), now))
     return {"saved": True, "updated_at": now, "images": len(project.images)}
 
 
@@ -645,6 +678,7 @@ def _build_harness_runtime(request: HarnessRequest) -> tuple[AutoLabelHarness, H
         enable_code_exec=request.enable_code_exec,
         enable_vlm_polygon=request.enable_vlm_polygon,
         enable_crop_zoom=request.enable_crop_zoom,
+        enable_image_tools=request.enable_image_tools,
         enable_visual_inspect=request.enable_visual_inspect,
         sam2_url=sam2_url or None,
         sam2_api_key=sam2_key or None,
