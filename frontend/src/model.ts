@@ -1,3 +1,5 @@
+import type { QuestionDetDocument } from "./services";
+
 export type Point = { x: number; y: number };
 export type LineKind = "segment" | "line" | "path";
 export type Shape = {
@@ -90,7 +92,13 @@ export function mergeCostSummaries(
     calls: [...(prev.calls ?? []), ...(next.calls ?? [])],
   };
 }
-export type Project = { version: 1; name: string; images: ImageRecord[] };
+export type Project = {
+  version: 1;
+  name: string;
+  images: ImageRecord[];
+  questionDocument?: QuestionDetDocument | null;
+  questionProjection?: boolean;
+};
 export type Tool =
   | "select"
   | "polygon"
@@ -716,6 +724,28 @@ export function validateProject(value: unknown): value is Project {
   )
     return false;
   const ids = new Set<string>();
+  if (p.questionProjection && !p.questionDocument) return false;
+  if (p.questionDocument) {
+    const { pages, relations } = p.questionDocument;
+    const regionIds = new Set<string>();
+    if (!Array.isArray(pages) || !Array.isArray(relations) ||
+      !relations.every((edge) => edge && typeof edge.type === "string") ||
+      !pages.every((page, index) => {
+        const image = p.images.find((item) => item?.id === page?.image_id);
+        if (!image || ids.has(image.id) || page.page_index !== index ||
+          image.width !== page.width || image.height !== page.height || !Array.isArray(page.regions)) return false;
+        ids.add(image.id);
+        return page.regions.every((region) => {
+          if (!region?.region_id || regionIds.has(region.region_id)) return false;
+          regionIds.add(region.region_id);
+          return typeof region.q_label === "string" && typeof region.bind_id === "string" &&
+            typeof region.category === "string" && /^#[\da-fA-F]{6}$/.test(region.color) &&
+            Array.isArray(region.polygon_norm) && region.polygon_norm.length >= 3 &&
+            region.polygon_norm.every((pair) => Array.isArray(pair) && pair.length === 2 && pair.every(Number.isFinite));
+        });
+      })) return false;
+    ids.clear();
+  }
   return p.images.every((im) => {
     if (
       !im ||

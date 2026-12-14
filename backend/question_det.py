@@ -251,7 +251,7 @@ CATEGORY_SPECS: tuple[CategorySpec, ...] = (
         short_tag="手写",
         group="handwriting",
         border_style="dotted",
-        description="学生手写填空、括号答案、证明计算过程、手绘辅助线或批改（与印刷题拆开标注并绑定）",
+        description="学生手写填空、括号答案、证明过程或辅助线，绑定到所答的最小题目，排除教师批改符号",
     ),
     CategorySpec(
         key="example_question",
@@ -404,6 +404,7 @@ class LogicalEntity(BaseModel):
 
 
 class PageAnnotation(BaseModel):
+    review_status: Literal["pending", "annotating", "done"] = "annotating"
     page_index: int = Field(ge=0)
     image_id: str
     image_name: str
@@ -1209,10 +1210,7 @@ def normalize_document(doc: QuestionDetectionDocument) -> QuestionDetectionDocum
         for idx, r in enumerate(ordered, start=1):
             r.part_index = idx
             r.part_total = total
-            if total > 1 and not re.search(r"-\d+$", r.q_label):
-                r.q_label = f"{base_lbl}-{idx}"
-            elif total == 1 and re.search(r"-\d+$", r.q_label):
-                r.q_label = base_lbl
+            r.q_label = f"{base_lbl}-{idx}" if total > 1 else base_lbl
 
     # 4. Graph-color roots across the entire document
     _assign_document_colors(doc)
@@ -1220,14 +1218,20 @@ def normalize_document(doc: QuestionDetectionDocument) -> QuestionDetectionDocum
     # 5. Deduplicate & tag cross_page on relations
     dedup_rels: list[RelationEdge] = []
     seen_rel_keys: set[tuple[str, str, str, str | None, str | None]] = set()
+    region_pages = {reg.region_id: reg.page_index for reg in all_regions}
     for rel in doc.relations:
+        if rel.type == "uses_shared_stem" and category_by_bind.get(rel.target_bind_id) in ("shared_figure", "shared_table"):
+            rel.type = "uses_shared_figure"
         key = (rel.type, rel.source_bind_id, rel.target_bind_id, rel.source_region_id, rel.target_region_id)
         if key in seen_rel_keys:
             continue
         seen_rel_keys.add(key)
         src_pages = {r.page_index for r in bind_to_regions.get(rel.source_bind_id, [])}
         tgt_pages = {r.page_index for r in bind_to_regions.get(rel.target_bind_id, [])}
-        rel.cross_page = bool(src_pages and tgt_pages and src_pages != tgt_pages)
+        if rel.source_region_id in region_pages and rel.target_region_id in region_pages:
+            rel.cross_page = region_pages[rel.source_region_id] != region_pages[rel.target_region_id]
+        else:
+            rel.cross_page = bool(src_pages and tgt_pages and src_pages != tgt_pages)
         dedup_rels.append(rel)
     doc.relations = dedup_rels
 
@@ -1338,8 +1342,30 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
     issues: list[QuestionDetValidationIssue] = []
     entity_map = {e.bind_id: e for e in doc.entities}
     region_map: dict[str, RegionAnnotation] = {}
-    for page in doc.pages:
+    seen_images: set[str] = set()
+    for index, page in enumerate(doc.pages):
+        if page.page_index != index or page.image_id in seen_images:
+            issues.append(QuestionDetValidationIssue(
+                severity="error", code="INVALID_PAGE_SEQUENCE", page_index=index,
+                message="页序必须从 0 连续编号，每张图片只能出现一次",
+            ))
+        seen_images.add(page.image_id)
+        if page.layout_type == "non_question" and page.regions:
+            issues.append(QuestionDetValidationIssue(
+                severity="error", code="NON_QUESTION_REGIONS", page_index=index,
+                message="非题目页应留空，请检查版面类型或清除误标区域",
+            ))
         for reg in page.regions:
+            if not reg.region_id.strip() or reg.region_id in region_map:
+                issues.append(QuestionDetValidationIssue(
+                    severity="error", code="INVALID_REGION_ID", page_index=index, region_id=reg.region_id,
+                    message=f"区域 ID 不能为空或重复：{reg.region_id}",
+                ))
+            if reg.parent_bind_id and (reg.parent_bind_id == reg.bind_id or reg.parent_bind_id not in entity_map):
+                issues.append(QuestionDetValidationIssue(
+                    severity="error", code="INVALID_PARENT", page_index=index, region_id=reg.region_id,
+                    message=f"{reg.q_label} 的父实体不存在或指向自身：{reg.parent_bind_id}",
+                ))
             region_map[reg.region_id] = reg
 
     # 1. Per-page geometric & semantic checks
@@ -1501,6 +1527,12 @@ def validate_question_document(doc: QuestionDetectionDocument) -> QuestionDetVal
 
     # 2. Relation graph integrity checks
     for rel in doc.relations:
+        for region_id, bind_id in ((rel.source_region_id, rel.source_bind_id), (rel.target_region_id, rel.target_bind_id)):
+            if region_id and (region_id not in region_map or region_map[region_id].bind_id != bind_id):
+                issues.append(QuestionDetValidationIssue(
+                    severity="error", code="INVALID_RELATION_REGION", region_id=region_id, bind_id=bind_id,
+                    message=f"关系 {rel.relation_id} 的区域 {region_id} 不属于实体 {bind_id}",
+                ))
         if rel.source_bind_id not in entity_map:
             issues.append(
                 QuestionDetValidationIssue(
@@ -2137,9 +2169,14 @@ def to_studio_project(
             }
         )
 
+    question_document = doc.model_dump(mode="json")
+    for page in question_document["pages"]:
+        page["review_status"] = status
     return {
         "version": 1,
         "name": doc.document_name[:60] or "多页题目框选项目",
+        "questionDocument": question_document,
+        "questionProjection": True,
         "images": studio_images,
     }
 
@@ -2163,7 +2200,7 @@ def build_stage1_system_prompt(policy: QuestionDetPolicy) -> str:
 ## 二、13 类细粒度标注类别 (`category`)
 1. `question`：无拆分子小题的独立完整题目正文与选项。
 2. `question_stem`：包含多个小题 `(1)(2)(3)` 的大题公共引导题干/已知条件。
-3. `sub_question`：大题下的每个独立小题（如 `(1)`、`(2)`、`(3)`），以及完形填空/阅读理解的每个独立小题。{"（已启用：请将大题下的小题拆成独立 sub_question 并通过 parent_local_id 关联到大题 question_stem！）" if policy.split_sub_questions else "（未启用小题拆分，大题合并为 question）"}
+3. `sub_question`：有独立作答要求的小题，连续填空、选项和步骤序号不单独拆题。{"大题下的小题通过 parent_local_key 关联到 question_stem。" if policy.split_sub_questions else "普通大题及小题合并为 question。"}
 4. `continuation`：同页跨栏续接块，或页顶无题号的跨页续接文本块。
 5. `options`：与题干分离排布的独立选项区。
 6. `figure`：独立/分离配图（含图题如 `(第4题图)`、`图(1)`），特别注意**并排共用图带**和**跨栏分离配图**必须拆分为独立 `figure` 框！
@@ -2171,9 +2208,13 @@ def build_stage1_system_prompt(policy: QuestionDetPolicy) -> str:
 8. `shared_stem`：多题共用的公共题干、阅读理解短文、完形填空短文、材料分析文本（可拆多个框，通过 `local_bind_key` 绑定）。
 9. `shared_figure`：多题共用的配图（如 `第4~5题图`、共用地图/电路图）。
 10. `shared_table`：多题共用的表格。
-11. `handwritten_answer`：学生手写填空、括号选项、证明计算过程、几何辅助线与红笔批改。{"（已启用：必须与印刷题拆开标注，并通过 parent_local_id 关联至对应题目或具体小题！）" if policy.split_handwriting else "（手写无需单独拆分）"}
+11. `handwritten_answer`：学生手写填空、括号选项、证明计算过程和辅助作图，排除教师批改符号。{"与印刷题拆开，通过 parent_local_key 关联至所答的最小题目。" if policy.split_handwriting else "手写无需单独拆分。"}
 12. `example_question`：教辅中的【例1】/典例精析题干。{"（已启用：需标出并归为 example_question）" if policy.include_examples else "（未启用：忽略例题）"}
-13. `printed_solution`：例题配套的印刷体【解析】/【解答】/【答案】/【思路点拨】，通过 `parent_local_id` 关联对应 `example_question`。{"（已启用）" if policy.include_printed_solutions else "（未启用：忽略印刷解析）"}
+13. `printed_solution`：例题配套的印刷体【解析】/【解答】/【答案】/【思路点拨】，通过 `parent_local_key` 关联对应 `example_question`。{"（已启用）" if policy.include_printed_solutions and policy.include_examples else "（未启用：忽略印刷解析）"}
+
+本次任务的拆分策略优先于示例：
+- {"公共材料只框一次，引用题用 shared_material_keys 绑定。" if policy.split_shared_materials else "普通共用材料与所属题组合框，不额外拆出公共图文。"}
+- {"完形短文独立为 shared_stem，每道有独立选项的题拆为 sub_question 并引用短文。" if policy.split_cloze_items else "完形短文与全部选项合为一题，不逐空拆分。"}
 
 ## 三、双字段标识与关系绑定规则
 - `q_label`：卷面展示编号（非全局唯一），如 `Q1`、`Q2`、`Q2(1)`、`Q2(2)`、`Q5-1`、`Q5-2`、`M1`、`H2`、`E1`、`E1-解`。
@@ -2623,7 +2664,8 @@ def apply_stage2_patches(
     if page is None:
         return 0
     applied = 0
-    next_idx = len(page.regions) + 1
+    next_idx = max((int(match.group(1)) for region in page.regions
+                    if (match := re.fullmatch(rf"p{page_index}_r(\d+)", region.region_id))), default=0) + 1
 
     for patch in patches:
         if not isinstance(patch, dict):
@@ -2631,10 +2673,20 @@ def apply_stage2_patches(
         op = str(patch.get("op") or "").strip().lower()
         if op == "delete":
             rid = str(patch.get("region_id") or "")
-            before = len(page.regions)
-            page.regions = [r for r in page.regions if r.region_id != rid]
-            if len(page.regions) < before:
-                applied += 1
+            removed = next((region for region in page.regions if region.region_id == rid), None)
+            if removed is None:
+                continue
+            page.regions.remove(removed)
+            remaining = [region for part in doc.pages for region in part.regions]
+            last = not any(region.bind_id == removed.bind_id for region in remaining)
+            doc.relations = [edge for edge in doc.relations
+                             if rid not in (edge.source_region_id, edge.target_region_id)
+                             and not (last and removed.bind_id in (edge.source_bind_id, edge.target_bind_id))]
+            if last:
+                for region in remaining:
+                    if region.parent_bind_id == removed.bind_id:
+                        region.parent_bind_id = None
+            applied += 1
         elif op in ("update", "rebind"):
             rid = str(patch.get("region_id") or "")
             reg = next((r for r in page.regions if r.region_id == rid), None)

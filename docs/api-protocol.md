@@ -168,7 +168,9 @@
 }
 ```
 
-返回归一化后的 `document`、`validation`（`QuestionDetValidationReport`），以及（提供 `pages` 时）重渲的 `overview_macro_image`、`overview_fine_image` 与 `studio_project`。
+返回归一化后的 `document` 和 `validation`（`QuestionDetValidationReport`）。仅校验多边形与关系时可以省略 `pages`。提供原图时，页数、顺序、尺寸和可选 ID 必须匹配文档，接口会额外返回 `studio_project`。`render_previews` 开启时还会重渲 `overview_macro_image` 和 `overview_fine_image`。
+
+`GET /api/project` 和 `PUT /api/project` 支持可选的 `questionDocument`。其中 `pages[].image_id` 必须唯一并对应项目内同尺寸的图片，`page_index` 从 0 连续编号。`pages[].review_status` 与指代任务的 `images[].status` 分开保存。`questionProjection: true` 表示该项目还包含为旧编辑器生成的题框图元和表达，导入后应使用结构化文档恢复题框，避免将这些表达计入指代 Query。
 
 ---
 

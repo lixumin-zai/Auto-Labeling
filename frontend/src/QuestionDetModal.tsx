@@ -32,6 +32,7 @@ import type {
   ModelCatalog,
   QuestionDetPolicy,
   QuestionDetRunResult,
+  QuestionSchema,
   QuestionDetStreamEvent,
   Settings,
 } from "./services";
@@ -41,8 +42,8 @@ type Props = {
   settings: Settings;
   modelCatalog: ModelCatalog;
   defaultModel: string;
-  onApplyProject: (nextProject: Project, mode: "replace" | "merge") => void;
-  onClose: () => void;
+  schema?: QuestionSchema;
+  onApplyProject: (nextProject: Project) => void;
   notify: (message: string) => void;
 };
 
@@ -54,45 +55,24 @@ const STAGE_LIST = [
   { key: "finalize", label: "拼图导出" },
 ];
 
-const COMPLETENESS_LABEL: Record<string, string> = {
-  complete: "完整",
-  incomplete_head: "残缺·缺头",
-  incomplete_tail: "残缺·缺尾",
-  incomplete_cropped: "残缺·边缘裁切",
-  incomplete_missing_ref: "残缺·缺引用",
-  incomplete_orphan_figure: "残缺·孤立配图",
-  incomplete_occluded: "残缺·遮挡/模糊",
-};
-
-const RELATION_LABEL: Record<string, string> = {
-  part_of: "同题碎片",
-  continuation_of: "跨栏/跨页续接",
-  sub_question_of: "小题归属",
-  uses_shared_stem: "引用公共题干",
-  uses_shared_figure: "引用共用图表",
-  figure_of: "配图归属",
-  handwriting_of: "手写解答归属",
-  solution_of: "印刷解析归属",
-};
-
 export function QuestionDetModal({
   project,
   settings,
   modelCatalog,
   defaultModel,
   onApplyProject,
-  onClose,
+  schema,
   notify,
 }: Props) {
   const [pageList, setPageList] = useState<ImageRecord[]>(() => project.images);
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    project.images.map((im) => im.id),
+    project.questionDocument?.pages.map((page) => page.image_id) ?? project.images.map((im) => im.id),
   );
   const [documentName, setDocumentName] = useState(
-    () => `${project.name || "试卷"}-多页题框`,
+    () => project.questionDocument?.document_name ?? `${project.name || "试卷"}-多页题框`,
   );
   const [policy, setPolicy] = useState<QuestionDetPolicy>({
-    ...DEFAULT_QUESTION_DET_POLICY,
+    ...(project.questionDocument?.policy ?? schema?.policy_defaults ?? DEFAULT_QUESTION_DET_POLICY),
   });
   const [selectedModel, setSelectedModel] = useState(
     () => defaultModel || modelCatalog.default_model || "",
@@ -171,6 +151,10 @@ export function QuestionDetModal({
   async function runAutoLabel() {
     if (!orderedSelectedPages.length) {
       notify("请至少选择 1 页图像");
+      return;
+    }
+    if (orderedSelectedPages.length > 40) {
+      setErrorMsg("每次最多处理 40 页，请调整勾选范围。");
       return;
     }
     abortRef.current?.abort();
@@ -283,8 +267,7 @@ export function QuestionDetModal({
         <div className="qdet-top-desc">
           <BookOpenCheck size={16} />
           <span>
-            支持<strong>多页连续序列</strong>、<strong>多边形精标</strong>、
-            <strong>双字段标识（q_label + bind_id）</strong>、小题拆解、公共题干/完形绑定、分离配图、手写拆类、例题解析与残缺题识别。
+            按阅读顺序选择页面。应用结果会{project.questionDocument ? "替换整份题框文档" : "创建独立题框图层"}，保留原图和指代标注，可撤销。
           </span>
         </div>
         <button
@@ -331,6 +314,7 @@ export function QuestionDetModal({
             </div>
             <input
               id="qdet-doc-name"
+              maxLength={120}
               className="text-input"
               value={documentName}
               onChange={(e) => setDocumentName(e.target.value)}
@@ -385,7 +369,7 @@ export function QuestionDetModal({
           </div>
 
           <div className="qdet-section">
-            <label className="form-label">细粒度标注策略（v1.0）</label>
+            <label className="form-label">拆分与绑定规则 · v{schema?.schema_version ?? "1.0"}</label>
             <div className="qdet-toggle-grid">
               {(
                 [
@@ -727,7 +711,7 @@ export function QuestionDetModal({
                               )}
                               {ent.completeness !== "complete" && (
                                 <span className="qdet-badge danger">
-                                  {COMPLETENESS_LABEL[ent.completeness] ||
+                                  {schema?.completeness_statuses.find((item) => item.key === ent.completeness)?.label ||
                                     ent.completeness}
                                 </span>
                               )}
@@ -757,7 +741,7 @@ export function QuestionDetModal({
                       {result.document.relations.map((rel) => (
                         <div key={rel.relation_id} className="qdet-rel-row">
                           <span className="qdet-badge">
-                            {RELATION_LABEL[rel.type] || rel.type}
+                            {schema?.relations.find((item) => item.key === rel.type)?.label || rel.type}
                           </span>
                           <code>{rel.source_bind_id}</code>
                           <span>→</span>
@@ -845,11 +829,14 @@ export function QuestionDetModal({
                   type="button"
                   className="primary-button"
                   onClick={() => {
-                    onApplyProject(result.studio_project, "replace");
-                    onClose();
+                    onApplyProject({
+                      ...result.studio_project,
+                      questionDocument: result.studio_project.questionDocument ?? result.document,
+                      questionProjection: true,
+                    });
                   }}
                 >
-                  <Upload size={14} /> 应用到画布（可多边形精修）
+                  <Upload size={14} /> {project.questionDocument ? "替换整份题框" : "应用到题框图层"}
                 </button>
               </div>
             </div>

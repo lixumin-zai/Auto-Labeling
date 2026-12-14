@@ -1,4 +1,3 @@
-import JSZip from "jszip";
 import { makeExportMask, uid } from "./model";
 import type {
   CostSummary,
@@ -47,6 +46,16 @@ export function getSettings(): Settings {
   }
 }
 
+async function checkResponse(response: Response) {
+  if (response.ok) return;
+  const body = await response.json().catch(() => null);
+  const detail = body?.detail;
+  if (Array.isArray(detail)) {
+    throw new Error(detail.map((issue) => `${issue.loc?.slice(1).join(".")} ${issue.msg}`).join(" · "));
+  }
+  throw new Error(typeof detail === "string" ? detail : `服务请求失败 (${response.status})`);
+}
+
 export async function requestAPI(
   settings: Settings,
   path: string,
@@ -58,16 +67,7 @@ export async function requestAPI(
     headers: { "Content-Type": "application/json", ...init?.headers },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!response.ok) {
-    let message = `服务请求失败 (${response.status})`;
-    try {
-      const body = await response.json();
-      if (typeof body.detail === "string") message = body.detail;
-    } catch {
-      /* use HTTP status */
-    }
-    throw new Error(message);
-  }
+  await checkResponse(response);
   return response.json();
 }
 
@@ -453,16 +453,14 @@ export async function streamAutoLabelHarness(
       signal,
     },
   );
-  if (!response.ok) {
-    let message = `服务请求失败 (${response.status})`;
-    try {
-      const body = await response.json();
-      if (typeof body.detail === "string") message = body.detail;
-    } catch {
-      /* fallback to HTTP status */
-    }
-    throw new Error(message);
-  }
+  return readLabelStream<HarnessStreamEvent>(response, onEvent);
+}
+
+async function readLabelStream<Event extends HarnessStreamEvent | QuestionDetStreamEvent>(
+  response: Response,
+  onEvent?: (event: Event) => void,
+): Promise<Extract<Event, { type: "result" }>["result"]> {
+  await checkResponse(response);
   if (!response.body) {
     throw new Error("当前浏览器不支持流式响应，请升级浏览器。");
   }
@@ -470,13 +468,13 @@ export async function streamAutoLabelHarness(
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
-  let finalResult: HarnessRunResult | null = null;
+  let finalResult: HarnessRunResult | QuestionDetRunResult | null = null;
 
   const processLine = (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    const evt = JSON.parse(trimmed) as HarnessStreamEvent;
-    onEvent(evt);
+    const evt = JSON.parse(trimmed) as Event;
+    onEvent?.(evt);
     if (evt.type === "error") {
       throw new Error(evt.message || "自动标注 Agent 执行失败");
     }
@@ -502,6 +500,9 @@ export async function streamAutoLabelHarness(
     if (buffer.trim()) {
       processLine(buffer);
     }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
   } finally {
     reader.releaseLock();
   }
@@ -606,8 +607,12 @@ export async function exportProject(
     );
     return;
   }
+  const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
   zip.file("project.json", JSON.stringify(portable, null, 2));
+  if (portable.questionDocument) {
+    zip.file("questions.json", JSON.stringify(portable.questionDocument, null, 2));
+  }
   const images = project.images.map((image) => ({
     id: image.id,
     file_name: image.name,
@@ -674,12 +679,14 @@ export async function exportProject(
   }
   zip.file(
     "README.txt",
-    "Grounding Studio / Referring Detection & Segmentation Dataset\n\nproject.json: 可在 Grounding Studio 中重新导入的完整项目（含嵌入图像）。\nannotations.json: 图像、元素（支持 polygon / stroke / point / line）、与 10 类 Query 表达（点 / 线 / 文本 / 面级指代 / 拒识）的多对多关联。\nmasks/: 单元素二值 PNG mask，白色为前景、黑色为背景。\n",
+    "Grounding Studio\n\nproject.json 包含项目和嵌入图像。\nannotations.json 包含指代标注和 Query 关联。\n" +
+      (portable.questionDocument ? "questions.json 包含题目多边形、实体和跨页关系。\n" : "") +
+      (includeMasks ? "masks/ 包含单元素二值 PNG，白色为前景。\n" : ""),
   );
   const result = await zip.generateAsync({ type: "blob" }, (metadata) =>
     onProgress(40 + Math.round(metadata.percent * 0.6)),
   );
-  download(result, `${project.name}-refseg.zip`);
+  download(result, `${project.name}-${portable.questionDocument ? "studio" : "refseg"}.zip`);
 }
 
 function download(blob: Blob, name: string) {
@@ -718,6 +725,24 @@ export const DEFAULT_QUESTION_DET_POLICY: QuestionDetPolicy = {
   fragment_order_rule: "reference_hybrid",
   macro_include_handwriting: true,
 };
+
+type QuestionSpec = { key: string; label: string; description: string };
+export type QuestionSchema = {
+  schema_version: string;
+  categories: QuestionSpec[];
+  relations: QuestionSpec[];
+  completeness_statuses: QuestionSpec[];
+  policy_defaults: QuestionDetPolicy;
+};
+
+export function validateQuestions(settings: Settings, document: QuestionDetDocument): Promise<{
+  document: QuestionDetDocument;
+  validation: QuestionDetValidationReport;
+}> {
+  return requestAPI(settings, "/question-det/validate", {
+    method: "POST", body: JSON.stringify({ document }),
+  });
+}
 
 export type QuestionDetRegion = {
   region_id: string;
@@ -786,6 +811,7 @@ export type QuestionDetRelation = {
 };
 
 export type QuestionDetPageAnnotation = {
+  review_status?: ImageRecord["status"];
   page_index: number;
   image_id: string;
   image_name: string;
@@ -937,6 +963,7 @@ export async function streamQuestionDetAutoLabel(
 ): Promise<QuestionDetRunResult> {
   const preparedPages = [];
   for (const im of pages) {
+    options.signal?.throwIfAborted();
     const dataUrl = await imageAsDataURL(im.src);
     preparedPages.push({
       id: im.id,
@@ -966,61 +993,7 @@ export async function streamQuestionDetAutoLabel(
       model: options.model || settings.refdetModel || undefined,
     }),
   });
-  if (!response.ok) {
-    let message = `多页题目检测请求失败 (${response.status})`;
-    try {
-      const body = await response.json();
-      if (typeof body.detail === "string") message = body.detail;
-    } catch {
-      /* fallback */
-    }
-    throw new Error(message);
-  }
-  if (!response.body) {
-    throw new Error("后端未返回流式响应体");
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-  let finalResult: QuestionDetRunResult | null = null;
-  let streamError: string | null = null;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let nl = buffer.indexOf("\n");
-    while (nl !== -1) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (line) {
-        try {
-          const evt = JSON.parse(line) as QuestionDetStreamEvent;
-          options.onEvent?.(evt);
-          if (evt.type === "result") finalResult = evt.result;
-          if (evt.type === "error") streamError = evt.message;
-        } catch {
-          /* ignore malformed chunk */
-        }
-      }
-      nl = buffer.indexOf("\n");
-    }
-  }
-  const tail = buffer.trim();
-  if (tail) {
-    try {
-      const evt = JSON.parse(tail) as QuestionDetStreamEvent;
-      options.onEvent?.(evt);
-      if (evt.type === "result") finalResult = evt.result;
-      if (evt.type === "error") streamError = evt.message;
-    } catch {
-      /* ignore */
-    }
-  }
-  if (streamError) throw new Error(streamError);
-  if (!finalResult) throw new Error("多页题目检测流提前结束，未收到最终结果");
-  return finalResult;
+  return readLabelStream<QuestionDetStreamEvent>(response, options.onEvent);
 }
 
 export function downloadJsonFile(data: unknown, filename: string) {

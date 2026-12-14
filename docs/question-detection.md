@@ -59,7 +59,7 @@
 | `shared_stem` | 公共题干/材料 | `公干` | `material` | 虚线 | 多题共享的阅读短文、完形短文、案例材料或共同物理/数学前提条件 |
 | `shared_figure` | 共用配图 | `公图` | `material` | 虚线 | 多题共用配图，如 `(第4~5题图)`、共用地图/电路图 |
 | `shared_table` | 共用表格 | `公表` | `material` | 虚线 | 多题共用统计表或实验数据表 |
-| `handwritten_answer` | 手写解答 | `手写` | `handwriting` | 点线 | 学生手写填空、括号答案、证明计算过程、手绘辅助线与批改（`handwriting_of`） |
+| `handwritten_answer` | 手写解答 | `手写` | `handwriting` | 点线 | 学生手写填空、括号答案、证明过程或辅助线，绑定到所答的最小题目，排除教师批改符号（`handwriting_of`） |
 | `example_question` | 例题/典例 | `例题` | `example` | 实线 | 教辅中的 `【例1】` / `典例精析` 题干 |
 | `printed_solution` | 印刷解析/答案 | `解析` | `example` | 虚线 | 例题配套的印刷体 `【解析】` / `【解答】` / `【答案】` / `【思路点拨】`（`solution_of`） |
 
@@ -314,7 +314,8 @@
 `to_studio_project(doc, images)` 会自动将多页标注转换为前端完全可编辑的标准项目文件：
 - 每一页映射为 `images[]` 中的一个 `ImageRecord`（保留原图、分辨率、版面摘要与成本统计）；
 - 每一个细粒度 `RegionAnnotation` 映射为一个原生 `Element`（`shapes: [{kind: "polygon", operation: "add", points: polygon_px}]`），可直接用前端画布「选择」工具拖动/增删任意多边形顶点；
-- 每一个逻辑实体映射为 `Expression`（文本格式：`{q_label} | {中文类别} | bind:{bind_id} [父:...|公共题干:...|跨页:...|状态:...]`，`category` 保留对应细粒度中文类别），前端右侧面板无损展示全部 13 类标签。
+- 为兼容旧版编辑器，框题导出的项目设置 `questionProjection: true`，并为每个实体生成 `Expression`。新版编辑器导入时将这些兼容图元与表达从指代层移除，使用 `questionDocument` 中的原始多边形和关系。
+- 普通项目无需题框字段。混合项目的 `images[].elements` 与 `expressions` 只存指代标注，`questionDocument.pages[]` 按 `image_id` 关联原图，用 `review_status` 单独记录框题进度。编辑后的草稿以 `polygon_norm` 和关系为准，校验时重建实体、颜色、碎片编号与总览框。
 
 ---
 
@@ -437,15 +438,17 @@ qdet_out/
 - `POST /api/question-det/auto-label` — 同步执行 5 阶段多页题目检测
 - `POST /api/question-det/auto-label/stream` — **NDJSON 实时流式**推送 5 阶段进度、费用与最终结果
 
-### 9.3 前端交互工作台（「多页题框」）
+### 9.3 前端交互工作台（「试卷框题」）
 
-启动前后端后，点击画布顶部工具栏 **「多页题框」** 按钮（[QuestionDetModal.tsx](../frontend/src/QuestionDetModal.tsx)）：
+启动前后端后，点击画布顶部 **「试卷框题 → 自动框题」**。
 1. **多页序列管理**：勾选当前项目页面或点击「添加页面」批量上传本地有序页图，支持 `↑ / ↓` 调整页序。
 2. **细粒度策略开关**：一键切换小题拆分、手写拆类、公共题干/完形拆框、例题与解析分类、跨页防误连、碎片排号规则、模型、自检轮数与预算上限。
 3. **两种运行方式**：
    - 点击 **「启动多页闭环题框标注」**：订阅 `/api/question-det/auto-label/stream` 实时点亮 5 阶段进度条、显示逐页与跨页日志、人民币费用并支持随时停止；
    - 点击右上角 **「载入 25 类全场景仿真」**：零费用即刻预览 6 页全场景双视图拼图与关系树。
-4. **验收与应用**：在「样例同款总览 (Macro)」「细粒度多边形 (Fine)」「实体与关系」「校验与日志」4 个标签间切换并支持点击全屏放大；确认后一键 **「导出 questions.json」**、**「下载拼图」** 或 **「应用到画布（可多边形精修）」**。
+4. **应用结果**。确认双视图、关系与校验结果后，点击「应用到题框图层」。同 ID 的图片保留原有指代标注，新页按文档顺序加入。若已有题框，重新应用会替换整份题框文档，未选页的旧题框也会移除，可撤销。
+5. **人工修订**。按 `2` 绘制多边形，按 Enter 完成。通过右侧检查器修改题号、类别或完整性，点击同题片段跳转。连续填空、选项和步骤序号不单独拆题。完形有独立选项时，按完形策略决定是否拆分并引用同一短文。
+6. **保存和交付**。JSON 项目支持离线保存草稿。校验全文通过后，可在检查器导出 `questions.json`。混合项目 ZIP 在导出时调用后端重新校验，并包含 `project.json`、`questions.json`、`annotations.json` 和可选掩码。只选当前图像会裁去跨页引用，完整交付请选择整个数据集。
 
 ### 9.4 Codex Plugin 当前 Agent 主导模式（`$question-det`）
 

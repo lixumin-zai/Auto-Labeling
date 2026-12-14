@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Activity,
@@ -67,6 +67,10 @@ import {
 import { AnnotationCanvas } from "./AnnotationCanvas";
 import type { CanvasHandle, SamPoint } from "./AnnotationCanvas";
 import { QuestionDetModal } from "./QuestionDetModal";
+import { QuestionInspector } from "./QuestionInspector";
+import { applyQuestions, editQuestions, questionElements, subsetProject, unpackProject } from "./questions";
+import { validateQuestions } from "./services";
+import type { QuestionSchema } from "./services";
 import {
   COLORS,
   QUERY_GROUPS,
@@ -312,6 +316,8 @@ export default function App() {
     future: [],
   }));
   const { project } = history;
+  const [questionMode, setQuestionMode] = useState(false);
+  const [schema, setSchema] = useState<QuestionSchema>();
   const [ready, setReady] = useState(false);
   const [currentId, setCurrentId] = useState("living-room");
   const [selectedId, setSelectedId] = useState<string | null>("sofa");
@@ -337,6 +343,15 @@ export default function App() {
   const [modal, setModal] = useState<ModalName>(null);
   const [newRegion, setNewRegion] = useState(false);
   const [settings, setSettings] = useState<Settings>(getSettings);
+  useEffect(() => {
+    let active = true;
+    if (questionMode) {
+      requestAPI(settings, "/question-det/schema", undefined, 10000)
+        .then((value) => { if (active) setSchema(value); })
+        .catch(() => { if (active) setSchema(undefined); });
+    }
+    return () => { active = false; };
+  }, [questionMode, settings]);
   const [elementMenu, setElementMenu] = useState<string | null>(null);
   const [imageMenu, setImageMenu] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -412,17 +427,24 @@ export default function App() {
 
   const image =
     project.images.find((i) => i.id === currentId) ?? project.images[0];
-  const selected = image.elements.find((e) => e.id === selectedId);
+  const canvasImage = useMemo(() => questionMode
+    ? { ...image, elements: questionElements(project.questionDocument, image), expressions: [] }
+    : image, [image, project.questionDocument, questionMode]);
+  const selected = canvasImage.elements.find((e) => e.id === selectedId);
   const index = project.images.findIndex((i) => i.id === image.id);
-  const completeCount = project.images.filter(
-    (i) => i.status === "done",
-  ).length;
+  const questionPages = useMemo(() => new Map(
+    project.questionDocument?.pages.map((page) => [page.image_id, page]),
+  ), [project.questionDocument]);
+  const taskStatus = (item: ImageRecord) => questionMode
+    ? questionPages.get(item.id)?.review_status ?? (questionPages.has(item.id) ? "annotating" : "pending")
+    : item.status;
+  const completeCount = project.images.filter((item) => taskStatus(item) === "done").length;
   const pendingCount = project.images.length - completeCount;
   const filteredImages = project.images.filter(
     (i) =>
       i.name.toLowerCase().includes(search.toLowerCase()) &&
       (filter === "all" ||
-        (filter === "pending" ? i.status !== "done" : i.status === "done")),
+        (filter === "pending" ? taskStatus(i) !== "done" : taskStatus(i) === "done")),
   );
   const linkedExpressions = image.expressions.filter((e) =>
     e.elementIds.includes(selectedId ?? ""),
@@ -497,9 +519,10 @@ export default function App() {
               im.height = sample.height;
             }
           });
-          setHistory({ project: saved, past: [], future: [] });
+          setHistory({ project: unpackProject(saved), past: [], future: [] });
+          setQuestionMode(!!saved.questionDocument);
           setCurrentId(saved.images[0].id);
-          setSelectedId(saved.images[0].elements[0]?.id ?? null);
+          setSelectedId(saved.questionDocument ? null : saved.images[0].elements[0]?.id ?? null);
         }
       })
       .catch(() => notify("浏览器存储不可用，请及时导出项目。", true))
@@ -555,9 +578,9 @@ export default function App() {
   }, [project, currentId]);
 
   useEffect(() => {
-    if (selectedId && !image.elements.some((e) => e.id === selectedId))
+    if (selectedId && !selected)
       setSelectedId(null);
-  }, [image, selectedId]);
+  }, [selected, selectedId]);
 
   useEffect(() => {
     if (!runningRefdet) return;
@@ -601,9 +624,7 @@ export default function App() {
       return;
     }
     setCurrentId(id);
-    setSelectedId(
-      project.images.find((i) => i.id === id)?.elements[0]?.id ?? null,
-    );
+    setSelectedId(questionMode ? null : project.images.find((i) => i.id === id)?.elements[0]?.id ?? null);
     setTool("select");
     setNewRegion(false);
     setZoom(1);
@@ -615,6 +636,7 @@ export default function App() {
   }
 
   function useTool(next: Tool) {
+    if (questionMode && !["select", "polygon", "pan"].includes(next)) return;
     setSamMode(null);
     if ((next === "brush" || next === "erase") && !selected) {
       notify("请先选择一个区域元素，再使用画笔或橡皮擦。");
@@ -650,6 +672,15 @@ export default function App() {
 
   function addShapes(shapes: Shape[]) {
     const primary = shapes[0];
+    if (questionMode) {
+      if (primary?.kind !== "polygon") return;
+      const id = uid();
+      commit((draft) => editQuestions(draft, image, id, {}, primary.points, schema));
+      setSelectedId(id);
+      setTool("select");
+      setNewRegion(false);
+      return;
+    }
     const isPoint = primary?.kind === "point";
     const isLine = primary?.kind === "line";
     if (newRegion || !selected || isPoint || isLine) {
@@ -703,6 +734,11 @@ export default function App() {
   }
 
   function deleteElement(id: string) {
+    if (questionMode) {
+      commit((draft) => editQuestions(draft, image, id, null));
+      setSelectedId(null);
+      return;
+    }
     updateImage((i) => ({
       ...i,
       elements: i.elements.filter((e) => e.id !== id),
@@ -819,9 +855,10 @@ export default function App() {
           throw new Error(
             "项目格式无效，请使用 Grounding Studio 导出的 project.json。",
           );
-        commit(() => value);
+        commit(() => unpackProject(value));
+        setQuestionMode(!!value.questionDocument);
         switchImage(value.images[0].id);
-        setSelectedId(value.images[0].elements[0]?.id ?? null);
+        setSelectedId(value.questionDocument ? null : value.images[0].elements[0]?.id ?? null);
         notify(`已导入项目「${value.name}」`);
       } else {
         const imported = await Promise.all(list.map(readImage));
@@ -1492,7 +1529,8 @@ export default function App() {
 
   const visibleQuerySpecs =
     activeQueryFilter === "all"
-      ? QUERY_TYPES
+      ? [...QUERY_TYPES].sort((left, right) =>
+          Number(!!expressionsByType[right.key].length) - Number(!!expressionsByType[left.key].length))
       : QUERY_TYPES.filter((q) => q.key === activeQueryFilter);
 
   // Order linkable elements in expression modal so matching geometry appears first
@@ -1795,7 +1833,7 @@ export default function App() {
 
   return (
     <div
-      className="app-shell"
+      className={`app-shell${sidebarOpen ? "" : " sidebar-closed"}`}
       onClick={() => {
         if (elementMenu) setElementMenu(null);
         if (imageMenu) setImageMenu(false);
@@ -1810,32 +1848,18 @@ export default function App() {
         onChange={(e) => void importFiles(e.target.files)}
       />
       <header className="app-header">
-        <div className="header-brand">
-          <span className="brand-mark" aria-hidden="true">
-            <StudioMark />
-          </span>
-          <button
-            type="button"
-            className="project-trigger"
-            onClick={() => {
-              setProjectName(project.name);
-              setModal("project");
-            }}
-          >
-            <span className="project-name-text">{project.name}</span>
-            <ChevronDown size={14} />
-          </button>
-        </div>
-
+        {!sidebarOpen && <IconButton title="展开图像集" onClick={() => setSidebarOpen(true)}>
+          <Images size={18} />
+        </IconButton>}
         <div className="header-image-bar">
           <div className="header-image-meta">
             <FileImage size={15} className="header-image-icon" />
             <h1 className="header-image-title" title={image.name}>
               {image.name}
             </h1>
-            <span className={`status-pill status-${image.status}`}>
+            <span className={`status-pill status-${taskStatus(image)}`}>
               <i aria-hidden="true" />
-              {statusLabels[image.status]}
+              {statusLabels[taskStatus(image)]}
             </span>
           </div>
           <div className="image-navigation">
@@ -1872,7 +1896,8 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      updateImage((i) => ({
+                      setShowMasks(true);
+                      if (!questionMode) updateImage((i) => ({
                         ...i,
                         elements: i.elements.map((e) => ({
                           ...e,
@@ -1883,17 +1908,14 @@ export default function App() {
                     }}
                   >
                     <Eye size={14} />
-                    显示所有元素
+                    {questionMode ? "显示所有题框" : "显示所有元素"}
                   </button>
                   <button
                     type="button"
                     className="danger"
                     disabled={project.images.length <= 1}
                     onClick={() => {
-                      commit((p) => ({
-                        ...p,
-                        images: p.images.filter((i) => i.id !== image.id),
-                      }));
+                      commit((draft) => subsetProject(draft, draft.images.filter((item) => item.id !== image.id)));
                       setImageMenu(false);
                       notify("图像已移除，可通过撤销恢复。");
                     }}
@@ -1943,31 +1965,16 @@ export default function App() {
           <button
             type="button"
             className="button button-primary"
-            onClick={() => setModal("export")}
+            onClick={() => {
+              if (project.questionDocument) setExportScope("all");
+              setModal("export");
+            }}
           >
             <ArrowUpRight size={15} />
             导出数据集
           </button>
         </div>
-      </header>
-
-      <div className="workspace-body">
-        <nav className="nav-rail" aria-label="主导航">
-          <div className="rail-top">
-            <IconButton
-              title="标注工作台"
-              active={!modal}
-              onClick={() => setModal(null)}
-            >
-              <Scan size={19} />
-            </IconButton>
-            <IconButton
-              title={sidebarOpen ? "收起图像集" : "展开图像集"}
-              onClick={() => setSidebarOpen((s) => !s)}
-              active={sidebarOpen}
-            >
-              <Images size={19} />
-            </IconButton>
+        <nav className="studio-nav" aria-label="工作台设置">
             <IconButton
               title="数据概览"
               active={modal === "overview"}
@@ -1975,8 +1982,6 @@ export default function App() {
             >
               <Database size={18} />
             </IconButton>
-          </div>
-          <div className="rail-bottom">
             <IconButton
               title="快捷键与帮助 (?)"
               active={modal === "help"}
@@ -1991,15 +1996,15 @@ export default function App() {
             >
               <Settings2 size={19} />
             </IconButton>
-          </div>
         </nav>
+      </header>
 
+      <div className="workspace-body">
         {sidebarOpen && (
           <aside className="dataset-sidebar" aria-label="项目图像列表">
-            <div className="dataset-heading">
-              <span>
-                项目图像 <b>{String(project.images.length).padStart(2, "0")}</b>
-              </span>
+            <div className="header-brand">
+              <img src="/favicon.svg" width={23} height={23} alt="" />
+              <strong>Grounding Studio</strong>
               <IconButton
                 title="收起图像集"
                 onClick={() => setSidebarOpen(false)}
@@ -2007,6 +2012,18 @@ export default function App() {
                 <PanelLeftClose size={15} />
               </IconButton>
             </div>
+            <button
+              type="button"
+              className="project-trigger"
+              onClick={() => {
+                setProjectName(project.name);
+                setModal("project");
+              }}
+            >
+              <FolderOpen size={16} />
+              <span className="project-name-text">{project.name}</span>
+              <ChevronDown size={14} />
+            </button>
             <div className="dataset-search">
               <Search size={14} />
               <input
@@ -2078,7 +2095,7 @@ export default function App() {
                         "0",
                       )}
                     </span>
-                    {item.status === "done" && (
+                    {taskStatus(item) === "done" && (
                       <span className="thumbnail-done">
                         <Check size={10} />
                       </span>
@@ -2086,11 +2103,11 @@ export default function App() {
                   </div>
                   <div className="image-card-info">
                     <strong>{item.name}</strong>
-                    <span className={`image-status status-${item.status}`}>
+                    <span className={`image-status status-${taskStatus(item)}`}>
                       <i />
-                      {statusLabels[item.status]}
+                      {statusLabels[taskStatus(item)]}
                       <span className="image-element-count">
-                        {item.expressions.length} Query
+                        {questionMode ? `${questionPages.get(item.id)?.regions.length ?? 0} 题框` : `${item.expressions.length} Query`}
                       </span>
                     </span>
                   </div>
@@ -2153,9 +2170,31 @@ export default function App() {
         )}
 
         <main className="annotation-workspace">
+          <div className="task-strip">
+            <div className="task-switch" role="group" aria-label="标注任务">
+              {[false, true].map((isQuestion) => (
+                <button key={String(isQuestion)} type="button" aria-pressed={questionMode === isQuestion}
+                  disabled={runningRefdet || predicting}
+                  onClick={() => {
+                    if (questionMode === isQuestion) return;
+                    switchImage(image.id);
+                    setSelectedId(null);
+                    setQuestionMode(isQuestion);
+                  }}>
+                  {isQuestion ? <Layers size={15} /> : <Scan size={15} />}
+                  {isQuestion ? "试卷框题" : "指代标注"}
+                </button>
+              ))}
+            </div>
+            <span>{questionMode ? `${project.questionDocument?.pages.length ?? 0} 页 · ${project.questionDocument?.relations.length ?? 0} 条关系` : `${image.elements.length} 个图元 · ${image.expressions.length} 条 Query`}</span>
+            <button className="button button-primary" disabled={predicting} onClick={() => {
+              if (!questionMode && !runningRefdet) resetLiveHarness();
+              setModal(questionMode ? "question-det" : "refdet");
+            }}><Wand2 size={15} />{questionMode ? "自动框题" : "自动标注"}</button>
+          </div>
           <div className="editor-toolbar">
             <div className="tools" role="toolbar" aria-label="绘图工具">
-              {toolItems.map((item) => (
+              {toolItems.filter((item) => !questionMode || ["select", "polygon", "pan"].includes(item.id)).map((item) => (
                 <button
                   type="button"
                   key={item.id}
@@ -2188,7 +2227,7 @@ export default function App() {
                 <Redo2 size={16} />
               </IconButton>
               <span className="toolbar-separator" aria-hidden="true" />
-              <button
+              {!questionMode && <button
                 type="button"
                 className={`sam-button ${samMode ? "selected" : ""}`}
                 aria-pressed={!!samMode}
@@ -2201,28 +2240,7 @@ export default function App() {
               >
                 <Sparkles size={14} />
                 <span>SAM</span>
-              </button>
-              <button
-                type="button"
-                className="refdet-button"
-                onClick={() => {
-                  if (!runningRefdet) resetLiveHarness();
-                  setModal("refdet");
-                }}
-                title="运行闭环 Agent 自动标注（实时可视化多轮工具调用、裁图放大、SAM2/几何代码与看图自检）"
-              >
-                <Wand2 size={14} />
-                <span>自动标注</span>
-              </button>
-              <button
-                type="button"
-                className="refdet-button qdet-toolbar-button"
-                onClick={() => setModal("question-det")}
-                title="多页题目框选自动标注（跨页、跨栏、分离配图、公共题干、小题与手写细粒度多边形拆分与关系绑定）"
-              >
-                <Layers size={14} />
-                <span>多页题框</span>
-              </button>
+              </button>}
             </div>
           </div>
 
@@ -2320,9 +2338,7 @@ export default function App() {
                   <button
                     type="button"
                     className={!newRegion ? "option-selected" : ""}
-                    disabled={
-                      !selected || getElementGeometry(selected).kind !== "region"
-                    }
+                    disabled={questionMode || !selected || getElementGeometry(selected).kind !== "region"}
                     onClick={() => setNewRegion(false)}
                   >
                     追加区域
@@ -2378,7 +2394,7 @@ export default function App() {
                 </>
               ) : (
                 <span className="option-tip">
-                  {selected
+                  {questionMode ? "按 2 新建题框，拖动节点微调，Shift 加点，Alt 删点" : selected
                     ? "拖动节点微调轮廓 / 点 / 线；Shift 加点，Alt 删点"
                     : "按 2 画区域、3 标点、4 画线，或使用 RefDet 自动预标注"}
                 </span>
@@ -2408,8 +2424,10 @@ export default function App() {
           )}
 
           <AnnotationCanvas
+            key={questionMode ? "questions" : "grounding"}
             ref={canvasRef}
-            image={image}
+            image={canvasImage}
+            questionMode={questionMode}
             selectedId={selectedId}
             tool={tool}
             lineKind={lineKind}
@@ -2419,8 +2437,9 @@ export default function App() {
             brushSize={brushSize}
             onSelect={setSelectedId}
             onShape={addShape}
-            onEdit={(id, shapes) =>
-              updateImage((i) => ({
+            onEdit={(id, shapes) => questionMode
+              ? commit((draft) => editQuestions(draft, image, id, {}, shapes[0].points))
+              : updateImage((i) => ({
                 ...i,
                 status: "annotating",
                 elements: i.elements.map((e) =>
@@ -2452,8 +2471,8 @@ export default function App() {
               <span className="status-divider" aria-hidden="true" />
               <span>
                 <Layers size={13} />
-                {image.elements.filter((e) => e.visible).length} /{" "}
-                {image.elements.length} 图元可见
+                {showMasks ? canvasImage.elements.filter((element) => element.visible).length : 0} /{" "}
+                {canvasImage.elements.length} {questionMode ? "题框" : "图元"}可见
               </span>
               {(image.cost || totalProjectCost > 0) && (
                 <>
@@ -2532,7 +2551,24 @@ export default function App() {
           </div>
         </main>
 
-        <aside className="annotation-sidebar" aria-label="Query 与图元检查器">
+        {questionMode ? <QuestionInspector
+          document={project.questionDocument} schema={schema} settings={settings}
+          imageId={image.id} selectedId={selectedId}
+          onSelect={(imageId, regionId) => {
+            if (image.id !== imageId) switchImage(imageId);
+            setSelectedId(regionId);
+          }}
+          onEdit={(id, change) => {
+            if (!change) deleteElement(id);
+            else commit((draft) => editQuestions(draft, image, id, change));
+          }}
+          onDraw={() => startGeometry("polygon")}
+          onComplete={() => commit((draft) => {
+            const page = draft.questionDocument?.pages.find((item) => item.image_id === image.id);
+            if (page) page.review_status = page.review_status === "done" ? "annotating" : "done";
+            return draft;
+          })}
+        /> : <aside className="annotation-sidebar" aria-label="Query 与图元检查器">
           <div className="annotation-tabs">
             <button
               type="button"
@@ -2651,11 +2687,8 @@ export default function App() {
                       </button>
                     )}
                   </div>
-                  {QUERY_GROUPS.map((group) => (
-                    <div key={group.key} className="query-family-row">
-                      <span className="query-family-label">{group.label}</span>
-                      <div className="query-chip-grid">
-                        {QUERY_TYPES.filter((q) => q.group === group.key).map(
+                  <div className="query-chip-grid">
+                        {QUERY_TYPES.map(
                           (spec) => {
                             const Icon = queryIcons[spec.key];
                             const count = expressionsByType[spec.key].length;
@@ -2674,14 +2707,12 @@ export default function App() {
                               >
                                 <Icon size={12} />
                                 <span>{spec.label}</span>
-                                <b>{count}</b>
+                                {count > 0 && <b>{count}</b>}
                               </button>
                             );
                           },
                         )}
-                      </div>
-                    </div>
-                  ))}
+                  </div>
                 </div>
 
                 <div className="query-sections">
@@ -3062,7 +3093,7 @@ export default function App() {
               <ChevronRight size={14} />
             </button>
           </div>
-        </aside>
+        </aside>}
       </div>
 
       {toast && (
@@ -3110,7 +3141,7 @@ export default function App() {
                     overview: "项目数据概览",
                     project: "项目设置",
                     refdet: "闭环 Agent 自动标注（Pi-Style Loop）",
-                    "question-det": "多页题目框选自动标注（Question Detection v1.0）",
+                    "question-det": "试卷自动框题",
                   }[modal]
                 }
               </h2>
@@ -3329,22 +3360,29 @@ export default function App() {
             {modal === "question-det" && (
               <QuestionDetModal
                 project={project}
+                schema={schema}
                 settings={settings}
                 modelCatalog={modelCatalog}
                 defaultModel={selectedModel || settings.refdetModel || modelCatalog.default_model}
                 onApplyProject={(nextProject) => {
-                  if (!validateProject(nextProject)) {
+                  if (!validateProject(nextProject) || !nextProject.questionDocument) {
                     notify("导出的多页题目项目格式校验失败", true);
                     return;
                   }
-                  commit(() => nextProject);
+                  try {
+                    const merged = applyQuestions(project, nextProject);
+                    commit(() => merged);
+                  } catch (error) {
+                    notify(error instanceof Error ? error.message : "合并失败", true);
+                    return;
+                  }
                   switchImage(nextProject.images[0].id);
-                  setSelectedId(nextProject.images[0].elements[0]?.id ?? null);
+                  setSelectedId(null);
+                  setModal(null);
                   notify(
-                    `已应用多页题目标注「${nextProject.name}」（共 ${nextProject.images.length} 页，可在画布继续微调多边形）`,
+                    `已应用 ${nextProject.images.length} 页题框，可在画布微调`,
                   );
                 }}
-                onClose={() => setModal(null)}
                 notify={notify}
               />
             )}
@@ -4256,7 +4294,7 @@ export default function App() {
             {modal === "export" && (
               <>
                 <p className="modal-description">
-                  导出完整图元（区域 / 文本 / 点 / 线）、10 类 Query 表达及多对多关联。
+                  {project.questionDocument ? "项目保留两个任务。ZIP 会先校验题框并包含 questions.json，跨页关系需整组导出。" : "导出完整图元（区域 / 文本 / 点 / 线）、10 类 Query 表达及多对多关联。"}
                 </p>
                 <label className="form-label">导出范围</label>
                 <div className="scope-options">
@@ -4287,7 +4325,7 @@ export default function App() {
                     onClick={() => setExportFormat("zip")}
                   >
                     <FolderOpen size={21} />
-                    <strong>RefSeg / RefDet 数据集</strong>
+                    <strong>{project.questionDocument ? "双任务数据集" : "RefSeg / RefDet 数据集"}</strong>
                     <span>ZIP · 标注 + 图像 + Mask</span>
                     {exportFormat === "zip" && <Check size={15} />}
                   </button>
@@ -4344,10 +4382,14 @@ export default function App() {
                       setExporting(true);
                       setExportProgress(0);
                       try {
+                        let data = exportScope === "all" ? project : subsetProject(project, [image]);
+                        if (data.questionDocument && exportFormat === "zip") {
+                          const checked = await validateQuestions(settings, data.questionDocument);
+                          if (!checked.validation.passed) throw new Error("题框校验未通过，请在试卷框题中查看问题，或导出 JSON 草稿。");
+                          data = { ...data, questionDocument: checked.document };
+                        }
                         await exportProject(
-                          exportScope === "all"
-                            ? project
-                            : { ...project, images: [image] },
+                          data,
                           exportFormat,
                           includeMasks,
                           setExportProgress,
@@ -4569,9 +4611,10 @@ export default function App() {
                       const value = await requestAPI(settingsDraft, "/project");
                       if (!validateProject(value))
                         throw new Error("远端没有有效项目");
-                      commit(() => value);
-                      setCurrentId(value.images[0].id);
-                      setSelectedId(value.images[0].elements[0]?.id ?? null);
+                      commit(() => unpackProject(value));
+                      setQuestionMode(!!value.questionDocument);
+                      switchImage(value.images[0].id);
+                      setSelectedId(value.questionDocument ? null : value.images[0].elements[0]?.id ?? null);
                       setModal(null);
                       notify("已载入后端项目，原项目可通过撤销恢复。");
                     } catch (error) {
@@ -4729,9 +4772,9 @@ export default function App() {
                           {item.description?.trim() ? " · 已存图述" : ""}
                         </small>
                       </span>
-                      <span className={`status-pill status-${item.status}`}>
+                      <span className={`status-pill status-${taskStatus(item)}`}>
                         <i aria-hidden="true" />
-                        {statusLabels[item.status]}
+                        {statusLabels[taskStatus(item)]}
                       </span>
                       <ChevronRight size={14} />
                     </button>
@@ -4794,22 +4837,6 @@ export default function App() {
         </div>
       )}
     </div>
-  );
-}
-
-function StudioMark() {
-  return (
-    <svg width="24" height="24" viewBox="0 0 40 40" fill="none">
-      <rect width="40" height="40" rx="10" fill="currentColor" />
-      <path
-        d="M26 12H16a4 4 0 0 0-4 4v9m3 3h9a4 4 0 0 0 4-4v-8M20 20h8v8"
-        stroke="#ffffff"
-        strokeWidth="2.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle cx="12" cy="28" r="2.3" fill="#8ce8de" />
-    </svg>
   );
 }
 

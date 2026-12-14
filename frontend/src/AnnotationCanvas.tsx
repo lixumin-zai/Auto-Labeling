@@ -33,6 +33,7 @@ export type CanvasHandle = {
 export type SamPoint = Point & { label: 0 | 1 };
 type Props = {
   image: ImageRecord;
+  questionMode?: boolean;
   selectedId: string | null;
   tool: Tool;
   lineKind: LineKind;
@@ -56,6 +57,7 @@ export const AnnotationCanvas = forwardRef<CanvasHandle, Props>(
   function AnnotationCanvas(props, ref) {
     const {
       image,
+      questionMode,
       selectedId,
       tool,
       lineKind,
@@ -563,7 +565,7 @@ export const AnnotationCanvas = forwardRef<CanvasHandle, Props>(
                     : lineKind === "path"
                       ? "曲线路径标注"
                       : "线段标注"
-                  : "像素标注"}
+                  : questionMode ? "题框标注" : "像素标注"}
           </span>
         </div>
         <div
@@ -594,7 +596,8 @@ export const AnnotationCanvas = forwardRef<CanvasHandle, Props>(
                       ? editPreview.shapes
                       : element.shapes;
                   const anchor = getAnchorPoint(shapes);
-                  const labelWidth = measureLabelWidth(element.name);
+                  const labelWidth = measureLabelWidth(element.name) - (questionMode ? 28 : 0);
+                  const labelHeight = questionMode ? 17 : 24;
                   const isSelected = element.id === selectedId;
                   const selectedTextColor = isLightColor(element.color)
                     ? "#14191f"
@@ -724,11 +727,11 @@ export const AnnotationCanvas = forwardRef<CanvasHandle, Props>(
                       <g
                         className={`mask-label ${isSelected ? "is-selected" : ""}`}
                         data-element-id={element.id}
-                        transform={`translate(${Math.max(4, Math.min(anchor.x, image.width - (labelWidth + 6) / scale))},${Math.max(4, anchor.y - 30 / scale)}) scale(${1 / scale})`}
+                        transform={`translate(${Math.max(4, Math.min(anchor.x, image.width - (labelWidth + 6) / scale))},${Math.max(4, anchor.y - (labelHeight + 5) / scale)}) scale(${1 / scale})`}
                       >
                         <rect
                           width={labelWidth}
-                          height="24"
+                          height={labelHeight}
                           rx="5"
                           fill={isSelected ? element.color : "#14191f"}
                           fillOpacity={isSelected ? 0.96 : 0.86}
@@ -736,7 +739,7 @@ export const AnnotationCanvas = forwardRef<CanvasHandle, Props>(
                           strokeOpacity={isSelected ? 0.5 : 0.7}
                           strokeWidth="1"
                         />
-                        {!isSelected && (
+                        {!questionMode && !isSelected && (
                           <rect
                             x="4"
                             y="4"
@@ -747,7 +750,7 @@ export const AnnotationCanvas = forwardRef<CanvasHandle, Props>(
                             fillOpacity="0.22"
                           />
                         )}
-                        <text
+                        {!questionMode && <text
                           x={isSelected ? "9" : "14"}
                           y="15.5"
                           textAnchor={isSelected ? "start" : "middle"}
@@ -757,10 +760,10 @@ export const AnnotationCanvas = forwardRef<CanvasHandle, Props>(
                           fill={isSelected ? selectedTextColor : element.color}
                         >
                           {String(index + 1).padStart(2, "0")}
-                        </text>
+                        </text>}
                         <text
-                          x="30"
-                          y="15.5"
+                          x={questionMode ? 6 : 30}
+                          y={questionMode ? 12 : 15.5}
                           fontSize="11"
                           fontWeight="500"
                           fill={isSelected ? selectedTextColor : "#f2f5f7"}

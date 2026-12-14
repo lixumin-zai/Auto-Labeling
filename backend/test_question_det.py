@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,7 +19,9 @@ from question_det import (
     QuestionDetPolicy,
     RegionAnnotation,
     RelationEdge,
+    apply_stage2_patches,
     build_25_scenario_simulation_suite,
+    build_stage1_system_prompt,
     get_question_det_schema,
     normalize_document,
     render_overview_grid_pil,
@@ -30,6 +33,46 @@ from refdet import RefDetAgent, TokenUsage
 
 
 class QuestionDetSimulationAndValidatorTests(unittest.TestCase):
+    def test_policy_and_region_integrity(self):
+        prompt = build_stage1_system_prompt(QuestionDetPolicy(split_cloze_items=False, split_shared_materials=False))
+        self.assertIn("不逐空拆分", prompt)
+        self.assertIn("不额外拆出公共图文", prompt)
+        self.assertNotIn("parent_local_id", prompt)
+        _, doc = build_25_scenario_simulation_suite()
+        first, second = doc.pages[:2]
+        first.regions[0].region_id = second.regions[0].region_id
+        first.regions[0].parent_bind_id = "missing"
+        first.layout_type = "non_question"
+        doc.relations[0].target_region_id = "invalid"
+        second.image_id = first.image_id
+        report = validate_question_document(normalize_document(doc))
+        self.assertTrue({"INVALID_REGION_ID", "INVALID_PARENT", "INVALID_RELATION_REGION",
+                         "NON_QUESTION_REGIONS", "INVALID_PAGE_SEQUENCE"}.issubset(
+            {issue.code for issue in report.issues}))
+
+    def test_cross_page_region_endpoints_and_stable_numbering(self):
+        _, doc = build_25_scenario_simulation_suite()
+        parts = [region for page in doc.pages for region in page.regions if region.bind_id == "bind_cp_q8"]
+        first, last = parts[0], parts[-1]
+        first.q_label = "Q8-42"
+        doc.relations.insert(0, RelationEdge(
+            relation_id="cross", type="continuation_of", source_bind_id=first.bind_id,
+            target_bind_id=last.bind_id, source_region_id=first.region_id, target_region_id=last.region_id,
+        ))
+        normalize_document(doc)
+        self.assertTrue(doc.relations[0].cross_page)
+        self.assertEqual(first.q_label, f"Q8-{first.part_index}")
+        self.assertEqual(normalize_document(doc.model_copy(deep=True)), doc)
+
+    def test_repairs_do_not_reuse_existing_region_ids(self):
+        _, doc = build_25_scenario_simulation_suite()
+        page = doc.pages[0]
+        removed = page.regions[2].region_id
+        apply_stage2_patches(doc, 0, [{"op": "delete", "region_id": removed}])
+        apply_stage2_patches(doc, 0, [{"op": "add", "region": {"bbox": [10, 10, 100, 100]}}])
+        self.assertEqual(len({region.region_id for region in page.regions}), len(page.regions))
+        self.assertFalse(any(removed in (edge.source_region_id, edge.target_region_id) for edge in doc.relations))
+
     def test_schema_exposes_13_categories_8_relations_7_completeness(self):
         schema = get_question_det_schema()
         self.assertEqual(schema["schema_version"], "1.0")
@@ -401,6 +444,31 @@ class QuestionDetFiveStagePipelineTests(unittest.TestCase):
 class QuestionDetAPIEndpointTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(api_main.app)
+
+    def test_mixed_project_round_trip_and_page_identity(self):
+        images, document = build_25_scenario_simulation_suite()
+        project = to_studio_project(document, images, status="done")
+        self.assertTrue(project["questionProjection"])
+        project["questionProjection"] = False
+        for image in project["images"]:
+            image.update(elements=[], expressions=[])
+        project["images"][0]["expressions"].append({
+            "id": "negative", "text": "不存在的目标", "category": "no_target", "elementIds": [],
+        })
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "GROUNDING_DATABASE": str(Path(folder) / "mixed.sqlite3"),
+        }):
+            self.assertEqual(self.client.put("/api/project", json=project).status_code, 200)
+            saved = self.client.get("/api/project").json()
+            self.assertEqual(saved["questionDocument"], project["questionDocument"])
+            self.assertEqual(saved["images"][0]["expressions"], project["images"][0]["expressions"])
+            project["images"][0]["width"] += 1
+            self.assertEqual(self.client.put("/api/project", json=project).status_code, 422)
+        page = {"id": "duplicate", "image": images[0].data_url}
+        with patch.object(api_main, "_build_question_det_runtime") as runtime:
+            response = self.client.post("/api/question-det/auto-label/stream", json={"pages": [page, page]})
+            runtime.assert_not_called()
+        self.assertEqual(response.status_code, 422)
 
     def test_schema_and_simulation_and_validate_endpoints(self):
         r_schema = self.client.get("/api/question-det/schema")

@@ -152,11 +152,20 @@ class Project(BaseModel):
     version: Literal[1]
     name: str = Field(min_length=1, max_length=60)
     images: list[ImageRecord] = Field(min_length=1)
+    questionDocument: QuestionDetectionDocument | None = None
+    questionProjection: bool = False
 
     @model_validator(mode="after")
     def unique_images(self):
         if len({image.id for image in self.images}) != len(self.images):
             raise ValueError("Duplicate image IDs")
+        if self.questionProjection and not self.questionDocument:
+            raise ValueError("题框投影缺少原始文档")
+        if self.questionDocument:
+            sizes = {image.id: (image.width, image.height) for image in self.images}
+            for index, page in enumerate(self.questionDocument.pages):
+                if page.page_index != index or sizes.pop(page.image_id, None) != (page.width, page.height):
+                    raise ValueError("题框文档页序、图像 ID 或尺寸与项目不符")
         return self
 
 
@@ -246,6 +255,13 @@ class QuestionDetAPIRequest(BaseModel):
     api_key: str | None = None
     model: str | None = None
 
+    @model_validator(mode="after")
+    def unique_pages(self):
+        ids = {page.id or f"qdet-page-{index:02d}" for index, page in enumerate(self.pages)}
+        if len(ids) != len(self.pages):
+            raise ValueError("框题序列的图片 ID 不能重复")
+        return self
+
 
 class QuestionDetValidateRequest(BaseModel):
     document: QuestionDetectionDocument
@@ -327,34 +343,6 @@ class HarnessRequest(BaseModel):
         if self.image_width * self.image_height > 48_000_000:
             raise ValueError("Image exceeds 48 megapixels")
         return self
-
-
-class QuestionDetPageInput(BaseModel):
-    id: str | None = None
-    name: str = Field(default="page.jpg", max_length=200)
-    image: str = Field(max_length=90_000_000, pattern=r"^data:image/(png|jpeg|webp|gif);base64,")
-    image_width: int | None = Field(default=None, gt=0)
-    image_height: int | None = Field(default=None, gt=0)
-
-
-class QuestionDetAPIRequest(BaseModel):
-    document_name: str = Field(default="多页题目框选文档", max_length=120)
-    pages: list[QuestionDetPageInput] = Field(min_length=1, max_length=40)
-    policy: QuestionDetPolicy = Field(default_factory=QuestionDetPolicy)
-    extra_instruction: str = Field(default="", max_length=2000)
-    max_repair_turns: int = Field(default=1, ge=0, le=3)
-    concurrency: int = Field(default=2, ge=1, le=6)
-    max_cost_cny: float = Field(default=3.0, ge=0.05, le=100.0)
-    always_verify_page_boundaries: bool = False
-    base_url: str | None = None
-    api_key: str | None = None
-    model: str | None = None
-
-
-class QuestionDetValidateRequest(BaseModel):
-    document: QuestionDetectionDocument
-    pages: list[QuestionDetPageInput] = Field(default_factory=list)
-    render_previews: bool = False
 
 
 @contextmanager
@@ -806,10 +794,17 @@ async def question_det_validate(request: QuestionDetValidateRequest):
     overview_fine = None
     studio_project = None
     if request.pages:
+        if len(request.pages) != len(doc.pages) or any(
+            page.page_index != index or (source.id and source.id != page.image_id)
+            for index, (source, page) in enumerate(zip(request.pages, doc.pages))
+        ):
+            raise HTTPException(422, "原图与题框文档的页数或顺序不一致")
         images = [
             await ingest_image(p.image, width=p.image_width, height=p.image_height, name=p.name)
             for p in request.pages
         ]
+        if any((src.width, src.height) != (page.width, page.height) for src, page in zip(images, doc.pages)):
+            raise HTTPException(422, "原图与题框文档尺寸不一致")
         if request.render_previews:
             m_im = render_overview_grid_pil(images, doc, mode="macro")
             f_im = render_overview_grid_pil(images, doc, mode="fine")
