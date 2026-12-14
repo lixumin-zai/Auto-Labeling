@@ -27,6 +27,7 @@ import { loadLocalProject, saveLocalProject } from "../../utils/localStore";
 import { projectForTask } from "../../utils/project";
 import { ExpressionModal } from "./ExpressionModal";
 import { GroundingInspector } from "./GroundingInspector";
+import { useAnnotationLink } from "../../components/useAnnotationLink";
 import { GroundingRunModal } from "./GroundingRunModal";
 import { GroundingSidebar } from "./GroundingSidebar";
 
@@ -69,6 +70,7 @@ export function GroundingWorkspace({
   const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
   const [selectedExpressionId, setSelectedExpressionId] = useState<string | null>(null);
   const [tool, setTool] = useState<GroundingTool>("select");
+  const link = useAnnotationLink(currentImageId ?? undefined, tool);
   const [exprModal, setExprModal] = useState<{ open: boolean; editing: Expression | null }>({
     open: false,
     editing: null,
@@ -444,6 +446,7 @@ export function GroundingWorkspace({
       />
 
       <AnnotationCanvas
+        link={link}
         mode="grounding"
         image={currentImage}
         tool={tool}
@@ -451,6 +454,7 @@ export function GroundingWorkspace({
         selectedId={selectedElementId}
         highlightedIds={highlightedIds}
         onSelectId={(id) => {
+          link.setCanvasPick(id ? { id } : null);
           setSelectedElementId(id);
           setSelectedExpressionId(null);
         }}
@@ -541,6 +545,7 @@ export function GroundingWorkspace({
       />
 
       <GroundingInspector
+        link={link}
         image={currentImage}
         selectedElementId={selectedElementId}
         selectedExpressionId={selectedExpressionId}

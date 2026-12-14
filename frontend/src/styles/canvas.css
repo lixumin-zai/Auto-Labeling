@@ -1,10 +1,13 @@
 .stage-container {
+  container-type: inline-size;
   position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   background: var(--bg-canvas);
+  background-image: radial-gradient(#0001 0.8px, transparent 1px);
+  background-size: 16px 16px;
   overflow: hidden;
   user-select: none;
 }
@@ -17,6 +20,10 @@
 
 /* Single Clean Floating Toolbar (Layer 2) */
 .floating-toolbar {
+  width: max-content;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  white-space: nowrap;
   position: absolute;
   top: 12px;
   left: 50%;
@@ -32,6 +39,15 @@
   border: 1px solid rgba(15, 23, 42, 0.09);
   box-shadow: var(--shadow-md);
   max-width: calc(100% - 24px);
+}
+
+@container (max-width: 800px) {
+  .floating-toolbar .tool-btn:not(.active) span { display: none; }
+}
+
+@container (max-width: 550px) {
+  .floating-toolbar .tool-btn { padding: 0 5px; }
+  .floating-toolbar .tool-btn span { display: none; }
 }
 
 .tool-sep {

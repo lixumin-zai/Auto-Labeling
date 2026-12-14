@@ -1,8 +1,11 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowLeft,
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   GitBranch,
   Layers,
   Plus,
@@ -18,8 +21,13 @@ import type {
   QuestionSchema,
 } from "../../types/questionDet";
 import { LAYOUT_LABELS } from "../../types/questionDet";
+import type { ImageRecord } from "../../types/grounding";
+import { TargetPreview } from "../../components/TargetPreview";
+import type { AnnotationLink } from "../../components/useAnnotationLink";
 
 type Props = {
+  link: AnnotationLink;
+  image: ImageRecord | null;
   document: QuestionDetDocument | null;
   page: QuestionDetPageAnnotation | null;
   schema: QuestionSchema;
@@ -48,6 +56,8 @@ type Props = {
 };
 
 export function QuestionInspector({
+  link,
+  image,
   document,
   page,
   schema,
@@ -66,6 +76,14 @@ export function QuestionInspector({
   const [tab, setTab] = useState<"regions" | "relations" | "validate">("regions");
   const [catFilter, setCatFilter] = useState<string>("all");
   const [pixelAudit, setPixelAudit] = useState(true);
+
+  useEffect(() => {
+    if (link.canvasPick) {
+      setTab("regions");
+      setCatFilter("all");
+      link.setCanvasPick(null);
+    }
+  }, [link.canvasPick, link.setCanvasPick]);
 
   // Add relation form state
   const [relSource, setRelSource] = useState("");
@@ -101,12 +119,15 @@ export function QuestionInspector({
   }, [allRegions]);
 
   const pageRegions = page?.regions ?? [];
+  const categories = Array.from(new Set(pageRegions.map((region) => region.category)));
   const filteredRegions =
-    catFilter === "all"
+    catFilter === "all" || !categories.includes(catFilter)
       ? pageRegions
       : pageRegions.filter((r) => r.category === catFilter);
 
   const selectedRegion = pageRegions.find((r) => r.region_id === selectedRegionId) ?? null;
+  const sequence = selectedRegion && filteredRegions.includes(selectedRegion) ? filteredRegions : pageRegions;
+  const position = sequence.findIndex((region) => region.region_id === selectedRegionId);
 
   // Linked regions on OTHER pages sharing same bind_id
   const siblingRegions = useMemo(() => {
@@ -174,8 +195,8 @@ export function QuestionInspector({
 
       {/* TAB 1: Current Page Meta & Regions */}
       {tab === "regions" && (
-        <div className="panel-scroll">
-          {page && (
+        <div className="panel-scroll" key={selectedRegion?.region_id ?? "list"}>
+          {page && !selectedRegion && (
             <div className="card-box" style={{ background: "var(--bg-subtle)" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
                 <span style={{ fontWeight: 600, fontSize: 12 }}>
@@ -196,6 +217,8 @@ export function QuestionInspector({
                   <option value="done">已审完</option>
                 </select>
               </div>
+              <details>
+                <summary>页码与版面 · {LAYOUT_LABELS[page.layout_type] ?? page.layout_type}</summary>
               <div className="form-grid">
                 <div>
                   <label className="field-label">印刷页码</label>
@@ -223,12 +246,21 @@ export function QuestionInspector({
                   </select>
                 </div>
               </div>
+              </details>
             </div>
           )}
 
           {/* Selected Region Full Editor */}
           {selectedRegion && (
-            <div className="card-box selected">
+            <div className="region-editor">
+              <div className="region-navigation">
+                <button className="btn btn-ghost" type="button" onClick={() => onSelectRegion(null)}>
+                  <ArrowLeft size={15} /> 返回题框列表
+                </button>
+                <button className="btn btn-icon" title="上一题框" disabled={position <= 0} onClick={() => onSelectRegion(sequence[position - 1].region_id)}><ChevronLeft size={15} /></button>
+                <span>{position + 1} / {sequence.length}</span>
+                <button className="btn btn-icon" title="下一题框" disabled={position >= sequence.length - 1} onClick={() => onSelectRegion(sequence[position + 1].region_id)}><ChevronRight size={15} /></button>
+              </div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <span
@@ -240,7 +272,7 @@ export function QuestionInspector({
                     }}
                   />
                   <strong style={{ fontSize: 13 }}>{selectedRegion.q_label}</strong>
-                  <span className="badge">{selectedRegion.region_id}</span>
+
                 </div>
                 <button
                   type="button"
@@ -254,7 +286,7 @@ export function QuestionInspector({
 
               <div className="form-grid" style={{ marginBottom: 8 }}>
                 <div>
-                  <label className="field-label">展示题号 (q_label)</label>
+                  <label className="field-label">展示题号</label>
                   <input
                     className="input mono"
                     value={selectedRegion.q_label}
@@ -277,7 +309,7 @@ export function QuestionInspector({
               </div>
 
               <div style={{ marginBottom: 8 }}>
-                <label className="field-label">细粒度类别（13 类）</label>
+                <label className="field-label">题框类别</label>
                 <select
                   className="select"
                   value={selectedRegion.category}
@@ -285,46 +317,14 @@ export function QuestionInspector({
                 >
                   {schema.categories.map((c) => (
                     <option key={c.key} value={c.key}>
-                      {c.label} ({c.key})
+                      {c.label}
                     </option>
                   ))}
                 </select>
               </div>
 
-              <div className="form-grid" style={{ marginBottom: 8 }}>
-                <div>
-                  <label className="field-label">绑定键 (bind_id)</label>
-                  <input
-                    className="input mono"
-                    value={selectedRegion.bind_id}
-                    onChange={(e) => onUpdateRegion(selectedRegion.region_id, { bind_id: e.target.value })}
-                  />
-                </div>
-                <div>
-                  <label className="field-label">归属父级 (parent_bind_id)</label>
-                  <select
-                    className="select"
-                    value={selectedRegion.parent_bind_id ?? ""}
-                    onChange={(e) =>
-                      onUpdateRegion(selectedRegion.region_id, {
-                        parent_bind_id: e.target.value || null,
-                      })
-                    }
-                  >
-                    <option value="">（无父级）</option>
-                    {uniqueBindOptions
-                      .filter((o) => o.bind_id !== selectedRegion.bind_id)
-                      .map((o) => (
-                        <option key={o.bind_id} value={o.bind_id}>
-                          P{o.page_index + 1} · {o.q_label} ({o.bind_id})
-                        </option>
-                      ))}
-                  </select>
-                </div>
-              </div>
-
               <div style={{ marginBottom: 8 }}>
-                <label className="field-label">完整度状态（7 类）</label>
+                <label className="field-label">完整度</label>
                 <select
                   className="select"
                   value={selectedRegion.completeness}
@@ -342,7 +342,7 @@ export function QuestionInspector({
                 selectedRegion.category === "shared_figure" ||
                 selectedRegion.figure_caption) && (
                 <div style={{ marginBottom: 8 }}>
-                  <label className="field-label">图题注 (figure_caption)</label>
+                  <label className="field-label">图题注</label>
                   <input
                     className="input"
                     value={selectedRegion.figure_caption ?? ""}
@@ -372,6 +372,42 @@ export function QuestionInspector({
                 </div>
               )}
 
+              <details>
+                <summary>绑定与层级</summary>
+                <p className="mono">题框编号 · {selectedRegion.region_id}</p>
+              <div className="form-grid" style={{ marginBottom: 8 }}>
+                <div>
+                  <label className="field-label">绑定编号</label>
+                  <input
+                    className="input mono"
+                    value={selectedRegion.bind_id}
+                    onChange={(e) => onUpdateRegion(selectedRegion.region_id, { bind_id: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="field-label">所属上级</label>
+                  <select
+                    className="select"
+                    value={selectedRegion.parent_bind_id ?? ""}
+                    onChange={(e) =>
+                      onUpdateRegion(selectedRegion.region_id, {
+                        parent_bind_id: e.target.value || null,
+                      })
+                    }
+                  >
+                    <option value="">（无父级）</option>
+                    {uniqueBindOptions
+                      .filter((o) => o.bind_id !== selectedRegion.bind_id)
+                      .map((o) => (
+                        <option key={o.bind_id} value={o.bind_id}>
+                          P{o.page_index + 1} · {o.q_label} ({o.bind_id})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+
+              </details>
               {siblingRegions.length > 0 && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 6 }}>
                   <span style={{ fontSize: 11, color: "var(--text-muted)" }}>同实体片段：</span>
@@ -382,7 +418,7 @@ export function QuestionInspector({
                       className="btn btn-sm btn-soft"
                       onClick={() => onJumpToPageRegion(s.page_index, s.region_id)}
                     >
-                      跳至 P{s.page_index + 1} · {s.region_id}
+                      第 {s.page_index + 1} 页 · {s.q_label}
                     </button>
                   ))}
                 </div>
@@ -390,62 +426,39 @@ export function QuestionInspector({
             </div>
           )}
 
-          {/* Category filter pills */}
-          {pageRegions.length > 0 && (
-            <div className="filter-pills" style={{ marginBottom: 8 }}>
-              <button
-                type="button"
-                className={`filter-pill ${catFilter === "all" ? "active" : ""}`}
-                onClick={() => setCatFilter("all")}
-              >
-                全部 ({pageRegions.length})
-              </button>
-              {Array.from(new Set(pageRegions.map((r) => r.category))).map((cat) => (
+          {!selectedRegion && (
+            <>
+              <div className="list-heading">
+                <strong>本页题框</strong>
+                <select className="select" aria-label="筛选题框类别" value={categories.includes(catFilter) ? catFilter : "all"} onChange={(event) => setCatFilter(event.target.value)}>
+                  <option value="all">全部类别</option>
+                  {categories.map((category) => <option key={category} value={category}>{catLabel(category)}</option>)}
+                </select>
+              </div>
+              {!pageRegions.length && <div className="empty-state">本页暂无题框，使用多边形工具绘制或选择整套自动框题。</div>}
+              {filteredRegions.map((region) => (
                 <button
-                  key={cat}
+                  key={region.region_id}
                   type="button"
-                  className={`filter-pill ${catFilter === cat ? "active" : ""}`}
-                  onClick={() => setCatFilter(cat)}
+                  className="result-row"
+                  {...link.cardEvents([region.region_id])}
+                  data-linked={link.canvasHover === region.region_id}
+                  onClick={() => onSelectRegion(region.region_id)}
                 >
-                  {catLabel(cat)}
+                  <TargetPreview image={image} bounds={region.bbox_px} />
+                  <span className="result-main">
+                    <span className="region-heading">
+                      <i className="target-dot" style={{ background: region.color }} />
+                      <strong>{region.q_label}</strong>
+                      <span className="category-label">{catLabel(region.category)}</span>
+                      {region.completeness !== "complete" && <span className="badge badge-warning">{compLabel(region.completeness)}</span>}
+                    </span>
+                    {region.first_line_snippet && <span className="result-meta">{region.first_line_snippet}</span>}
+                  </span>
+                  <ChevronRight size={15} />
                 </button>
               ))}
-            </div>
-          )}
-
-          {filteredRegions.length === 0 ? (
-            <div className="empty-state">
-              <div style={{ fontWeight: 600, color: "var(--text-secondary)" }}>本页暂无题框区域</div>
-              <div style={{ fontSize: 12 }}>选择顶部「框题多边形 (P)」手动勾画，或点击左侧「整套自动框题」</div>
-            </div>
-          ) : (
-            filteredRegions.map((reg) => (
-              <div
-                key={reg.region_id}
-                className={`card-box ${reg.region_id === selectedRegionId ? "selected" : ""}`}
-                style={{ display: "flex", gap: 8, cursor: "pointer", padding: "8px 9px" }}
-                onClick={() => onSelectRegion(reg.region_id)}
-              >
-                <div className="color-stripe" style={{ background: reg.color }} />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                    <strong style={{ fontSize: 12.5 }}>{reg.q_label}</strong>
-                    <span className="badge">{catLabel(reg.category)}</span>
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 3, fontSize: 11, color: "var(--text-muted)" }}>
-                    <span className="mono">{reg.bind_id}</span>
-                    {reg.completeness !== "complete" && (
-                      <span className="badge badge-warning">{compLabel(reg.completeness)}</span>
-                    )}
-                  </div>
-                  {reg.first_line_snippet && (
-                    <div className="truncate" style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 3 }}>
-                      {reg.first_line_snippet}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ))
+            </>
           )}
         </div>
       )}
@@ -453,8 +466,8 @@ export function QuestionInspector({
       {/* TAB 2: Exam-Set Entities & Relations Editor */}
       {tab === "relations" && (
         <div className="panel-scroll">
-          <div className="card-box" style={{ background: "var(--bg-subtle)" }}>
-            <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 8 }}>新增显式结构关系</div>
+          <details className="card-box">
+            <summary>新建关系</summary>
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <select
                 className="select"
@@ -475,7 +488,7 @@ export function QuestionInspector({
               >
                 {schema.relations.map((r) => (
                   <option key={r.key} value={r.key}>
-                    {r.label} ({r.key})
+                    {r.label}
                   </option>
                 ))}
               </select>
@@ -514,17 +527,17 @@ export function QuestionInspector({
                 }}
               >
                 <Plus size={12} />
-                <span>添加关系边</span>
+                <span>添加关系</span>
               </button>
             </div>
-          </div>
+          </details>
 
           <div className="panel-section-title" style={{ marginTop: 12 }}>
-            <span>已有关系边 ({document?.relations.length ?? 0})</span>
+            <span>已有关系 ({document?.relations.length ?? 0})</span>
           </div>
           {(document?.relations ?? []).length === 0 ? (
             <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "6px 0 12px" }}>
-              暂无关系边
+              暂无关系
             </div>
           ) : (
             (document?.relations ?? []).map((rel) => {

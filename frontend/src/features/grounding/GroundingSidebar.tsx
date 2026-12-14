@@ -225,7 +225,7 @@ export function GroundingSidebar({
             <span>
               {batchSelectedImages.length > 0
                 ? `批量自动标注（已选 ${batchSelectedImages.length} 张）`
-                : "当前图自动标注（后台队列）"}
+                : "自动标注当前图片"}
             </span>
           </button>
         </div>

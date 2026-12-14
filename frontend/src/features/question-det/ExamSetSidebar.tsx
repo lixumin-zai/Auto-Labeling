@@ -74,7 +74,7 @@ export function ExamSetSidebar({
       {/* Level 1: Exam Set (套卷) Switcher & Management */}
       <div className="panel-section">
         <div className="panel-section-title">
-          <span>试卷套卷（Exam Sets）</span>
+          <span>试卷集</span>
           <span className="mono">{workspaces.length || 1} 套</span>
         </div>
 
@@ -250,7 +250,7 @@ export function ExamSetSidebar({
             onClick={onOpenAutoRun}
           >
             <Sparkles size={14} />
-            <span>整套自动框题（后台队列）</span>
+            <span>整套自动框题</span>
           </button>
         </div>
       </div>
@@ -259,7 +259,7 @@ export function ExamSetSidebar({
       <div className="panel-section" style={{ padding: "8px 12px" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
-            套卷有序页面（拖拽调序）
+            页面顺序
           </span>
           <div style={{ display: "flex", gap: 4 }}>
             <input

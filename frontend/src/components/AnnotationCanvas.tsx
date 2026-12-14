@@ -76,7 +76,9 @@ type QuestionDetCanvasProps = {
   onRedo: () => void;
 };
 
-export type AnnotationCanvasProps = GroundingCanvasProps | QuestionDetCanvasProps;
+import type { AnnotationLink } from "./useAnnotationLink";
+
+export type AnnotationCanvasProps = (GroundingCanvasProps | QuestionDetCanvasProps) & { link: AnnotationLink };
 
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace("#", "");
@@ -134,7 +136,8 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
   const [showGuides, setShowGuides] = useState(true);
   const [brushRadius, setBrushRadius] = useState(20);
 
-  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const { canvasHover, setCanvasHover: setHoveredId, cardTargets } = props.link;
+  const hoveredId = cardTargets[0] ?? canvasHover;
   const [cursorImg, setCursorImg] = useState<Point | null>(null);
   const [draftPoints, setDraftPoints] = useState<Point[]>([]);
   const [strokeDraft, setStrokeDraft] = useState<Point[] | null>(null);
@@ -204,7 +207,6 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
       if (cancelled) return;
       imgRef.current = el;
       setImgLoaded(true);
-      fitImage(image.width, image.height);
     };
     el.onerror = () => {
       if (!cancelled) setImgLoaded(false);
@@ -216,14 +218,11 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [image?.id, image?.src]);
 
-  // Refit when viewport initializes significantly
-  const fittedOnceRef = useRef<string | null>(null);
   useEffect(() => {
-    if (image && imgLoaded && fittedOnceRef.current !== `${image.id}:${viewport.width > 200}`) {
-      fittedOnceRef.current = `${image.id}:${viewport.width > 200}`;
+    if (image && imgLoaded) {
       fitImage(image.width, image.height);
     }
-  }, [image, imgLoaded, viewport.width, fitImage]);
+  }, [image?.id, image?.src, image?.width, image?.height, imgLoaded, fitImage]);
 
   // Screen <-> Image coordinate transforms
   const toScreen = useCallback(
@@ -365,10 +364,6 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, viewport.width, viewport.height);
 
-    // Subtle studio dot-grid background
-    ctx.fillStyle = "#e8ecf2";
-    ctx.fillRect(0, 0, viewport.width, viewport.height);
-
     if (!image || !imgRef.current || !imgLoaded) return;
 
     const imgX = offset.x;
@@ -391,18 +386,17 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
 
     if (showOverlay && props.mode === "grounding") {
       const focusActive = Boolean(props.selectedId || hoveredId || props.highlightedIds.size > 0);
-      const isFocused = (el: Element) =>
-        !focusActive ||
-        el.id === props.selectedId ||
-        el.id === hoveredId ||
-        props.highlightedIds.has(el.id);
+      const isFocused = (el: Element) => cardTargets.length
+        ? cardTargets.includes(el.id)
+        : !focusActive || el.id === props.selectedId || el.id === hoveredId || props.highlightedIds.has(el.id);
 
       for (const el of image.elements) {
         if (!el.visible) continue;
         const focused = isFocused(el);
-        const selected = el.id === props.selectedId;
-        const fillAlpha = selected ? 0.34 : focused ? 0.24 : 0.08;
-        const strokeAlpha = focused ? 0.95 : 0.32;
+        const selected = el.id === props.selectedId && !cardTargets.length;
+        const emphasized = selected || (focused && cardTargets.length > 0);
+        const fillAlpha = emphasized ? 0.34 : focused ? 0.24 : 0.04;
+        const strokeAlpha = focused ? 0.95 : 0.18;
 
         const hasComposite = el.shapes.some((s) => s.operation === "subtract" || s.kind === "stroke");
         if (hasComposite) {
@@ -433,7 +427,7 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
               ctx.fill();
             }
             ctx.strokeStyle = hexToRgba(el.color, strokeAlpha);
-            ctx.lineWidth = selected ? 2.6 : 1.8;
+            ctx.lineWidth = emphasized ? 2.6 : 1.8;
             if (shape.operation === "subtract") ctx.setLineDash([4, 3]);
             ctx.stroke();
             ctx.restore();
@@ -447,11 +441,11 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
             ctx.strokeStyle = "#ffffff";
             ctx.lineWidth = 3.2;
             ctx.beginPath();
-            ctx.arc(sp.x, sp.y, selected ? 9 : 7, 0, Math.PI * 2);
+            ctx.arc(sp.x, sp.y, emphasized ? 9 : 7, 0, Math.PI * 2);
             ctx.stroke();
             ctx.fillStyle = hexToRgba(el.color, strokeAlpha);
             ctx.beginPath();
-            ctx.arc(sp.x, sp.y, selected ? 6 : 4.5, 0, Math.PI * 2);
+            ctx.arc(sp.x, sp.y, emphasized ? 6 : 4.5, 0, Math.PI * 2);
             ctx.fill();
             ctx.restore();
             labelAnchor = { x: sp.x + 8, y: sp.y - 6 };
@@ -464,7 +458,7 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
               else ctx.lineTo(sp.x, sp.y);
             });
             ctx.strokeStyle = hexToRgba(el.color, strokeAlpha);
-            ctx.lineWidth = selected ? 3.5 : 2.5;
+            ctx.lineWidth = emphasized ? 3.5 : 2.5;
             ctx.lineCap = "round";
             ctx.lineJoin = "round";
             ctx.stroke();
@@ -498,13 +492,13 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
           }
         }
 
-        if (showLabels && labelAnchor && (focused || image.elements.length <= 24)) {
+        if (showLabels && labelAnchor && focused) {
           pendingLabels.push({
             text: el.name,
             color: el.color,
             anchorX: labelAnchor.x,
             anchorY: labelAnchor.y,
-            active: selected || el.id === hoveredId,
+            active: emphasized || el.id === hoveredId || props.highlightedIds.has(el.id),
           });
         }
       }
@@ -555,7 +549,7 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
         ctx.restore();
       }
 
-      if (props.viewMode === "macro") {
+      if (props.viewMode === "macro" && !cardTargets.length) {
         for (const mb of macroBoxes) {
           const b = mb.bbox_norm;
           if (!b) continue;
@@ -607,10 +601,10 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
           ctx.beginPath();
           pts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
           ctx.closePath();
-          ctx.fillStyle = hexToRgba(strokeColor, selected ? 0.25 : related ? 0.14 : 0.04);
+          ctx.fillStyle = hexToRgba(strokeColor, selected || hovered ? 0.25 : related ? 0.14 : 0.04);
           ctx.fill();
           ctx.strokeStyle = hexToRgba(strokeColor, related ? 0.96 : 0.26);
-          ctx.lineWidth = selected ? style.width + 1.0 : style.width;
+          ctx.lineWidth = selected || hovered ? style.width + 1.0 : style.width;
           if (style.dash.length) ctx.setLineDash(style.dash);
           ctx.stroke();
           ctx.restore();
@@ -627,7 +621,7 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
             }
           }
 
-          if (showLabels && (related || page.regions.length <= 28)) {
+          if (showLabels && related) {
             const minX = Math.min(...pts.map((p) => p.x));
             const minY = Math.min(...pts.map((p) => p.y));
             const tag =
@@ -1078,6 +1072,8 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
             ).map(([key, label, Icon]) => (
               <button
                 key={key}
+                title={label}
+                aria-label={label}
                 type="button"
                 className={`tool-btn ${props.tool === key ? "active" : ""}`}
                 onClick={() => {
@@ -1118,6 +1114,8 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
             ).map(([key, label, Icon]) => (
               <button
                 key={key}
+                title={label}
+                aria-label={label}
                 type="button"
                 className={`tool-btn ${props.tool === key ? "active" : ""}`}
                 onClick={() => {
@@ -1138,14 +1136,14 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
                 className={`mode-pill-btn ${props.viewMode === "fine" ? "active" : ""}`}
                 onClick={() => props.onViewModeChange("fine")}
               >
-                Fine 细粒度
+                细粒度
               </button>
               <button
                 type="button"
                 className={`mode-pill-btn ${props.viewMode === "macro" ? "active" : ""}`}
                 onClick={() => props.onViewModeChange("macro")}
               >
-                Macro 宏框
+                宏框
               </button>
             </div>
           </>
@@ -1210,6 +1208,7 @@ export function AnnotationCanvas(props: AnnotationCanvasProps) {
         onWheel={handleWheel}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
+        onPointerLeave={() => setHoveredId(null)}
         onPointerUp={handlePointerUp}
         onDoubleClick={handleDoubleClick}
       />

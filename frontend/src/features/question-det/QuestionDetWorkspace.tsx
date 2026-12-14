@@ -44,6 +44,7 @@ import {
 import { ExamSetSidebar } from "./ExamSetSidebar";
 import { QuestionDetRunModal } from "./QuestionDetRunModal";
 import { QuestionInspector } from "./QuestionInspector";
+import { useAnnotationLink } from "../../components/useAnnotationLink";
 
 type Props = {
   settings: Settings;
@@ -83,6 +84,7 @@ export function QuestionDetWorkspace({
   const [selectedRegionId, setSelectedRegionId] = useState<string | null>(null);
   const [highlightBbox, setHighlightBbox] = useState<[number, number, number, number] | null>(null);
   const [tool, setTool] = useState<QuestionDetTool>("select");
+  const link = useAnnotationLink(currentImageId ?? undefined, tool);
   const [viewMode, setViewMode] = useState<QuestionDetViewMode>("fine");
   const [schema, setSchema] = useState<QuestionSchema>(FALLBACK_QUESTION_SCHEMA);
   const [validation, setValidation] = useState<QuestionDetValidationReport | null>(null);
@@ -511,6 +513,7 @@ export function QuestionDetWorkspace({
       />
 
       <AnnotationCanvas
+        link={link}
         mode="question-det"
         image={currentImage}
         document={project.questionDocument ?? null}
@@ -521,6 +524,7 @@ export function QuestionDetWorkspace({
         onViewModeChange={setViewMode}
         selectedRegionId={selectedRegionId}
         onSelectRegionId={(id) => {
+          link.setCanvasPick(id ? { id } : null);
           setSelectedRegionId(id);
           setHighlightBbox(null);
         }}
@@ -543,6 +547,8 @@ export function QuestionDetWorkspace({
       />
 
       <QuestionInspector
+        link={link}
+        image={currentImage ?? null}
         document={project.questionDocument ?? null}
         page={currentPage}
         schema={schema}
@@ -550,6 +556,7 @@ export function QuestionDetWorkspace({
         validation={validation}
         validating={validating}
         onSelectRegion={(id) => {
+          if (id) setViewMode("fine");
           setSelectedRegionId(id);
           setHighlightBbox(null);
         }}

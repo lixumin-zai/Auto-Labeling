@@ -1,17 +1,28 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Eye,
   EyeOff,
+  FileText,
   Layers,
   MessageSquareText,
   Pencil,
   Plus,
+  Search,
   Trash2,
 } from "lucide-react";
 import type { Element, Expression, ImageRecord } from "../../types/grounding";
 import { getElementGeometry, isNoTargetCategory } from "../../types/grounding";
+import { TargetPreview } from "../../components/TargetPreview";
+import type { AnnotationLink } from "../../components/useAnnotationLink";
+import { pointsBounds } from "../../utils/geometry";
+
+function ElementPreview({ image, element }: { image: ImageRecord; element?: Element }) {
+  const points = element?.shapes.flatMap((shape) => shape.operation === "add" ? shape.points : []);
+  return <TargetPreview image={image} bounds={points?.length ? pointsBounds(points) : undefined} marker={points?.length === 1 ? element?.color : undefined} />;
+}
 
 type Props = {
+  link: AnnotationLink;
   image: ImageRecord | null;
   selectedElementId: string | null;
   selectedExpressionId: string | null;
@@ -28,6 +39,7 @@ type Props = {
 };
 
 export function GroundingInspector({
+  link,
   image,
   selectedElementId,
   selectedExpressionId,
@@ -42,10 +54,31 @@ export function GroundingInspector({
   onEditExpression,
   onDeleteExpression,
 }: Props) {
-  const [tab, setTab] = useState<"expressions" | "elements">("expressions");
+  const [tab, setTab] = useState<"expressions" | "elements" | "info">("expressions");
   const [catFilter, setCatFilter] = useState("all");
   const [editingElId, setEditingElId] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState("");
+  const [search, setSearch] = useState("");
+  const selectedCard = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setSearch("");
+    setCatFilter("all");
+  }, [image?.id, tab]);
+
+  useEffect(() => {
+    if (!link.canvasPick) return;
+    const picked = link.canvasPick.id;
+    const hasExpression = image?.expressions.some((expr) => expr.elementIds.includes(picked));
+    setTab((current) => current === "elements" || !hasExpression ? "elements" : "expressions");
+    setSearch("");
+    setCatFilter("all");
+    link.setCanvasPick(null);
+  }, [link.canvasPick, image, link.setCanvasPick]);
+
+  useEffect(() => {
+    selectedCard.current?.scrollIntoView({ block: "nearest" });
+  }, [selectedElementId, selectedExpressionId, tab, link.canvasPick]);
 
   if (!image) {
     return (
@@ -58,12 +91,20 @@ export function GroundingInspector({
   }
 
   const usedCategories = Array.from(new Set(image.expressions.map((e) => e.category)));
-  const filteredExpressions =
-    catFilter === "all"
-      ? image.expressions
-      : image.expressions.filter((e) => e.category === catFilter);
-
   const elementById = new Map<string, Element>(image.elements.map((e) => [e.id, e]));
+  const category = usedCategories.includes(catFilter) ? catFilter : "all";
+  const matches = (text: string) => text.toLowerCase().includes(search.trim().toLowerCase());
+  const filteredExpressions = image.expressions.filter((expr) =>
+    (category === "all" || expr.category === category) &&
+    (matches(expr.text) || expr.elementIds.some((id) => matches(elementById.get(id)?.name ?? ""))),
+  );
+  const filteredElements = image.elements.filter((element) => matches(element.name));
+  const firstLinked = selectedElementId && !selectedExpressionId
+    ? filteredExpressions.find((expr) => expr.elementIds.includes(selectedElementId))
+    : null;
+  const noMatches = tab === "expressions"
+    ? image.expressions.length > 0 && !filteredExpressions.length
+    : tab === "elements" && image.elements.length > 0 && !filteredElements.length;
 
   return (
     <aside className="panel-right">
@@ -74,7 +115,7 @@ export function GroundingInspector({
           onClick={() => setTab("expressions")}
         >
           <MessageSquareText size={13} />
-          <span>指代表达 ({image.expressions.length})</span>
+          <span>表达 ({image.expressions.length})</span>
         </button>
         <button
           type="button"
@@ -82,18 +123,18 @@ export function GroundingInspector({
           onClick={() => setTab("elements")}
         >
           <Layers size={13} />
-          <span>几何图元 ({image.elements.length})</span>
+          <span>图元 ({image.elements.length})</span>
+        </button>
+        <button type="button" className={`inspector-tab ${tab === "info" ? "active" : ""}`} onClick={() => setTab("info")}>
+          <FileText size={14} /> 图片信息
         </button>
       </div>
 
-      {/* Image Status & Cost Bar */}
-      <div className="panel-section" style={{ padding: "8px 12px" }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>图像状态</span>
+      <div className="inspector-bar">
+        <label>图片状态</label>
             <select
               className="select"
-              style={{ width: 92, padding: "2px 6px", fontSize: 11.5 }}
+              aria-label="图片状态"
               value={image.status}
               onChange={(e) => onUpdateImageStatus(e.target.value as ImageRecord["status"])}
             >
@@ -101,50 +142,36 @@ export function GroundingInspector({
               <option value="annotating">进行中</option>
               <option value="done">已完成</option>
             </select>
-          </div>
-          {image.cost && (
-            <span className="badge badge-accent mono" title={`共 ${image.cost.total_calls} 次调用`}>
-              ¥{image.cost.total_cost.toFixed(4)}
-            </span>
-          )}
-        </div>
+        {tab === "expressions" && (
+          <button type="button" className="btn btn-primary" onClick={onOpenNewExpression}>
+            <Plus size={14} /> 新建表达
+          </button>
+        )}
       </div>
 
+      {tab !== "info" && (
+        <div className="inspector-search">
+          <label>
+            <Search size={15} />
+            <input type="search" placeholder={tab === "expressions" ? "搜索表达或图元" : "搜索图元"} value={search} onChange={(event) => setSearch(event.target.value)} />
+          </label>
+          {tab === "expressions" && (
+            <select className="select" aria-label="筛选表达类别" value={category} onChange={(event) => setCatFilter(event.target.value)}>
+              <option value="all">全部类别</option>
+              {usedCategories.map((category) => <option key={category}>{category}</option>)}
+            </select>
+          )}
+        </div>
+      )}
+      {noMatches && (
+        <div className="empty-state">
+          没有匹配的标注
+          <button className="btn" onClick={() => { setSearch(""); setCatFilter("all"); }}>清除筛选</button>
+        </div>
+      )}
       {tab === "expressions" && (
         <div className="panel-scroll">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
-              10 类显式指代 Query
-            </span>
-            <button type="button" className="btn btn-sm btn-primary" onClick={onOpenNewExpression}>
-              <Plus size={12} />
-              <span>新建表达</span>
-            </button>
-          </div>
-
-          {usedCategories.length > 0 && (
-            <div className="filter-pills" style={{ marginBottom: 8 }}>
-              <button
-                type="button"
-                className={`filter-pill ${catFilter === "all" ? "active" : ""}`}
-                onClick={() => setCatFilter("all")}
-              >
-                全部 ({image.expressions.length})
-              </button>
-              {usedCategories.map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  className={`filter-pill ${catFilter === cat ? "active" : ""}`}
-                  onClick={() => setCatFilter(cat)}
-                >
-                  {cat}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {filteredExpressions.length === 0 ? (
+          {image.expressions.length === 0 ? (
             <div className="empty-state">
               <div style={{ fontWeight: 600, color: "var(--text-secondary)" }}>暂无指代表达</div>
               <div style={{ fontSize: 12 }}>绘制图元后点击「新建表达」绑定，或发起自动标注</div>
@@ -156,81 +183,70 @@ export function GroundingInspector({
               return (
                 <div
                   key={expr.id}
-                  className={`card-box ${selected ? "selected" : ""}`}
-                  style={{ cursor: "pointer" }}
-                  onClick={() => {
-                    onSelectExpression(selected ? null : expr.id);
-                    if (!selected && expr.elementIds[0]) {
-                      onSelectElement(expr.elementIds[0]);
-                    }
-                  }}
+                  {...link.cardEvents(expr.elementIds)}
+                  ref={selected || expr === firstLinked ? selectedCard : null}
+                  data-linked={Boolean((link.canvasHover && expr.elementIds.includes(link.canvasHover)) ||
+                    (firstLinked && selectedElementId && expr.elementIds.includes(selectedElementId)))}
+                  className={`result-row ${selected ? "selected" : ""}`}
                 >
-                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 6 }}>
-                    <div style={{ fontWeight: 600, fontSize: 12.5, color: "var(--text)", flex: 1 }}>
-                      {expr.text}
-                    </div>
-                    <div style={{ display: "flex", gap: 2 }} onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="btn btn-icon-sm btn-ghost"
-                        onClick={() => onEditExpression(expr)}
-                        title="编辑表达与关联"
-                      >
-                        <Pencil size={11} />
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-icon-sm btn-ghost"
-                        onClick={() => onDeleteExpression(expr.id)}
-                        title="删除表达"
-                      >
-                        <Trash2 size={11} color="var(--danger)" />
-                      </button>
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4, marginTop: 6 }}>
-                    <span className={`badge ${isNeg ? "badge-warning" : "badge-accent"}`}>
-                      {expr.category}
-                    </span>
-                    {isNeg ? (
-                      <span className="badge">拒识 · 空目标</span>
-                    ) : expr.elementIds.length === 0 ? (
-                      <span className="badge badge-danger">未关联图元</span>
-                    ) : (
-                      expr.elementIds.map((eid) => {
-                        const el = elementById.get(eid);
-                        return el ? (
-                          <span key={eid} className="badge" style={{ gap: 4 }}>
-                            <span
-                              style={{
-                                width: 7,
-                                height: 7,
-                                borderRadius: "50%",
-                                background: el.color,
-                              }}
-                            />
-                            {el.name}
+                  <button
+                    type="button"
+                    className="result-main"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      onSelectExpression(selected ? null : expr.id);
+                      onSelectElement(selected ? null : expr.elementIds[0] ?? null);
+                    }}
+                  >
+                    <ElementPreview image={image} element={elementById.get(expr.elementIds[0])} />
+                    <span className="result-copy">
+                      <span className="category-label">{expr.category}</span>
+                      <strong>{expr.text}</strong>
+                    <span className="result-meta">
+                      {!isNeg && !expr.elementIds.length && <span className="badge badge-danger">未关联图元</span>}
+                      {!isNeg && expr.elementIds.slice(0, selected ? undefined : 2).map((elementId) => {
+                        const element = elementById.get(elementId);
+                        return element && (
+                          <span key={elementId} className="target-name">
+                            <i style={{ background: element.color }} />{element.name}
                           </span>
-                        ) : null;
-                      })
-                    )}
+                        );
+                      })}
+                      {!selected && !isNeg && expr.elementIds.length > 2 && `+${expr.elementIds.length - 2}`}
+                    </span>
+                    </span>
+                  </button>
+                  <div className="row-actions">
+                    <button type="button" className="btn btn-icon btn-ghost" onClick={() => onEditExpression(expr)} title="编辑表达与关联">
+                      <Pencil size={14} />
+                    </button>
+                    <button type="button" className="btn btn-icon btn-ghost" onClick={() => onDeleteExpression(expr.id)} title="删除表达">
+                      <Trash2 size={14} />
+                    </button>
                   </div>
                 </div>
               );
             })
           )}
 
-          {/* Optional Image Description Card */}
-          <div className="card-box" style={{ background: "var(--bg-subtle)", marginTop: 12 }}>
-            <label className="field-label">图像描述（供自动标注与数据集导出）</label>
+        </div>
+      )}
+
+      {tab === "info" && (
+        <div className="panel-scroll">
+          <div className="list-heading">
+            <strong>图片描述</strong>
+            {image.cost && <span>调用 {image.cost.total_calls} 次 · ¥{image.cost.total_cost.toFixed(4)}</span>}
+          </div>
             <textarea
               className="textarea"
-              style={{ minHeight: 56 }}
+              aria-label="图片描述"
+              rows={10}
               value={image.description ?? ""}
               placeholder="可选：描述场景主体、关键部件、标号与空间关系…"
               onChange={(e) => onUpdateImageDescription(e.target.value)}
             />
-          </div>
+          <p>描述用于自动标注和数据集导出。</p>
         </div>
       )}
 
@@ -242,21 +258,23 @@ export function GroundingInspector({
               <div style={{ fontSize: 12 }}>使用画布顶部多边形 / 点 / 线 / 画笔 / SAM2 工具绘制</div>
             </div>
           ) : (
-            image.elements.map((el) => {
+            filteredElements.map((el) => {
               const geom = getElementGeometry(el);
               const linkedCount = image.expressions.filter((ex) => ex.elementIds.includes(el.id)).length;
               const isSelected = el.id === selectedElementId;
               return (
                 <div
                   key={el.id}
-                  className={`card-box ${isSelected ? "selected" : ""}`}
-                  style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", padding: "8px 9px" }}
+                  {...link.cardEvents([el.id])}
+                  data-linked={link.canvasHover === el.id}
+                  ref={isSelected ? selectedCard : null}
+                  className={`result-row ${isSelected ? "selected" : ""}`}
                   onClick={() => {
                     onSelectExpression(null);
                     onSelectElement(el.id);
                   }}
                 >
-                  <div className="color-stripe" style={{ background: el.color }} />
+                  <ElementPreview image={image} element={el} />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     {editingElId === el.id ? (
                       <input
@@ -279,17 +297,13 @@ export function GroundingInspector({
                         }}
                       />
                     ) : (
-                      <div className="truncate" style={{ fontWeight: 600, fontSize: 12.5 }}>
-                        {el.name}
-                      </div>
+                      <button className="element-name" aria-pressed={isSelected}>
+                        <i className="target-dot" style={{ background: el.color }} />{el.name}
+                      </button>
                     )}
-                    <div style={{ display: "flex", alignItems: "center", gap: 5, marginTop: 3 }}>
-                      <span className="badge">{geom.badge}</span>
-                      <span className="badge mono">{el.shapes.length} 形状</span>
-                      <span className="badge mono">{linkedCount} 表达</span>
-                    </div>
+                    <div className="result-meta">{geom.badge} · {el.shapes.length} 个形状 · {linkedCount} 条表达</div>
                   </div>
-                  <div style={{ display: "flex", gap: 2 }} onClick={(e) => e.stopPropagation()}>
+                  <div className="row-actions" onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"
                       className="btn btn-icon-sm btn-ghost"
@@ -315,7 +329,7 @@ export function GroundingInspector({
                       title="删除图元"
                       onClick={() => onDeleteElement(el.id)}
                     >
-                      <Trash2 size={12} color="var(--danger)" />
+                      <Trash2 size={14} />
                     </button>
                   </div>
                 </div>

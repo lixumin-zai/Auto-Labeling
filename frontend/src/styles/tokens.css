@@ -2,23 +2,24 @@
   --font-sans: "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --bg-app: #f3f5f8;
-  --bg-surface: #ffffff;
-  --bg-subtle: #f8fafc;
-  --bg-hover: #f1f5f9;
-  --bg-canvas: #e8ecf2;
+  --bg-app: #f1f0ec;
+  --bg-surface: #fffefa;
+  --bg-subtle: #f8f7f3;
+  --bg-hover: #eeede7;
+  --bg-canvas: #e6e5df;
 
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
+  --border: #e1dfd8;
+  --border-strong: #c7c4b9;
 
-  --text: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #64748b;
+  --text: #1c1b18;
+  --text-secondary: #42413b;
+  --text-muted: #696860;
 
-  --accent: #0f766e;
-  --accent-hover: #0d625b;
-  --accent-soft: #ecfdf5;
-  --accent-border: #99f6e4;
+  --accent: #24231f;
+  --accent-hover: #403e37;
+  --accent-soft: #fff4d7;
+  --accent-border: #ebc66a;
+  --gold: #e5a414;
 
   --danger: #dc2626;
   --danger-soft: #fef2f2;
@@ -36,14 +37,7 @@
   --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
   --shadow-lg: 0 18px 46px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
 
-  --header-h: 52px;
-  --sidebar-w: 288px;
-  --inspector-w: 344px;
-}
-
-[data-task="question-det"] {
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-soft: #eff6ff;
-  --accent-border: #bfdbfe;
+  --header-h: 58px;
+  --sidebar-w: clamp(245px, 20vw, 292px);
+  --inspector-w: clamp(315px, 27vw, 410px);
 }
