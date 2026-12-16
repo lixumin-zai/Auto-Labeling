@@ -7,6 +7,7 @@ import "./styles/layout.css";
 import "./styles/canvas.css";
 import "./styles/modals.css";
 import "./styles/eval.css";
+import "./styles/benchmark.css";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

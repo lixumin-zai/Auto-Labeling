@@ -29,6 +29,8 @@ npm run dev
 
 打开 [http://localhost:5174/](http://localhost:5174/)，通过顶栏一键切换「指代标注」与「试卷框题」工作台。后端健康检查见 `/api/health`，接口文档见 `/docs`。
 
+本次飞书图片集的 20 张图片、三方案 60 份结果已接入顶栏「[批测对比](http://localhost:5174/#/batch-results)」。支持同图三列标注对比、指代高亮、自动评分与证据、检验修复轨迹，以及跳转编辑和评估报告。数据导入与接口说明见 [批测结果接入](docs/benchmark-results.md)。
+
 ## 本地存储与文件服务器扩展设计
 
 - **多项目 / 多套卷管理**：所有项目与试卷套均保存在本地 SQLite（`workspaces` 表，`GET/POST/PUT/DELETE /api/workspaces`），浏览器 IndexedDB 作为离线兜底。

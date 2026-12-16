@@ -158,6 +158,34 @@ def _sample_clean_grounding_project() -> dict:
 
 
 class GroundingMutationAndHierarchyTests(unittest.TestCase):
+    def test_fractional_export_masks_match_and_corruption_is_detected(self):
+        from harness import render_element_mask_bytes
+
+        project = _sample_clean_grounding_project()
+        shapes = [
+            {"kind": "polygon", "operation": "add", "points": [
+                {"x": 61.7, "y": 73.6}, {"x": 66.7, "y": 73.6},
+                {"x": 66.7, "y": 79.6}, {"x": 61.7, "y": 79.6}]},
+            {"kind": "polygon", "operation": "subtract", "points": [
+                {"x": 63.7, "y": 75.6}, {"x": 64.7, "y": 75.6},
+                {"x": 64.7, "y": 77.6}, {"x": 63.7, "y": 77.6}]},
+        ]
+        project["images"][0]["elements"][0]["shapes"] = shapes
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            project["images"][0]["elements"][0]["mask"] = "fractional.png"
+            mask = folder / "fractional.png"
+            mask.write_bytes(render_element_mask_bytes({"shapes": shapes}, 400, 300))
+            path = folder / "project.json"
+            path.write_text(json.dumps(project))
+            clean = run_deterministic_evaluation(path, task="grounding")
+            el = next(e for e in clean.hierarchical_metrics.elements if e.element_id == "el_left")
+            self.assertEqual(el.mask_sync_iou, 1.0)
+            # An entirely blank replacement must still fail the artifact check.
+            Image.new("L", (400, 300), 0).save(mask)
+            corrupt = run_deterministic_evaluation(path, task="grounding")
+            self.assertTrue(any(d.code == "G-PRO-01" and d.severity == "S1" for d in corrupt.defects))
+
     def test_clean_grounding_hierarchical_metrics(self):
         proj = _sample_clean_grounding_project()
         rep = run_deterministic_evaluation(proj, task="grounding")

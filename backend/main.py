@@ -23,6 +23,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from benchmarks import router as benchmark_router
 
 from core.jobs import JobDetail, JobSummary, JobTask, job_manager
 from core.storage import (
@@ -101,6 +102,7 @@ DEFAULT_STUDIO_MODEL = "doubao-seed-2-1-pro-260915"
 _IMAGE_SRC_REGEX = r"^(data:image/(png|jpeg|jpg|webp|gif);base64,|/images/|/api/assets/[a-zA-Z0-9_-]+)"
 
 app = FastAPI(title="Grounding Studio", version="1.1.0")
+app.include_router(benchmark_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5174,http://127.0.0.1:5174").split(","),

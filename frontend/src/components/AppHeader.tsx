@@ -1,5 +1,6 @@
 import {
   Activity,
+  BarChart3,
   Download,
   FileStack,
   HelpCircle,
@@ -73,6 +74,14 @@ export function AppHeader({
           </button>
           <button
             type="button"
+            className={`task-tab ${task === "batch-results" ? "active" : ""}`}
+            onClick={() => onSwitchTask("batch-results")}
+          >
+            <BarChart3 size={14} />
+            <span>批测对比</span>
+          </button>
+          <button
+            type="button"
             className={`task-tab ${task === "auto-eval" ? "active" : ""}`}
             onClick={() => onSwitchTask("auto-eval")}
           >
@@ -84,14 +93,14 @@ export function AppHeader({
 
       <div className="header-center">
         <div className="header-workspace-chip" title={workspaceName}>
-          <span className={`save-dot ${task === "auto-eval" ? "saved" : saveStatus}`} title={SAVE_LABELS[saveStatus]} />
+          <span className={`save-dot ${task === "auto-eval" || task === "batch-results" ? "saved" : saveStatus}`} title={SAVE_LABELS[saveStatus]} />
           <span className="truncate">
-            {task === "auto-eval"
+            {task === "batch-results" ? "飞书 · 三方案批测结果" : task === "auto-eval"
               ? "独立只读质检与多层级评估"
               : workspaceName || (task === "question-det" ? "未命名套卷" : "未命名项目")}
           </span>
           <span className="badge" style={{ fontSize: 10.5 }}>
-            {task === "auto-eval" ? "只读隔离" : SAVE_LABELS[saveStatus]}
+            {task === "auto-eval" || task === "batch-results" ? "只读结果" : SAVE_LABELS[saveStatus]}
           </span>
         </div>
       </div>
@@ -114,7 +123,7 @@ export function AppHeader({
           )}
         </button>
 
-        {task !== "auto-eval" && (
+        {(task === "grounding" || task === "question-det") && (
           <>
             <button type="button" className="btn" onClick={onImportProject} title="导入 project.json">
               <Upload size={14} />

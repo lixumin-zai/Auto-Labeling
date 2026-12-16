@@ -82,6 +82,22 @@
   font-weight: 500;
   color: var(--text-muted);
   transition: all 0.15s;
+  white-space: nowrap;
+}
+
+@media (max-width: 1200px) {
+  .header-center { display: none; }
+}
+
+@media (max-width: 1000px) {
+  .header-brand > span { display: none; }
+}
+
+@media (max-width: 720px) {
+  .app-header { padding: 0 8px; gap: 6px; }
+  .header-left, .header-right { gap: 5px; }
+  .task-tab { padding: 0 7px; }
+  .header-right .btn > span, .task-tab > svg { display: none; }
 }
 
 .task-tab:hover {

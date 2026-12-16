@@ -131,19 +131,15 @@ def _rasterize_element_mask(
     orig_w: int,
     orig_h: int,
 ) -> Image.Image:
-    mask = Image.new("L", (out_w, out_h), 0)
-    draw = ImageDraw.Draw(mask)
-    sx = out_w / max(1.0, float(orig_w))
-    sy = out_h / max(1.0, float(orig_h))
-    adds, subs = _extract_add_sub_polygons(el)
-    for poly in adds:
-        pts = [(p[0] * sx, p[1] * sy) for p in poly]
-        if len(pts) >= 3:
-            draw.polygon(pts, fill=255)
-    for hole in subs:
-        pts = [(p[0] * sx, p[1] * sy) for p in hole]
-        if len(pts) >= 3:
-            draw.polygon(pts, fill=0)
+    # Use the dataset exporter's pixel convention before resizing. Direct PIL
+    # float fills truncate vertices; exported masks round them, which falsely
+    # reports severe synchronization errors on small/fractional polygons.
+    from harness import render_element_mask_bytes
+
+    raw = render_element_mask_bytes({"shapes": el.shapes}, orig_w, orig_h)
+    mask = Image.open(io.BytesIO(raw)).convert("L")
+    if mask.size != (out_w, out_h):
+        mask = mask.resize((out_w, out_h), Image.Resampling.NEAREST)
     return mask
 
 
@@ -603,12 +599,10 @@ def run_grounding_probes(target: NormalizedEvalTarget) -> GroundingProbeResult:
                                             rsc = min(1.0, 512.0 / max(rw_r, rh_r))
                                             cw = max(1, int(round(rw_r * rsc)))
                                             ch = max(1, int(round(rh_r * rsc)))
-                                            m_poly_roi = Image.new("L", (cw, ch), 0)
-                                            pdraw_r = ImageDraw.Draw(m_poly_roi)
-                                            for poly in adds:
-                                                pdraw_r.polygon([((p[0] - rx1) * rsc, (p[1] - ry1) * rsc) for p in poly], fill=255)
-                                            for hole in subs:
-                                                pdraw_r.polygon([((p[0] - rx1) * rsc, (p[1] - ry1) * rsc) for p in hole], fill=0)
+                                            m_poly_full = _rasterize_element_mask(el, img.width, img.height, img.width, img.height)
+                                            m_poly_roi = m_poly_full.crop((rx1, ry1, rx2, ry2))
+                                            if m_poly_roi.size != (cw, ch):
+                                                m_poly_roi = m_poly_roi.resize((cw, ch), Image.Resampling.NEAREST)
                                             m_disk_roi = raw_m.convert("L").crop((rx1, ry1, rx2, ry2))
                                             if (cw, ch) != m_disk_roi.size:
                                                 m_disk_roi = m_disk_roi.resize((cw, ch), Image.Resampling.NEAREST)

@@ -63,7 +63,7 @@ export function AutoEvalWorkspace({
   const [reports, setReports] = useState<EvalReportSummary[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [taskFilter, setTaskFilter] = useState<"all" | ProjectTask>("all");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() => new URLSearchParams(window.location.hash.split("?")[1]).get("report"));
   const [activeReport, setActiveReport] = useState<EvalReport | null>(null);
   const [loadingReport, setLoadingReport] = useState(false);
 
@@ -103,7 +103,7 @@ export function AutoEvalWorkspace({
         setTargetWorkspaceId(mergedWs[0].id);
       }
       if (!selectedId && repList.length > 0) {
-        setSelectedId(repList[0].id);
+        setSelectedId(current => current ?? repList[0].id);
       }
     } catch (err) {
       onNotify("warning", err instanceof Error ? err.message : "加载评估列表失败（请确认后端运行中）");

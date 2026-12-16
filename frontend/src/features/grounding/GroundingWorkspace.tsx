@@ -134,12 +134,14 @@ export function GroundingWorkspace({
         const list = await refreshWorkspaces();
         if (!alive) return;
         if (list.length > 0) {
-          const ws = await getWorkspace(settings, list[0].id);
+          const params = new URLSearchParams(window.location.hash.split("?")[1]);
+          const target = list.find(w => w.id === params.get("workspace")) ?? list[0];
+          const ws = await getWorkspace(settings, target.id);
           if (!alive) return;
           skipNextSaveRef.current = true;
           setActiveWsId(ws.id);
           setHistory({ project: ws.project, past: [], future: [] });
-          setCurrentImageId(ws.project.images[0]?.id ?? null);
+          setCurrentImageId(ws.project.images.find(image => image.id === params.get("image"))?.id ?? ws.project.images[0]?.id ?? null);
           setSaveStatus("saved");
         } else {
           const local = await loadLocalProject("grounding");

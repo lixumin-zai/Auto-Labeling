@@ -8,6 +8,7 @@ import { JobCenterDrawer } from "./components/JobCenterDrawer";
 import { SettingsModal } from "./components/SettingsModal";
 import { ToastStack } from "./components/Toast";
 import { AutoEvalWorkspace } from "./features/auto-eval/AutoEvalWorkspace";
+import { BenchmarkWorkspace } from "./features/benchmarks/BenchmarkWorkspace";
 import { GroundingWorkspace } from "./features/grounding/GroundingWorkspace";
 import { QuestionDetWorkspace } from "./features/question-det/QuestionDetWorkspace";
 import type {
@@ -27,6 +28,7 @@ function taskFromHash(): AppView {
   const hash = window.location.hash.replace(/^#\/?/, "").split("?")[0];
   if (hash === "question-det" || hash === "questions") return "question-det";
   if (hash === "auto-eval" || hash === "eval") return "auto-eval";
+  if (hash === "batch-results") return "batch-results";
   return "grounding";
 }
 
@@ -139,7 +141,7 @@ export default function App() {
   );
 
   const handleImportFile = async (file: File) => {
-    if (task === "auto-eval") return;
+    if (task !== "grounding" && task !== "question-det") return;
     try {
       const parsed = JSON.parse(await file.text()) as unknown;
       const checked = projectForTask(parsed, task, true);
@@ -181,7 +183,20 @@ export default function App() {
       />
 
       {/* Strictly mount ONLY the active task workspace */}
-      {task === "auto-eval" ? (
+      {task === "batch-results" ? (
+        <BenchmarkWorkspace
+          settings={settings}
+          onOpenProject={(workspaceId, imageId) => {
+            window.location.hash = `#/grounding?workspace=${encodeURIComponent(workspaceId)}&image=${encodeURIComponent(imageId)}`;
+            setTask("grounding");
+          }}
+          onOpenEval={(id) => {
+            window.location.hash = `#/auto-eval?report=${encodeURIComponent(id)}`;
+            setPendingEvalIdToOpen(id);
+            setTask("auto-eval");
+          }}
+        />
+      ) : task === "auto-eval" ? (
         <AutoEvalWorkspace
           key="auto-eval"
           settings={settings}
@@ -264,7 +279,7 @@ export default function App() {
         />
       )}
 
-      {exportOpen && activeProject && task !== "auto-eval" && (
+      {exportOpen && activeProject && (task === "grounding" || task === "question-det") && (
         <ExportModal
           task={task}
           project={activeProject}
