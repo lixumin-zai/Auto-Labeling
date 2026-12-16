@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .storage import ProjectTask, open_database
 
+JobTask = Literal["grounding", "question-det", "auto-eval"]
 JobStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 
 
@@ -24,7 +25,7 @@ def _now_iso() -> str:
 
 class JobSummary(BaseModel):
     id: str
-    task: ProjectTask
+    task: JobTask
     workspace_id: str | None = None
     title: str
     status: JobStatus
@@ -53,7 +54,7 @@ class JobManager:
     def create_job(
         self,
         *,
-        task: ProjectTask,
+        task: JobTask,
         title: str,
         workspace_id: str | None = None,
         config: dict[str, Any] | None = None,
@@ -267,7 +268,7 @@ class JobManager:
         t = self._tasks.get(job_id)
         return t is not None and not t.done()
 
-    def list_jobs(self, *, task: ProjectTask | None = None, limit: int = 50) -> list[JobSummary]:
+    def list_jobs(self, *, task: JobTask | None = None, limit: int = 50) -> list[JobSummary]:
         with open_database() as db:
             if task:
                 rows = db.execute(

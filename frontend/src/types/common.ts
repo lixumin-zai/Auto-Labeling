@@ -1,6 +1,7 @@
 export type Point = { x: number; y: number };
 
 export type ProjectTask = "grounding" | "question-det";
+export type AppView = ProjectTask | "auto-eval";
 
 export type PricingConfig = {
   input_per_m: number;

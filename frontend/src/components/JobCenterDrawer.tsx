@@ -12,12 +12,12 @@ import {
   XCircle,
 } from "lucide-react";
 import { cancelJob, deleteJob, getJob } from "../api/jobs";
-import type { ProjectTask, Settings } from "../types/common";
-import type { JobDetail, JobSummary } from "../types/jobs";
+import type { AppView, Settings } from "../types/common";
+import type { JobDetail, JobSummary, JobTask } from "../types/jobs";
 
 type Props = {
   settings: Settings;
-  activeTask: ProjectTask;
+  activeTask: AppView;
   jobs: JobSummary[];
   onRefresh: () => void;
   onApplyJob: (job: JobDetail) => void;
@@ -40,7 +40,7 @@ export function JobCenterDrawer({
   onApplyJob,
   onClose,
 }: Props) {
-  const [filter, setFilter] = useState<"all" | ProjectTask>("all");
+  const [filter, setFilter] = useState<"all" | JobTask>("all");
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<string, JobDetail>>({});
   const [loadingId, setLoadingId] = useState<string | null>(null);
@@ -98,6 +98,7 @@ export function JobCenterDrawer({
                 ["all", `全部 (${jobs.length})`],
                 ["grounding", `指代标注 (${jobs.filter((j) => j.task === "grounding").length})`],
                 ["question-det", `试卷框题 (${jobs.filter((j) => j.task === "question-det").length})`],
+                ["auto-eval", `自动评估 (${jobs.filter((j) => j.task === "auto-eval").length})`],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -142,7 +143,7 @@ export function JobCenterDrawer({
                           {job.title}
                         </div>
                         <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-                          {job.task === "question-det" ? "试卷框题" : "指代标注"} · {job.stage || meta.label}
+                          {job.task === "question-det" ? "试卷框题" : job.task === "auto-eval" ? "自动评估" : "指代标注"} · {job.stage || meta.label}
                           {job.cost_cny > 0 ? ` · ¥${job.cost_cny.toFixed(4)}` : ""}
                         </div>
                       </div>
@@ -190,7 +191,11 @@ export function JobCenterDrawer({
                         disabled={loadingId === job.id}
                         onClick={() => void handleApply(job.id)}
                       >
-                        {job.task === activeTask ? "应用到当前工作区" : "切换并应用结果"}
+                        {job.task === "auto-eval"
+                          ? "打开评估报告"
+                          : job.task === activeTask
+                            ? "应用到当前工作区"
+                            : "切换并应用结果"}
                       </button>
                     )}
                     {!isRunning && (

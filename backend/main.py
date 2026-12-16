@@ -21,21 +21,34 @@ from urllib.parse import unquote
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from core.jobs import JobDetail, JobSummary, job_manager
+from core.jobs import JobDetail, JobSummary, JobTask, job_manager
 from core.storage import (
     AssetRecord,
+    EvalReportSummary,
     ProjectTask,
     WorkspaceSummary,
+    delete_eval_report,
     delete_workspace,
     get_asset_store,
+    get_eval_report,
     get_workspace,
+    list_eval_reports,
     list_workspaces,
     open_database,
+    save_eval_report,
     save_workspace,
 )
+from eval_engine import (
+    EvalReport,
+    aggregate_batch_reports,
+    compare_eval_reports,
+    get_schema_catalog as get_eval_schema_catalog,
+    render_html_dashboard,
+)
+from eval_harness import AutoEvalConfig, AutoEvalHarness
 from harness import (
     AutoLabelHarness,
     HarnessConfig,
@@ -1263,7 +1276,7 @@ async def stream_question_det_auto_label(request: QuestionDetAPIRequest):
 
 
 @app.get("/api/jobs")
-def api_list_jobs(task: ProjectTask | None = Query(default=None), limit: int = Query(default=50, ge=1, le=200)):
+def api_list_jobs(task: JobTask | None = Query(default=None), limit: int = Query(default=50, ge=1, le=200)):
     return {"jobs": [j.model_dump() for j in job_manager.list_jobs(task=task, limit=limit)]}
 
 
@@ -1445,6 +1458,241 @@ async def api_create_question_det_job(request: QuestionDetAPIRequest):
 
     job_manager.start_job(summary.id, runner)
     return summary
+
+
+# ==============================================================================
+# Isolated Read-Only Auto-Evaluation API (/api/eval/* & /api/jobs/auto-eval)
+# ==============================================================================
+
+
+class AutoEvalRunRequest(BaseModel):
+    workspace_id: str | None = None
+    target_path: str | None = None
+    project_payload: dict[str, Any] | None = None
+    gt_path: str | None = None
+    gt_payload: dict[str, Any] | None = None
+    task: Literal["auto", "grounding", "question-det"] = "auto"
+    profile: Literal["strict", "standard", "fast"] = "strict"
+    enable_vlm: bool = False
+    base_url: str | None = None
+    api_key: str | None = None
+    judge_model: str | None = None
+    max_vlm_batches: int = Field(default=4, ge=1, le=12)
+    max_cost_cny: float = Field(default=2.0, ge=0.05, le=50.0)
+    generate_evidence: bool = True
+
+
+class AutoEvalCompareRequest(BaseModel):
+    eval_id_a: str
+    eval_id_b: str
+    label_a: str = "Baseline (A)"
+    label_b: str = "Candidate (B)"
+
+
+class AutoEvalBatchSummaryRequest(BaseModel):
+    eval_ids: list[str]
+
+
+def _resolve_eval_source_from_request(req: AutoEvalRunRequest) -> tuple[Any, Literal["auto", "grounding", "question-det"], str]:
+    if req.workspace_id:
+        ws = get_workspace(req.workspace_id)
+        if ws is None:
+            raise HTTPException(404, f"待评估工作区不存在: {req.workspace_id}")
+        return ws["project"], ws["task"], ws["name"]
+    if req.project_payload is not None:
+        return req.project_payload, req.task, str(req.project_payload.get("name") or req.project_payload.get("document_name") or "内存项目")
+    if req.target_path:
+        p = Path(req.target_path).expanduser().resolve()
+        if not p.exists():
+            raise HTTPException(404, f"待评估路径不存在: {req.target_path}")
+        return str(p), req.task, p.name
+    raise HTTPException(422, "请提供 workspace_id、project_payload 或 target_path 之一作为评估输入")
+
+
+def _attach_evidence_urls(report_dict: dict[str, Any]) -> dict[str, Any]:
+    eval_id = report_dict.get("eval_id", "")
+    for ev in report_dict.get("evidence") or []:
+        rel = str(ev.get("rel_path") or "")
+        fname = Path(rel).name if rel else Path(str(ev.get("abs_path") or "")).name
+        if fname:
+            ev["url"] = f"/api/eval/reports/{eval_id}/evidence/{fname}"
+    return report_dict
+
+
+@app.get("/api/eval/schema")
+def api_eval_schema():
+    """Return full 6-dim rubric, 64-code taxonomy, hierarchical levels, severity and quality gate rules."""
+    return get_eval_schema_catalog()
+
+
+@app.get("/api/eval/reports")
+def api_list_eval_reports(task: ProjectTask | None = Query(default=None), limit: int = Query(default=100, ge=1, le=300)):
+    return {"reports": [r.model_dump() for r in list_eval_reports(task=task, limit=limit)]}
+
+
+@app.get("/api/eval/reports/{eval_id}")
+def api_get_eval_report(eval_id: str):
+    rec = get_eval_report(eval_id)
+    if rec is None:
+        raise HTTPException(404, f"评估报告不存在: {eval_id}")
+    rec["report"] = _attach_evidence_urls(rec["report"])
+    return rec
+
+
+@app.get("/api/eval/reports/{eval_id}/html", response_class=HTMLResponse)
+def api_get_eval_report_html(eval_id: str):
+    rec = get_eval_report(eval_id)
+    if rec is None:
+        raise HTTPException(404, f"评估报告不存在: {eval_id}")
+    rep_dict = _attach_evidence_urls(rec["report"])
+    for ev in rep_dict.get("evidence") or []:
+        if ev.get("url"):
+            ev["rel_path"] = ev["url"]
+    report_obj = EvalReport.model_validate(rep_dict)
+    return HTMLResponse(content=render_html_dashboard(report_obj, report_dir=None))
+
+
+@app.get("/api/eval/reports/{eval_id}/evidence/{filename}")
+def api_get_eval_evidence(eval_id: str, filename: str):
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(400, "非法文件名")
+    rec = get_eval_report(eval_id)
+    if rec is None or not rec.get("evidence_dir"):
+        raise HTTPException(404, "取证目录不存在")
+    ev_dir = Path(rec["evidence_dir"]).resolve()
+    target = (ev_dir / filename).resolve()
+    if ev_dir not in target.parents or not target.is_file():
+        raise HTTPException(404, "取证图像不存在")
+    media = "image/png" if target.suffix.lower() == ".png" else "image/jpeg"
+    return Response(content=target.read_bytes(), media_type=media, headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.delete("/api/eval/reports/{eval_id}")
+def api_delete_eval_report(eval_id: str):
+    if not delete_eval_report(eval_id):
+        raise HTTPException(404, f"评估报告不存在: {eval_id}")
+    return {"deleted": True, "id": eval_id}
+
+
+@app.post("/api/eval/run")
+async def api_run_auto_eval(request: AutoEvalRunRequest):
+    """Run synchronous isolated read-only auto-evaluation and persist report + evidence."""
+    source, task_hint, _ = _resolve_eval_source_from_request(request)
+    gt_source = request.gt_payload if request.gt_payload is not None else request.gt_path
+    cfg = AutoEvalConfig(
+        task=task_hint,
+        profile=request.profile,
+        enable_vlm=request.enable_vlm,
+        base_url=request.base_url,
+        api_key=request.api_key,
+        judge_model=request.judge_model,
+        max_vlm_batches=request.max_vlm_batches,
+        max_cost_cny=request.max_cost_cny,
+        generate_evidence=request.generate_evidence,
+    )
+    harness = AutoEvalHarness()
+    try:
+        report, outputs, cost = await harness.arun(source, config=cfg, gt=gt_source)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    rep_dict = _attach_evidence_urls(report.model_dump())
+    summary = save_eval_report(
+        rep_dict,
+        workspace_id=request.workspace_id,
+        evidence_dir=outputs.get("evidence_dir"),
+    )
+    return {
+        "summary": summary.model_dump(),
+        "report": rep_dict,
+        "eval_cost_cny": round(cost, 6),
+        "outputs": outputs,
+    }
+
+
+@app.post("/api/jobs/auto-eval", response_model=JobSummary)
+async def api_create_auto_eval_job(request: AutoEvalRunRequest):
+    """Launch an async background Auto-Evaluation job (survives route switches, streams live stages)."""
+    source, task_hint, target_name = _resolve_eval_source_from_request(request)
+    gt_source = request.gt_payload if request.gt_payload is not None else request.gt_path
+    cfg = AutoEvalConfig(
+        task=task_hint,
+        profile=request.profile,
+        enable_vlm=request.enable_vlm,
+        base_url=request.base_url,
+        api_key=request.api_key,
+        judge_model=request.judge_model,
+        max_vlm_batches=request.max_vlm_batches,
+        max_cost_cny=request.max_cost_cny,
+        generate_evidence=request.generate_evidence,
+    )
+    title = f"自动评估：{target_name}（{'含独立VLM盲审' if cfg.enable_vlm else 'L1客观+取证'}）"
+    summary = job_manager.create_job(
+        task="auto-eval",
+        workspace_id=request.workspace_id,
+        title=title,
+        config={
+            "target_name": target_name,
+            "task_hint": task_hint,
+            "profile": cfg.profile,
+            "enable_vlm": cfg.enable_vlm,
+            "judge_model": cfg.judge_model,
+        },
+    )
+
+    async def runner(emit) -> dict[str, Any]:
+        harness = AutoEvalHarness()
+        report, outputs, cost = await harness.arun(source, config=cfg, gt=gt_source, on_event=emit)
+        rep_dict = _attach_evidence_urls(report.model_dump())
+        saved = save_eval_report(
+            rep_dict,
+            workspace_id=request.workspace_id,
+            evidence_dir=outputs.get("evidence_dir"),
+        )
+        return {
+            "task": "auto-eval",
+            "eval_id": report.eval_id,
+            "summary": saved.model_dump(),
+            "overall": rep_dict["overall"],
+            "eval_cost_cny": round(cost, 6),
+        }
+
+    job_manager.start_job(summary.id, runner)
+    return summary
+
+
+@app.post("/api/eval/compare")
+def api_compare_eval_reports(request: AutoEvalCompareRequest):
+    rec_a = get_eval_report(request.eval_id_a)
+    rec_b = get_eval_report(request.eval_id_b)
+    if rec_a is None or rec_b is None:
+        raise HTTPException(404, "参与对比的评估报告不存在")
+    try:
+        diff = compare_eval_reports(
+            EvalReport.model_validate(rec_a["report"]),
+            EvalReport.model_validate(rec_b["report"]),
+            label_a=request.label_a,
+            label_b=request.label_b,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return diff.model_dump()
+
+
+@app.post("/api/eval/batch-summary")
+def api_batch_eval_summary(request: AutoEvalBatchSummaryRequest):
+    if not request.eval_ids:
+        raise HTTPException(422, "请至少选择 1 份评估报告")
+    reports: list[EvalReport] = []
+    for eid in request.eval_ids:
+        rec = get_eval_report(eid)
+        if rec is None:
+            raise HTTPException(404, f"评估报告不存在: {eid}")
+        reports.append(EvalReport.model_validate(rec["report"]))
+    try:
+        summary = aggregate_batch_reports(reports)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return summary.model_dump()
 
 
 if __name__ == "__main__":

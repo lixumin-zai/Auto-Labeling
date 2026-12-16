@@ -1,0 +1,4 @@
+interface:
+  display_name: "独立自动评估与质检 ($auto-eval)"
+  short_description: "严格只读评估 $auto-label 与 $question-det 输出：多层级量化指标、6 类高信噪比取证图、64 项缺陷编码、根因分析与返修工单"
+  default_prompt: "使用 $auto-eval，对指定标注输出目录执行独立只读盲审评估：查看残余漏检图与逐项隔离特写卡，按 6 维度与多层级指标打分归因，并导出 JSON/MD/HTML 报告与 fix_plan.json。"

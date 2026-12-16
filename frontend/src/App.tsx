@@ -7,9 +7,11 @@ import { HelpModal } from "./components/HelpModal";
 import { JobCenterDrawer } from "./components/JobCenterDrawer";
 import { SettingsModal } from "./components/SettingsModal";
 import { ToastStack } from "./components/Toast";
+import { AutoEvalWorkspace } from "./features/auto-eval/AutoEvalWorkspace";
 import { GroundingWorkspace } from "./features/grounding/GroundingWorkspace";
 import { QuestionDetWorkspace } from "./features/question-det/QuestionDetWorkspace";
 import type {
+  AppView,
   HealthInfo,
   ProjectTask,
   SaveStatus,
@@ -21,13 +23,16 @@ import type { Project } from "./types/grounding";
 import type { JobDetail, JobSummary } from "./types/jobs";
 import { projectForTask } from "./utils/project";
 
-function taskFromHash(): ProjectTask {
+function taskFromHash(): AppView {
   const hash = window.location.hash.replace(/^#\/?/, "").split("?")[0];
-  return hash === "question-det" || hash === "questions" ? "question-det" : "grounding";
+  if (hash === "question-det" || hash === "questions") return "question-det";
+  if (hash === "auto-eval" || hash === "eval") return "auto-eval";
+  return "grounding";
 }
 
 export default function App() {
-  const [task, setTask] = useState<ProjectTask>(() => taskFromHash());
+  const [task, setTask] = useState<AppView>(() => taskFromHash());
+  const [pendingEvalIdToOpen, setPendingEvalIdToOpen] = useState<string | null>(null);
   const [settingsByTask, setSettingsByTask] = useState<Record<ProjectTask, Settings>>(() => ({
     grounding: getSettings("grounding"),
     "question-det": getSettings("question-det"),
@@ -57,7 +62,8 @@ export default function App() {
   // Toasts
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const settings = settingsByTask[task];
+  const settingsTask: ProjectTask = task === "question-det" ? "question-det" : "grounding";
+  const settings = settingsByTask[settingsTask];
 
   const notify = useCallback((tone: ToastMessage["tone"], text: string) => {
     const id = uid();
@@ -74,7 +80,7 @@ export default function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const switchTask = useCallback((next: ProjectTask) => {
+  const switchTask = useCallback((next: AppView) => {
     window.location.hash = `#/${next}`;
     setTask(next);
   }, []);
@@ -133,6 +139,7 @@ export default function App() {
   );
 
   const handleImportFile = async (file: File) => {
+    if (task === "auto-eval") return;
     try {
       const parsed = JSON.parse(await file.text()) as unknown;
       const checked = projectForTask(parsed, task, true);
@@ -174,7 +181,19 @@ export default function App() {
       />
 
       {/* Strictly mount ONLY the active task workspace */}
-      {task === "grounding" ? (
+      {task === "auto-eval" ? (
+        <AutoEvalWorkspace
+          key="auto-eval"
+          settings={settings}
+          onNotify={notify}
+          onJobCreated={() => {
+            void refreshJobs();
+            setJobsOpen(true);
+          }}
+          pendingEvalIdToOpen={pendingEvalIdToOpen}
+          onConsumedOpen={() => setPendingEvalIdToOpen(null)}
+        />
+      ) : task === "grounding" ? (
         <GroundingWorkspace
           key="grounding"
           settings={settings}
@@ -215,6 +234,13 @@ export default function App() {
           jobs={jobs}
           onRefresh={() => void refreshJobs()}
           onApplyJob={(job) => {
+            if (job.task === "auto-eval") {
+              switchTask("auto-eval");
+              const eid = typeof job.result?.eval_id === "string" ? job.result.eval_id : null;
+              if (eid) setPendingEvalIdToOpen(eid);
+              setJobsOpen(false);
+              return;
+            }
             if (job.task !== task) {
               switchTask(job.task);
             }
@@ -227,18 +253,18 @@ export default function App() {
 
       {settingsOpen && (
         <SettingsModal
-          task={task}
+          task={settingsTask}
           settings={settings}
           onSave={(next) => {
-            saveSettings(task, next);
-            setSettingsByTask((prev) => ({ ...prev, [task]: next }));
+            saveSettings(settingsTask, next);
+            setSettingsByTask((prev) => ({ ...prev, [settingsTask]: next }));
             notify("success", "设置已保存");
           }}
           onClose={() => setSettingsOpen(false)}
         />
       )}
 
-      {exportOpen && activeProject && (
+      {exportOpen && activeProject && task !== "auto-eval" && (
         <ExportModal
           task={task}
           project={activeProject}
@@ -247,7 +273,7 @@ export default function App() {
         />
       )}
 
-      {helpOpen && <HelpModal task={task} onClose={() => setHelpOpen(false)} />}
+      {helpOpen && <HelpModal task={settingsTask} onClose={() => setHelpOpen(false)} />}
 
       <ToastStack items={toasts} />
     </div>

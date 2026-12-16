@@ -1,10 +1,11 @@
-import type { ProjectTask } from "./common";
+import type { AppView } from "./common";
 
+export type JobTask = AppView;
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 export type JobSummary = {
   id: string;
-  task: ProjectTask;
+  task: JobTask;
   workspace_id?: string | null;
   title: string;
   status: JobStatus;

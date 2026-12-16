@@ -1,7 +1,8 @@
 {
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "grounding-studio",
-  "version": "0.7.0",
-  "description": "单插件双技能标注工具箱：$auto-label 用于自然/实验/图文场景的 10 类多粒度指代与分割精标；$question-det 用于多页教辅/试卷套卷的多边形题目框选、关系图与跨页衔接。",
+  "version": "0.8.0",
+  "description": "单插件三技能闭环标注与评估工具箱：$auto-label（10 类多粒度指代与分割）、$question-det（多页试卷/教辅套卷框题）与 $auto-eval（只读盲审独立评估、多层级量化指标、根因诊断与返修工单）。",
   "author": {
     "name": "Grounding Studio"
   },
@@ -14,27 +15,33 @@
     "question-detection",
     "exam-paper",
     "multi-page",
-    "polygon"
+    "polygon",
+    "auto-evaluation",
+    "quality-assurance",
+    "benchmark"
   ],
-  "skills": "./skills/",
-  "interface": {
-    "displayName": "Grounding Studio",
-    "shortDescription": "双技能精标工具箱：$auto-label（多粒度指代分割）+ $question-det（多页试卷框题）",
-    "longDescription": "按任务清晰隔离的两套专业标注技能：1）$auto-label 面向通用/实验/图文图像的 10 类显式 Query（点、线、独立文本、面级多维指代、物体内部细粒度部件、拒识），内置防遮挡叠加与分层核验、文本分割验收、Python 视觉沙箱及 masks/ZIP 导出；2）$question-det 面向多页试卷/教辅套卷，支持 13 类细粒度多边形、8 类结构关系、0-1000 标尺巡检与局部放大、像素漏框审计、跨页衔接与缺页断层防护，导出 questions.json 与整套 project.json。",
-    "developerName": "Grounding Studio",
-    "category": "Productivity",
-    "capabilities": [
-      "Read",
-      "Write"
-    ],
-    "composerIcon": "./assets/icon.svg",
-    "logo": "./assets/icon.svg",
-    "brandColor": "#0F6E6E",
-    "defaultPrompt": [
-      "使用 $auto-label，对指定图片做点/线/文本/面及内部细粒度子件多维指代标注，通过 also_query_ids 一次绑定并自检导出 masks 与 ZIP。",
-      "使用 $auto-label，结合文本分割验收与 Python 视觉工具精确区分文字标号（text）与实体本身（text_ref），看图确认后导出。",
-      "使用 $question-det，对整套多页试卷图片完成细粒度多边形题目框选（小题拆解、分离配图、公共题干、手写拆类、跨页衔接），用标尺工具与像素审计验收并导出。",
-      "使用 $question-det 检查并修复已有试卷套卷会话，用 inspect_page / crop_zoom 核查边界与跨页断层后导出整套 project.json。"
-    ]
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Grounding Studio",
+        "shortDescription": "三技能精标与评估工具箱：$auto-label + $question-det + $auto-eval",
+        "longDescription": "按职责严格隔离的三套专业技能：1）$auto-label 面向通用/实验/图文图像的 10 类显式 Query 与像素掩码；2）$question-det 面向多页试卷/教辅套卷的 13 类多边形、8 类结构关系与跨页衔接；3）$auto-eval 对上述两套标注输出执行严格只读的独立盲审质检、多层级指标量化（对象/实体/页图/套卷/批次）、6 类高信噪比取证图、64 项缺陷编码、六大工程根因归因与可执行返修工单 fix_plan.json。",
+        "developerName": "Grounding Studio",
+        "category": "Productivity",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "composerIcon": "./assets/icon.svg",
+        "logo": "./assets/icon.svg",
+        "brandColor": "#0F6E6E",
+        "defaultPrompt": [
+          "使用 $auto-label，对指定图片做点/线/文本/面及内部细粒度子件多维指代标注，通过 also_query_ids 一次绑定并自检导出 masks 与 ZIP。",
+          "使用 $question-det，对整套多页试卷图片完成细粒度多边形题目框选（小题拆解、分离配图、公共题干、手写拆类、跨页衔接），用标尺工具与像素审计验收并导出。",
+          "使用 $auto-eval，对指定指代标注或试卷框题产物执行独立只读盲审评估，核验残余漏检图与逐项隔离特写卡，产出多层级量化指标、根因分析、HTML 看板与 fix_plan.json。",
+          "使用 $auto-eval compare 对比两个版本标注输出的评估报告，输出逐维度增益、缺陷迁移与退化样本清单。"
+        ]
+      }
+    }
   }
 }

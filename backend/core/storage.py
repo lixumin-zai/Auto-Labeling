@@ -171,6 +171,30 @@ def open_database():
             """
         )
         db.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC)")
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS eval_reports (
+                id TEXT PRIMARY KEY,
+                task TEXT NOT NULL,
+                eval_mode TEXT NOT NULL,
+                name TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                workspace_id TEXT,
+                score REAL NOT NULL,
+                grade TEXT NOT NULL,
+                gate_decision TEXT NOT NULL,
+                veto_triggered INTEGER NOT NULL DEFAULT 0,
+                s0_count INTEGER NOT NULL DEFAULT 0,
+                s1_count INTEGER NOT NULL DEFAULT 0,
+                s2_count INTEGER NOT NULL DEFAULT 0,
+                s3_count INTEGER NOT NULL DEFAULT 0,
+                evidence_dir TEXT,
+                report_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS idx_eval_reports_created ON eval_reports(created_at DESC)")
         yield db
         db.commit()
     finally:
@@ -532,4 +556,178 @@ def save_workspace(
 def delete_workspace(workspace_id: str) -> bool:
     with open_database() as db:
         cur = db.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,))
+        return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Auto-Evaluation Reports Persistence (Isolated Read-Only Evaluation Store)
+# ---------------------------------------------------------------------------
+
+
+class EvalReportSummary(BaseModel):
+    id: str
+    task: ProjectTask
+    eval_mode: str
+    name: str
+    source_path: str
+    workspace_id: str | None = None
+    score: float
+    grade: str
+    gate_decision: str
+    veto_triggered: bool = False
+    s0_count: int = 0
+    s1_count: int = 0
+    s2_count: int = 0
+    s3_count: int = 0
+    evidence_dir: str | None = None
+    created_at: str
+
+
+def save_eval_report(
+    report_dict: dict[str, Any],
+    *,
+    workspace_id: str | None = None,
+    evidence_dir: str | None = None,
+) -> EvalReportSummary:
+    eval_id = str(report_dict["eval_id"])
+    task = str(report_dict["task"])
+    eval_mode = str(report_dict.get("eval_mode") or "reference_free")
+    tinfo = report_dict.get("target_info") or {}
+    name = str(tinfo.get("name") or eval_id)
+    source_path = str(tinfo.get("source_path") or "")
+    overall = report_dict.get("overall") or {}
+    score = float(overall.get("score") or 0.0)
+    grade = str(overall.get("grade") or "C")
+    gate = str(overall.get("gate_decision") or "REWORK")
+    veto = 1 if overall.get("veto_triggered") else 0
+    sevs = overall.get("severity_counts") or {}
+    s0, s1, s2, s3 = int(sevs.get("S0", 0)), int(sevs.get("S1", 0)), int(sevs.get("S2", 0)), int(sevs.get("S3", 0))
+    now = str(report_dict.get("evaluated_at") or _now_iso())
+
+    with open_database() as db:
+        db.execute(
+            """
+            INSERT OR REPLACE INTO eval_reports (
+                id, task, eval_mode, name, source_path, workspace_id, score, grade,
+                gate_decision, veto_triggered, s0_count, s1_count, s2_count, s3_count,
+                evidence_dir, report_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eval_id,
+                task,
+                eval_mode,
+                name,
+                source_path,
+                workspace_id,
+                score,
+                grade,
+                gate,
+                veto,
+                s0,
+                s1,
+                s2,
+                s3,
+                evidence_dir,
+                json.dumps(report_dict, ensure_ascii=False),
+                now,
+            ),
+        )
+    return EvalReportSummary(
+        id=eval_id,
+        task=task,  # type: ignore[arg-type]
+        eval_mode=eval_mode,
+        name=name,
+        source_path=source_path,
+        workspace_id=workspace_id,
+        score=score,
+        grade=grade,
+        gate_decision=gate,
+        veto_triggered=bool(veto),
+        s0_count=s0,
+        s1_count=s1,
+        s2_count=s2,
+        s3_count=s3,
+        evidence_dir=evidence_dir,
+        created_at=now,
+    )
+
+
+def list_eval_reports(*, task: ProjectTask | None = None, limit: int = 100) -> list[EvalReportSummary]:
+    with open_database() as db:
+        if task:
+            rows = db.execute(
+                """
+                SELECT id, task, eval_mode, name, source_path, workspace_id, score, grade,
+                       gate_decision, veto_triggered, s0_count, s1_count, s2_count, s3_count,
+                       evidence_dir, created_at
+                FROM eval_reports WHERE task = ? ORDER BY created_at DESC LIMIT ?
+                """,
+                (task, limit),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                """
+                SELECT id, task, eval_mode, name, source_path, workspace_id, score, grade,
+                       gate_decision, veto_triggered, s0_count, s1_count, s2_count, s3_count,
+                       evidence_dir, created_at
+                FROM eval_reports ORDER BY created_at DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+    return [
+        EvalReportSummary(
+            id=r["id"],
+            task=r["task"],
+            eval_mode=r["eval_mode"],
+            name=r["name"],
+            source_path=r["source_path"],
+            workspace_id=r["workspace_id"],
+            score=r["score"],
+            grade=r["grade"],
+            gate_decision=r["gate_decision"],
+            veto_triggered=bool(r["veto_triggered"]),
+            s0_count=r["s0_count"],
+            s1_count=r["s1_count"],
+            s2_count=r["s2_count"],
+            s3_count=r["s3_count"],
+            evidence_dir=r["evidence_dir"],
+            created_at=r["created_at"],
+        )
+        for r in rows
+    ]
+
+
+def get_eval_report(eval_id: str) -> dict[str, Any] | None:
+    with open_database() as db:
+        row = db.execute("SELECT * FROM eval_reports WHERE id = ?", (eval_id,)).fetchone()
+    if row is None:
+        return None
+    return {
+        "summary": EvalReportSummary(
+            id=row["id"],
+            task=row["task"],
+            eval_mode=row["eval_mode"],
+            name=row["name"],
+            source_path=row["source_path"],
+            workspace_id=row["workspace_id"],
+            score=row["score"],
+            grade=row["grade"],
+            gate_decision=row["gate_decision"],
+            veto_triggered=bool(row["veto_triggered"]),
+            s0_count=row["s0_count"],
+            s1_count=row["s1_count"],
+            s2_count=row["s2_count"],
+            s3_count=row["s3_count"],
+            evidence_dir=row["evidence_dir"],
+            created_at=row["created_at"],
+        ).model_dump(),
+        "evidence_dir": row["evidence_dir"],
+        "report": json.loads(row["report_json"]),
+    }
+
+
+def delete_eval_report(eval_id: str) -> bool:
+    with open_database() as db:
+        cur = db.execute("DELETE FROM eval_reports WHERE id = ?", (eval_id,))
         return cur.rowcount > 0

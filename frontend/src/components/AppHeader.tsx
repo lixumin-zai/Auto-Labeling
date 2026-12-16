@@ -6,13 +6,14 @@ import {
   Loader2,
   ScanSearch,
   Settings as SettingsIcon,
+  ShieldCheck,
   Upload,
 } from "lucide-react";
-import type { ProjectTask, SaveStatus } from "../types/common";
+import type { AppView, SaveStatus } from "../types/common";
 
 type Props = {
-  task: ProjectTask;
-  onSwitchTask: (task: ProjectTask) => void;
+  task: AppView;
+  onSwitchTask: (task: AppView) => void;
   workspaceName: string;
   saveStatus: SaveStatus;
   runningJobCount: number;
@@ -70,15 +71,27 @@ export function AppHeader({
             <FileStack size={14} />
             <span>试卷框题</span>
           </button>
+          <button
+            type="button"
+            className={`task-tab ${task === "auto-eval" ? "active" : ""}`}
+            onClick={() => onSwitchTask("auto-eval")}
+          >
+            <ShieldCheck size={14} />
+            <span>自动评估</span>
+          </button>
         </nav>
       </div>
 
       <div className="header-center">
         <div className="header-workspace-chip" title={workspaceName}>
-          <span className={`save-dot ${saveStatus}`} title={SAVE_LABELS[saveStatus]} />
-          <span className="truncate">{workspaceName || (task === "question-det" ? "未命名套卷" : "未命名项目")}</span>
+          <span className={`save-dot ${task === "auto-eval" ? "saved" : saveStatus}`} title={SAVE_LABELS[saveStatus]} />
+          <span className="truncate">
+            {task === "auto-eval"
+              ? "独立只读质检与多层级评估"
+              : workspaceName || (task === "question-det" ? "未命名套卷" : "未命名项目")}
+          </span>
           <span className="badge" style={{ fontSize: 10.5 }}>
-            {SAVE_LABELS[saveStatus]}
+            {task === "auto-eval" ? "只读隔离" : SAVE_LABELS[saveStatus]}
           </span>
         </div>
       </div>
@@ -101,15 +114,19 @@ export function AppHeader({
           )}
         </button>
 
-        <button type="button" className="btn" onClick={onImportProject} title="导入 project.json">
-          <Upload size={14} />
-          <span>导入</span>
-        </button>
+        {task !== "auto-eval" && (
+          <>
+            <button type="button" className="btn" onClick={onImportProject} title="导入 project.json">
+              <Upload size={14} />
+              <span>导入</span>
+            </button>
 
-        <button type="button" className="btn" onClick={onOpenExport} title="导出标注数据包">
-          <Download size={14} />
-          <span>导出</span>
-        </button>
+            <button type="button" className="btn" onClick={onOpenExport} title="导出标注数据包">
+              <Download size={14} />
+              <span>导出</span>
+            </button>
+          </>
+        )}
 
         <button type="button" className="btn btn-icon" onClick={onOpenSettings} title="模型与服务设置">
           <SettingsIcon size={15} />

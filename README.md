@@ -1,11 +1,12 @@
 # Grounding Studio
 
-Grounding Studio 提供两套**严格隔离、各司其职**的图像标注工作台与单插件双技能 Codex 工具箱。
+Grounding Studio 提供三套**严格隔离、各司其职**的图像标注与评估工作台及单插件三技能 Codex 工具箱（v0.8.0）。
 
 | 任务工作台 / 技能 | 适用场景 | 组织层级 | 校验与渲染特性 | 主要交付文件 |
 | --- | --- | --- | --- | --- |
 | **[指代标注](http://localhost:5174/#/grounding)** / `$auto-label` | 自然场景、实验器材、电路图、UI 的 10 类显式 Query（点 / 线 / 独立文本 / 面级指代 / 内部细粒度部件 / 拒识）与像素分割 | 多项目 × 多图库（支持搜索、筛选、目录上传、多选批量后台标注） | 子进程隔离 Python 沙箱、几何与语义确定性审计、防遮挡标签与高密度分层对比图、可选独立裁判 VLM | `project.json`、`annotations.json`、原分辨率 `masks/`、`*-refseg.zip` |
 | **[试卷框题](http://localhost:5174/#/question-det)** / `$question-det` | 试卷、教辅、练习册多页细粒度多边形题目框选（13 类区域、8 类关系、7 类残缺定标、跨页衔接与缺页防护） | **整套试卷（Exam Set）× 有序多页**（拖拽调序、PDF 拆页、Macro/Fine 双视图） | 0–1000 标尺巡检与局部放大、同题子区域重叠与页码跳号审计、像素漏框/过度留白/边缘裁切审计、独立 Stage-2 复核 | `project.json`、`questions.json`、Macro/Fine 总览拼图、`*-questions.zip` |
+| **[自动评估](http://localhost:5174/#/auto-eval)** / `$auto-eval` | 对指代标注与试卷框题结果进行**严格只读独立盲审质检**、GT 基准评测、A/B 回归对比、多层级指标量化与根因诊断 | **多层级自适应**（指代：`object→query→image→project→batch`；试卷：`region→entity→relation→page→exam_set→batch`） | 6 类高信噪比视觉取证图、6 维评分 + 64 项缺陷编码 + 6 类工程根因 + S0 硬红线一票否决 + 自检诚实度校准 | `eval_report.json`、`eval_report.md`、`eval_dashboard.html`、`fix_plan.json`、分层 CSV |
 
 两项任务在前后端服务设置、多工作区存储与单插件双技能层面完全解耦；均支持后台异步任务队列（关闭弹窗或切换页面不中断执行）与本地文件存储（可插拔 `AssetStore` 接口，后续可平滑对接独立文件服务器/对象存储）。
 
@@ -48,20 +49,21 @@ npm run dev
 | `VISION_PYTHON_TIMEOUT_SEC` | 视觉 Python 子进程隔离沙箱超时（默认 `15` 秒） |
 | `GROUNDING_DATABASE` / `GROUNDING_ASSETS_DIR` | SQLite 路径与本地图像资源存储目录 |
 
-## 单插件双技能 Codex 插件（v0.7.0）
+## 单插件三技能 Codex 插件（v0.8.0）
 
-安装单一插件 `grounding-studio` 即可按任务路由使用 `$auto-label` 与 `$question-det` 两个完全隔离的技能：
+安装单一插件 `grounding-studio` 即可按任务路由使用 `$auto-label`、`$question-det` 与 `$auto-eval` 三个完全隔离的技能：
 
 ```bash
 codex plugin marketplace add .
 codex plugin add grounding-studio@grounding-studio-local
 ```
 
-验证两个技能环境：
+验证三个技能环境：
 
 ```bash
 npm run plugin -- check --project-root .
 npm run plugin:qdet -- check --project-root .
+npm run plugin:eval -- check --project-root .
 ```
 
 详细任务路由表与命令示例见 [plugins/grounding-studio/README.md](plugins/grounding-studio/README.md)。

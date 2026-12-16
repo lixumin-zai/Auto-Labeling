@@ -1,20 +1,29 @@
-# Grounding Studio Codex Plugin (v0.7.0)
+# Grounding Studio Codex Plugin (v0.8.0)
 
-单插件包含两套**严格隔离、各司其职**的标注技能。使用前请先按任务类型选择唯一匹配的技能，**严禁混用两套技能的脚本、会话或导出格式**。
+单插件包含三套**严格隔离、各司其职**的专业技能（标注 + 评估闭环）。使用前请按任务类型选择唯一匹配的技能，**严禁混用脚本、会话或导出格式**。
 
-## 双技能任务路由表
+## 三技能任务路由表
 
-| 维度 | `$auto-label`（多粒度指代与分割） | `$question-det`（多页试卷/教辅套卷框题） |
-| :--- | :--- | :--- |
-| **适用任务** | 自然场景、实验器材、电路图、UI/图表中的目标指代、内部细粒度部件、点/线/文本/拒识标注、像素级二值掩码 | 试卷、练习册、教辅、作业本等**按套卷组织的多页图片**题目框选、小题拆分、分离配图、公共题干、手写拆类、跨页衔接与残缺定标 |
-| **组织层级** | 单图会话（可 `merge` 合并为项目） | **整套试卷（Exam Set / 多页有序序列）** |
-| **数据模型** | 10 类 Query（`point`/`line`/`text`/`basic_category`/`text_ref`/`state`/`spatial`/`ordinal`/`part`/`no_target`）+ `elements`/`expressions` | 13 类细粒度区域 + 8 类结构关系边 + 7 类残缺状态（`q_label` + `bind_id` 双字段 `QuestionDetectionDocument`） |
-| **CLI 入口** | `npm run plugin -- <cmd>`（`skills/auto-label/scripts/run.py`） | `npm run plugin:qdet -- <cmd>`（`skills/question-det/scripts/run.py`） |
-| **专属工具** | `run_segment_image`（文本分割验收）、`run_doubao_grounding`、`inspect_region`/`extract_region`/`refine_mask`、`run_python`（子进程隔离沙箱）、`also_query_ids` | `inspect_page`（0-1000 标尺全页图）、`crop_zoom`（0-1000 标尺局部放大）、`render_boundary_strip`、`link_cross_page`、像素漏框/留白/裁切审计 |
-| **视觉验收** | 防遮挡标签叠加图 + 高密度分层对比图（Macro vs Fine/Text/Point/Line） | `overview_grid.jpg`（Macro 样例视图）+ `overview_fine_grid.jpg`（Fine 细粒度视图）+ 高清逐页验收图 |
-| **主要产物** | `project.json`、`annotations.json`、原分辨率 `masks/`、`*-refseg.zip` | `questions.json`、`project.json`、`overview_grid.jpg`、`overview_fine_grid.jpg`、逐页叠加图、可选 `crops/` |
-| **平台上传** | `PUT /api/projects/grounding` | `PUT /api/projects/question-det` 或 `POST /api/workspaces`（独立套卷） |
-| **不适用场景** | 不要用于多页试卷框题、小题关系或跨页衔接 | 不要用于物体指代分割、点/线/部件掩码或单图多表达 |
+| 维度 | `$auto-label`（多粒度指代与分割） | `$question-det`（多页试卷/教辅套卷框题） | `$auto-eval`（独立只读自动评估与质检） |
+| :--- | :--- | :--- | :--- |
+| **适用任务** | 自然场景、实验器材、电路图、UI/图表中的目标指代、内部细粒度部件、点/线/文本/拒识标注、像素级二值掩码 | 试卷、练习册、教辅、作业本等**按套卷组织的多页图片**题目框选、小题拆分、分离配图、公共题干、手写拆类、跨页衔接与残缺定标 | 对 `$auto-label` 与 `$question-det` 产物做**严格只读独立盲审质检**、GT 基准评测、A/B 回归对比、多层级指标量化与根因诊断 |
+| **组织层级** | 单图会话（可 `merge` 合并为项目） | **整套试卷（Exam Set / 多页有序序列）** | **多层级自适应**（指代：`object→query→image→project→batch`；试卷：`region→entity→relation→page→exam_set→batch`） |
+| **数据模型** | 10 类 Query + `elements`/`expressions` | 13 类细粒度区域 + 8 类关系 + 7 类残缺 | 6 维评分 + 64 项标准缺陷编码 + 6 类工程根因 + S0 硬红线门禁 + `fix_plan.json` |
+| **CLI 入口** | `npm run plugin -- <cmd>` | `npm run plugin:qdet -- <cmd>` | `npm run plugin:eval -- <cmd>`（`skills/auto-eval/scripts/run.py`） |
+| **专属工具** | `run_segment_image`、`run_doubao_grounding`、`inspect_region`/`extract_region`/`refine_mask`、`run_python` | `inspect_page`、`crop_zoom`、`render_boundary_strip`、`link_cross_page`、像素漏框审计 | `get_eval_brief`（盲审）、`render_residual_map`、`render_item_spotlight`、`render_relation_audit`、`render_cross_page_audit`、`inspect_eval_crop`、`render_gt_diff`、`run_eval_python`、`record_item_verdict`、`record_missed_findings`、`compute_eval_summary` |
+| **主要产物** | `project.json`、`annotations.json`、`masks/`、`*-refseg.zip` | `questions.json`、`project.json`、`overview_grid.jpg`、`crops/` | `eval_report.json`、`eval_report.md`、`eval_dashboard.html`、`fix_plan.json`、分层 CSV、A/B Diff |
+
+### 3. `$auto-eval`（独立只读评估）
+
+```bash
+npm run plugin:eval -- check --project-root .
+npm run plugin:eval -- init ./test/1/out/row-0129-qdet --output-dir ./eval_out/row-0129-qdet --profile strict
+# 串行调用 tool: get_eval_brief -> render_residual_map / render_item_spotlight / render_relation_audit / inspect_eval_crop -> record_item_verdict / record_missed_findings -> compute_eval_summary -> confirm_eval_review -> finish
+npm run plugin:eval -- review ./eval_out/row-0129-qdet
+npm run plugin:eval -- export ./eval_out/row-0129-qdet
+npm run plugin:eval -- compare ./eval_a ./eval_b --output-dir ./eval_diff
+npm run plugin:eval -- batch-summary ./eval_1 ./eval_2 --output-dir ./eval_batch
+```
 
 **当前 Codex Agent 是主模型。** 两个技能都不调用项目内置的外部大模型循环（不读取 `REFDET_BASE_URL` / `REFDET_API_KEY`），而是由当前会话的 Agent 直接看图、做语义规划与定位、调用确定性本地工具、查看渲染图验收并修正。
 
